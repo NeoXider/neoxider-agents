@@ -1,5 +1,93 @@
 # Performance
 
+## Bounded baselines and orphan reads
+
+Git working trees enumerate candidates with one hidden, timeout-bounded
+`git ls-files -z --cached --others --exclude-standard` call per snapshot. This includes dirty
+tracked and unignored untracked files while excluding ignored Unity/dependency trees.
+Git failures use a bounded walk. The fallback additionally skips `Library`, `Temp`, `obj`,
+`Logs`, `.vs`, `.idea`, `.gradle`, `.next` and `coverage`; ordinary `bin` and `Builds` directories
+remain visible unless Git ignores them.
+
+| Setting | Default | Meaning |
+|---|---:|---|
+| `AGENT_BASELINE_BUDGET_SEC` | 20 | Snapshot wall-time budget, including candidate enumeration |
+| `AGENT_BASELINE_MAX_FILES` | 200000 | Maximum candidate files inspected |
+| `AGENT_BASELINE_SIZE_CAP_BYTES` | 8388608 | Full-hash limit; larger files fingerprint size, mtime and first/last 64 KiB |
+
+Version 2 baselines remain readable. Optional `partial`, `reason`, `not_tracked` and `source`
+keys describe completeness. Git candidate exhaustion reports a remaining count; an interrupted
+walk reports an unknown count because discovering the total would violate the budget.
+Diff/result/changed-files report partial tracking explicitly. Files missing from an incomplete
+start snapshot are never called added, and files missing from an incomplete current snapshot
+are never called deleted. A partial result is evidence of observed changes, not a complete
+workspace audit.
+
+Forced baselines reuse hashes and retained text blobs when size and nanosecond mtime match.
+Normal small-file delta scans still rehash contents, preserving restored-timestamp edit
+detection. Reuse can miss same-size edits with restored mtimes during a forced baseline;
+fingerprints can miss middle-only edits when size/mtime and sampled edges are unchanged.
+Large-file mtime changes count as fingerprint changes. Full text capture remains limited to
+2 MiB per file and 16 MiB of referenced text per task. Forced-run blob cleanup uses only
+remaining budget; unused blobs may remain until housekeeping removes the task. Metadata publication occurs after the scan;
+a blocking filesystem operation cannot be interrupted by a cooperative wall-time check.
+
+`effective()` only checks metadata and process identity. List/status/pending/wait and ownership
+checks do not snapshot an orphan's directory or persist a stop report. Such reports say the
+delta is pending until explicit stop/result/diff computes and freezes it in `.changes.json`.
+The global ownership lock never contains this scan. Live dashboard scans are separately
+bounded; unreconciled dead tasks show unknown counts without scanning.
+
+Locks record PID/start stamps and retire dead-owner generations by atomic rename before
+cleanup. A persistent one-byte `.lock.d.reap` file serializes reapers using OS locks, which
+release on process death. Live or unidentifiable holders are retained; timeout errors identify
+known holder PIDs and liveness. Failed retirement cleanup may leave a `.retired.*` directory
+without preventing acquisition. Avoid mixing older and newer launchers in one active state
+directory during rollout; existing baseline layout and provider sessions need no migration.
+The comparison policy changes for pre-fix baselines: previously captured paths that are now
+ignored can appear deleted, and switching a large file from a full hash to a fingerprint can
+appear modified. Start a fresh task baseline after rollout to compare under one policy.
+
+Offline acceptance uses a synthetic 50,000-file source tree plus 15,000 ignored files under
+`D:/Temp/baseline-fix/`; no Unity project scan is required. Before/after runtime copies,
+timings, suite outputs and budget evidence are retained in that scratch directory. The old
+reporting module is copied from `git show HEAD:neoxider_agents/reporting.py`, without modifying
+the index or worktree.
+
+Windows/Python 3.14.5, 2026-10-08, under concurrent offline verification:
+
+| Synthetic check | Seconds |
+|---|---:|
+| Old `begin_snapshot` (65,000 files) | 292.136 |
+| Bounded `begin_snapshot` | 20.142 |
+| Forced baseline with previous hashes (earlier fix validation) | 20.381 |
+| Full fake-provider task, exit 0 | 41.377 |
+| Orphan classification, including first Windows import | 0.030 |
+| List with five orphaned tasks | 0.172 |
+| Five status calls combined | 0.011 |
+
+The final measured baseline was partial: 22,875 of 50,001 Git candidates were hashed;
+27,126 were explicitly reported untracked. The scan stopped at its 20-second budget, with
+metadata publication adding about 0.1 seconds. The fake task includes the bounded start snapshot and
+final delta, so its total is larger than one scan budget. These measurements demonstrate
+bounded launch cost, not complete coverage or an idle-machine throughput claim. Exact values
+and provider output are in `D:/Temp/baseline-fix/evidence/timings.json` and the accompanying logs.
+
+Verification: before discovery ran 821 cases with four skips and no failures. After discovery
+ran 846 cases with four skips, one stale in-memory test assertion and one launcher timing
+failure under concurrent legacy Bash load (1.337 s against the unchanged 1 s gate). Final
+focused runs on the integrated reporting module passed all 48 tracking cases, 16 bounded
+baseline cases and the launcher timing case (0.591 s). Nine stale-lock cases also pass.
+All 22 targeted baseline/cleanup/growth/lock mutations are rejected; the nine benchmark gates pass
+before and after at CI margin 1, and all nine planted budget violations are caught.
+PowerShell entry and frontend toast checks pass. Standalone shell checks pass 365/365 and
+OpenCode checks pass 19/19 before and after; their nested control-suite rerun is omitted only
+in scratch because full discovery already exercised those same 50 cases. Exact suite outputs and native focused-run
+exit codes remain in the evidence directory; no timing budget was raised. Final cold-baseline
+and fake-provider timings use the same reporting fingerprint as final focused tests
+(`6232f180ce7f88c7b7a491ab71040708289779ed194ea8aed3b02ea87c15e8b4`).
+The forced-reuse observation is retained from the earlier fix validation.
+
 ## Phase 2B acceptance
 
 Phase 2B keeps every existing budget unchanged. Reproduce from this clone with
@@ -25,10 +113,10 @@ locked tail writer capped at 2 MiB by default, trimming with half-cap slack to a
 the tail on every line. Only `--log` retains the full provider stream. State reads perform
 lazy TTL cleanup without a timer process; running tasks and persistent logs are protected.
 Final-answer reads stream in chunks. Empty-change results avoid scanning unrelated tasks;
-dashboard refresh shares a workspace hash scan across tasks and never spawns polling helpers.
-Baselines hash content and copy bounded text once at start; git uses `--no-optional-locks`,
+dashboard refresh shares a bounded workspace scan across tasks; Git candidate enumeration
+spawns a hidden helper for Git workspaces. Baselines copy bounded text once at start; git uses `--no-optional-locks`,
 and directories without a git marker avoid invoking git.
-These baseline costs depend on project size and are separate from command polling budgets.
+Baseline scan costs are bounded independently of command polling budgets.
 
 The earlier Phase 2A measurements and platform limitations below remain historical evidence.
 
