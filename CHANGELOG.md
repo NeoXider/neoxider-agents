@@ -12,6 +12,11 @@ All notable changes to this project are documented here. Format follows
 
 ### Fixed
 
+- Python `send --now` retries control-file polling after Windows sharing violations and can
+  interrupt retry backoff. It resumes the same session with the pending inbox and the interrupted
+  delivery batch, and reports when the owner cannot confirm the handoff. Queued `-m` and `-f`
+  apply to the delivering turn and appear in `status`. Tested with a fake Codex subprocess.
+
 - A task that used up its automatic network retries keeps the provider's own error as its reason: only the retry note
   was left (`transient network transport failure; gave up after 5 automatic retries`), so a TLS handshake failure was
   recorded with category `unknown` instead of `tls`. This had kept CI red on every platform since the retries landed.

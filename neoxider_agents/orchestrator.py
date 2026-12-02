@@ -596,7 +596,7 @@ class AgentClient:
         try:
             from .state import Lock
             from .runtime import private_provider, pinned_argv
-            from .lifecycle import reviewed_resume, queued_event
+            from .lifecycle import reviewed_resume, queued_event, request_interrupt_locked
             options = {"--reviewed": reviewed, "reviewed_report_sha": reviewed_report_sha}
             reviewed_resume(self.store, name, options)
             with Lock(self.store.path(name, ".inbox")):
@@ -621,11 +621,8 @@ class AgentClient:
                 acceptance_started = True
                 record = self.store.enqueue_receipt_locked(name, message, identifier)
                 queued_event(self.store, name, record)
-                if now:
-                    from .process import signal_task
-                    atomic_write(self.store.path(name, ".control"), json.dumps(dict(action="interrupt",
-                        generation=meta.get("generation"), by="orchestrator", reason="send --now")))
-                    signal_task(meta)
+                if now and record["delivery_status"] != "delivered":
+                    request_interrupt_locked(self.store, name, meta)
             # The owner's terminal transition also holds .inbox. If enqueue lost that
             # race, launch a tracked safe drain after durability, never replay unknown attempts.
             current = self._read_owned(name, handle)

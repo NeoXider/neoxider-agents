@@ -564,9 +564,13 @@ bash agent.sh restart fix-readme "Keep the existing edits and finish the tests"
 bash agent.sh wait fix-readme
 ```
 
-Use `--now` when the current work must change immediately: it stops the current process tree
-and resumes with the new message plus queued messages. Tool edits already made remain on disk;
-an interrupted command may be incomplete. Plain `stop` preserves the session ID, inbox, log and
+Use `--now` when the current work must change immediately. The Python owner stops the current
+process tree and resumes the same session with the pending inbox and any batch interrupted by
+this request. The CLI reports `resuming (#N)` after the owner schedules the follow-up. If
+confirmation times out, the CLI returns an error identifying the saved message. Queued
+`-m MODEL` and `-f EFFORT` apply on delivery, with or without `--now`. The latest explicit
+value for each option in inbox order wins. An interruption can leave partial edits on disk.
+Plain `stop` preserves the session ID, inbox, log and
 any opt-in `PROGRESS.<task>.md`; repeated stops are harmless. Stop uses process-tree termination and cannot
 guarantee graceful native cancellation. `stop --all-mine` uses `AGENT_PARENT`, or
 `AGENT_ORCHESTRATOR_ID` when parent ownership is absent; it refuses if no ownership is available.

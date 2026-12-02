@@ -150,7 +150,12 @@ A running `send` returns `queued (#N)` and saves ordered messages atomically in
 `$AGENT_CLI_LOGS/NAME.inbox/`; the owner drains them in the same session after the turn,
 before finishing. A tracked `wait NAME` includes the drain. `reply` has identical behavior.
 Use `--now` only when the current work must change immediately; interruption can leave
-partial edits, so inspect the working tree before continuing. `stop` is idempotent and
+partial edits, so inspect the working tree before continuing. The Python owner resumes
+with the pending inbox and any batch interrupted by this request. The CLI prints
+`resuming (#N)` after the owner schedules the follow-up, or returns an error identifying
+the saved message if confirmation times out. On a Python-owned task, queued `-m` and
+`-f` apply on delivery, including with `--now`. The latest explicit value for each
+option in inbox order wins. `stop` is idempotent and
 preserves session, retained results/activity, inbox and any opt-in `PROGRESS.<task>.md`, with state `⏹ stopped`.
 `restart` defaults to checking `git status/diff` and continuing unfinished work;
 `--fresh` uses the stored original prompt/engine/model/effort/directory in a new session.

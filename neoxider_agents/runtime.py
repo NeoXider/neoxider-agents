@@ -2,6 +2,7 @@
 import json
 import os
 import signal
+import subprocess
 import threading
 import time
 from collections import deque
@@ -60,10 +61,29 @@ def pipe_closed():
     return stdout_closed()
 
 
+def consume_control_locked(store, name, generation, only_interrupt=False):
+    path = store.path(name, ".control")
+    try:
+        request = json.loads(path.read_text(encoding="utf-8"))
+        action = request.get("action")
+        if only_interrupt and action != "interrupt":
+            return {}
+        # A Windows reader can briefly block deletion. Retry the same request
+        # on the next poll and apply it once, after removing it under the lock.
+        path.unlink()
+    except (OSError, ValueError):
+        return {}
+    if request.get("generation") == generation and action in ("stop", "interrupt"):
+        return request
+    return {}
+
+
 def retry_wait(turn, delay):
     if delay <= 0:
         return True
     from .process import ControlSignal, pid_alive, pid_stamp
+    if turn.action == "failure":
+        turn.action = None
     parent_stamp = pid_stamp(turn.parent_pid)
     deadline = time.monotonic() + delay
     handlers = {}
@@ -75,15 +95,10 @@ def retry_wait(turn, delay):
         with ControlSignal(turn.name) as control:
             while time.monotonic() < deadline:
                 meta = turn.store.read(turn.name)
-                try:
-                    request = json.loads(turn.store.path(turn.name, ".control").read_text(encoding="utf-8"))
-                except (OSError, ValueError):
-                    request = {}
-                if meta.get("state") == "stopped" or (request.get("generation") == meta.get("generation") and request.get("action") == "stop"):
-                    turn.action, turn.reason, turn.by = "stop", request.get("reason", meta.get("reason", "stopped by orchestrator")), request.get("by", "orchestrator")
-                elif pipe_closed() or (meta.get("wait_pid") and not pid_alive(meta["wait_pid"], meta.get("wait_start", ""))) or (not os.environ.get("AGENT_DETACHED") and not pid_alive(turn.parent_pid, parent_stamp)):
+                turn.poll_control(meta)
+                if not turn.action and (pipe_closed() or (meta.get("wait_pid") and not pid_alive(meta["wait_pid"], meta.get("wait_start", ""))) or (not os.environ.get("AGENT_DETACHED") and not pid_alive(turn.parent_pid, parent_stamp))):
                     turn.action, turn.reason, turn.by = "stop", "launcher stopped", "user"
-                if turn.action == "stop":
+                if turn.action:
                     return False
                 control.wait(min(0.25, max(0, deadline - time.monotonic())))
         return True
@@ -112,6 +127,7 @@ class Turn:
         from .logs import enabled
         self.verbose = enabled(store.read(name).get("verbose", "0"))
         self.action = None
+        self.interrupt_serial = 0
         self.reason = ""
         self.by = ""
         self.output = deque(maxlen=32)
@@ -131,6 +147,25 @@ class Turn:
     def _signal(self, signum, frame):
         self.action, self.reason, self.by = "stop", "launcher stopped", "user"
         self.wake.set()
+
+    def apply_control_locked(self, meta):
+        if meta.get("state") == "stopped":
+            self.action, self.reason, self.by = "stop", meta.get("reason", "stopped by orchestrator"), meta.get("stopped_by", "orchestrator")
+            return
+        request = consume_control_locked(self.store, self.name, meta.get("generation"))
+        if request:
+            self.action = request["action"]
+            self.reason = request.get("reason", "stopped by orchestrator")
+            self.by = request.get("by", "orchestrator")
+            if self.action == "interrupt":
+                self.interrupt_serial = request.get("serial", 0)
+
+    def poll_control(self, meta):
+        if self.action:
+            return
+        if meta.get("state") == "stopped" or self.store.path(self.name, ".control").exists():
+            with Lock(self.store.path(self.name, ".inbox")):
+                self.apply_control_locked(self.store.read(self.name))
 
     def _pump(self, stream, log, output_filter):
         pending = b""
@@ -219,12 +254,8 @@ class Turn:
         try:
             with Lock(self.store.path(self.name, ".inbox")):
                 meta = self.store.read(self.name)
-                try:
-                    request = json.loads(self.store.path(self.name, ".control").read_text(encoding="utf-8"))
-                except (OSError, ValueError):
-                    request = {}
-                if meta.get("state") == "stopped" or (request.get("generation") == meta.get("generation") and request.get("action") == "stop"):
-                    self.action, self.reason, self.by = "stop", request.get("reason", meta.get("reason", "stopped by orchestrator")), request.get("by", "orchestrator")
+                self.apply_control_locked(meta)
+                if self.action:
                     return 130, output_filter, self.action, self.reason, self.by
                 self.tree = spawn(argv, str(prompt_path), self.directory, env, terminal=self.terminal)
             for sig in signals:
@@ -241,27 +272,13 @@ class Turn:
             with TailWriter(self.store.path(self.name, ".log"), enabled(self.store.read(self.name).get("keep_logs", "0"))) as log:
                 pump = threading.Thread(target=self._pump, args=(self.tree.process.stdout, log, output_filter), daemon=True)
                 pump.start()
-                previous = None
                 interval = 0.1
                 while self.tree.process.poll() is None:
                     own_meta = self.store.read(self.name)
-                    if own_meta.get("state") == "stopped":
-                        self.action, self.reason, self.by = "stop", own_meta.get("reason", "stopped by orchestrator"), own_meta.get("stopped_by", "orchestrator")
-                    try:
-                        stat = self.store.path(self.name, ".control").stat()
-                        version = stat.st_mtime_ns
-                        if version != previous:
-                            previous = version
-                            with Lock(self.store.path(self.name, ".inbox")):
-                                request = json.loads(self.store.path(self.name, ".control").read_text(encoding="utf-8"))
-                                self.store.path(self.name, ".control").unlink()
-                                if request.get("generation") == self.store.read(self.name).get("generation"):
-                                    self.action = request.get("action")
-                                    self.reason = request.get("reason", "stopped by orchestrator")
-                                    self.by = request.get("by", "orchestrator")
-                            interval = 0.1
-                    except (OSError, ValueError):
-                        pass
+                    self.poll_control(own_meta)
+                    if self.action:
+                        self.tree.kill()
+                        break
                     elapsed = time.monotonic() - started
                     activity = heartbeat.poll()
                     if activity:
@@ -300,8 +317,10 @@ class Turn:
                     interval = min(0.5, interval + 0.05)
                 try:
                     self.tree.process.wait(timeout=5)
-                except Exception:
+                except subprocess.TimeoutExpired:
                     self.tree.kill()
+                    if self.action == "interrupt":
+                        raise RuntimeError("interrupted provider did not exit after process-tree termination")
                 # Kill descendants retaining the pipe before waiting for pump EOF.
                 pump.join(0.25)
                 if pump.is_alive():

@@ -419,7 +419,7 @@ class Store:
         """
         return self.enqueue_receipt_locked(name, text, message_id)["sequence"]
 
-    def enqueue_receipt_locked(self, name, text, message_id=None):
+    def enqueue_receipt_locked(self, name, text, message_id=None, turn_options=None):
         """Queue one message and return its durable receipt. Caller holds the `.inbox` lock.
 
         Acceptance is a transaction: intent snapshot, then the queue file, then the
@@ -429,7 +429,8 @@ class Store:
         """
         from . import message_receipts
         return message_receipts.enqueue_locked(self, name, text, message_id=message_id,
-                                               generation=read_meta(self.path(name, ".meta")).get("generation", ""))
+                                               generation=read_meta(self.path(name, ".meta")).get("generation", ""),
+                                               turn_options=turn_options)
 
     # Durable receipts: additive sidecars outside the .inbox glob (see message_receipts).
     # The `*_locked` names assume the caller holds the `.inbox` lock; the plain names take it.
@@ -483,13 +484,14 @@ class Store:
         from . import message_receipts
         return message_receipts.mark_applied_locked(self, name, ref, note=note)
 
-    def batch_locked(self, name, include_unknown=True):
+    def batch_locked(self, name, include_unknown=True, interrupted=()):
         from . import message_receipts as mr
         mr.reconcile_locked(self, name)
         files = [path for path in self.inbox(name) if path.stem.isdigit()]
         if not include_unknown:
-            files = [path for path in files if mr.receipt_locked(self, name, int(path.stem))["delivery_status"]
-                     not in (mr.UNKNOWN, mr.ATTEMPTING)]
+            interrupted = set(interrupted)
+            files = [path for path in files if path in interrupted or
+                     mr.receipt_locked(self, name, int(path.stem))["delivery_status"] not in (mr.UNKNOWN, mr.ATTEMPTING)]
         return files, "\n\n".join("Message #%s:\n%s" % (int(path.stem), path.read_text(encoding="utf-8")) for path in files)
 
     def seen(self, name):

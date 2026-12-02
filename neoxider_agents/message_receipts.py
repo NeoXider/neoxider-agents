@@ -193,6 +193,10 @@ def _decode(text, name):
             raise ReceiptError("invalid acknowledgment digest")
     if record["delivery_status"] == ATTEMPTING and not record["attempt_generation"]:
         raise ReceiptError("attempt lacks generation")
+    options = record.get("turn_options", {})
+    if not isinstance(options, dict) or any(key not in ("model", "effort") or not isinstance(value, str)
+                                            for key, value in options.items()):
+        raise ReceiptError("invalid receipt turn options")
     return record
 
 
@@ -486,7 +490,7 @@ def enqueue(store, name, text, message_id=None, generation="", origin="enqueue")
         return enqueue_locked(store, name, text, message_id=message_id, generation=generation, origin=origin)
 
 
-def enqueue_locked(store, name, text, message_id=None, generation="", origin="enqueue"):
+def enqueue_locked(store, name, text, message_id=None, generation="", origin="enqueue", turn_options=None):
     """Accept one message: intent -> queue -> accepted. Caller holds the `.inbox` lock."""
     identifier = valid_id(message_id) if message_id else new_id()
     payload, raw = digest(text), str(text).encode("utf-8", "surrogatepass")
@@ -508,7 +512,10 @@ def enqueue_locked(store, name, text, message_id=None, generation="", origin="en
         sequence = existing["sequence"]
     else:
         sequence = allocate(store, name)
-        intent = append_locked(store, name, _blank(identifier, sequence, payload, len(raw), generation, origin, INTENT))
+        record = _blank(identifier, sequence, payload, len(raw), generation, origin, INTENT)
+        if turn_options:
+            record["turn_options"] = turn_options
+        intent = append_locked(store, name, record)
     try:
         box = store.path(name, ".inbox")
         box.mkdir(mode=0o700, exist_ok=True)

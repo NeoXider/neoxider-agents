@@ -15,13 +15,23 @@ def main():
     prompt = sys.stdin.buffer.read().decode("utf-8")
     turns = work / "turns"
     turn = len(turns.read_text().splitlines()) + 1 if turns.exists() else 1
-    session = sys.argv[1] if len(sys.argv) > 1 else "ses_fixture_" + str(os.getpid())
+    codex = sys.argv[1:2] == ["exec"]
+    fresh_session = "ses_fixture_" + str(os.getpid())
+    if codex:
+        args = sys.argv[2:]
+        session = args[-2] if args[0] == "resume" else fresh_session
+        (work / ("turn.%s.argv" % turn)).write_text(json.dumps(args), encoding="utf-8")
+    else:
+        session = sys.argv[1] if len(sys.argv) > 1 else fresh_session
     (work / ("turn.%s.prompt" % turn)).write_text(prompt, encoding="utf-8")
     (work / ("turn.%s.session" % turn)).write_text(session, encoding="utf-8")
     (work / "partial.txt").write_text("partial edit survives", encoding="utf-8")
     with turns.open("a", encoding="utf-8") as file:
         file.write("started\n")
-    print("session id: " + session, flush=True)
+    if codex:
+        print(json.dumps({"type": "thread.started", "thread_id": session}), flush=True)
+    else:
+        print("session id: " + session, flush=True)
     if os.environ.get("FIXTURE_PROVIDER_ERROR"):
         print("AGENT_PROVIDER_ERROR: usage limit until tomorrow", flush=True)
     print('{"type":"item.started","item":{"type":"command_execution","command":"fixture block"}}', flush=True)
@@ -47,7 +57,11 @@ def main():
     if os.environ.get("FIXTURE_EMPTY"):
         return 0
     print("---------- output ----------", flush=True)
-    print("ANSWER: " + prompt, flush=True)
+    if codex:
+        print(json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "ANSWER: " + prompt}}),
+              flush=True)
+    else:
+        print("ANSWER: " + prompt, flush=True)
     return 0
 
 

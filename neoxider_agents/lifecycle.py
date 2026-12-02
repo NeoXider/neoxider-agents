@@ -216,6 +216,44 @@ def stop(store, name, by="orchestrator", reason="stopped by orchestrator"):
     return 0
 
 
+def request_interrupt_locked(store, name, meta):
+    """Publish a generation-bound interrupt under the inbox lock, then wake the owner."""
+    from .process import signal_task
+    serial = int(meta.get("interrupt_requested") or 0) + 1
+    store.update(name, interrupt_requested=serial)
+    atomic_write(store.path(name, ".control"), json.dumps(dict(action="interrupt",
+                 generation=meta.get("generation"), serial=serial, by="orchestrator", reason="send --now")))
+    signal_task(meta)  # A missed wake is covered by the owner's control polling.
+    return serial
+
+
+def await_interrupt(store, name, generation, serial, timeout=5):
+    deadline = time.monotonic() + timeout
+    sleeper = Event()
+    while True:
+        meta = store.read(name)
+        if meta.get("generation") != generation:
+            return False
+        if int(meta.get("interrupt_handled") or 0) >= serial:
+            return True
+        if meta.get("state") != "running" or not owner_alive(meta) or time.monotonic() >= deadline:
+            return False
+        sleeper.wait(0.05)
+
+
+def batch_model_effort(store, name, files, provider, model, effort, overrides=None):
+    from .message_receipts import rows
+    queued = {receipt["sequence"]: receipt["turn_options"] for receipt in rows(store, name)
+              if receipt.get("turn_options")}
+    options = {}
+    for sequence in sorted(int(path.stem) for path in files):
+        options.update(queued.get(sequence, {}))
+    options.update(overrides or {})
+    if options:
+        return provider.resolve(options.get("model", model), options.get("effort", effort))
+    return model, effort
+
+
 def send(store, ref, text, opts):
     name = store.resolve(ref)
     resolved = select_options(store, name, opts)
@@ -228,6 +266,8 @@ def send(store, ref, text, opts):
         valid_id(opts["message_id"])
     missing_meta = not store.read(name)
     reviewed_resume(store, name, opts)
+    turn_options = {key: opts[key] for key in ("model", "effort") if key in opts}
+    serial = 0
     with Lock(store.path(name, ".inbox")):
         state = effective(store, name)
         if state in ("running", "idle"):
@@ -240,22 +280,29 @@ def send(store, ref, text, opts):
                 if not store.read(name).get("core_version"):
                     raise ValueError("send --now requires a Python owner; stop then send --flush for a legacy task")
             preflight(store, name, opts, False)
-            receipt = store.enqueue_receipt_locked(name, text, opts.get("message_id"))
+            receipt = store.enqueue_receipt_locked(name, text, opts.get("message_id"), turn_options)
             sequence = receipt["sequence"]
             queued_event(store, name, receipt)
             from .ux_tracking import record_history
             record_history(store, name, "send", sequence=sequence, now=bool(opts.get("--now")), queued=True)
-            if opts.get("--now"):
-                from .process import signal_task
-                meta = store.read(name)
-                if meta.get("core_version"):
-                    atomic_write(store.path(name, ".control"), json.dumps(dict(action="interrupt", generation=meta.get("generation"), by="orchestrator", reason="send --now")))
-                    signal_task(meta)
-                else:
-                    # Legacy owners cannot preserve their launcher after interruption.
-                    raise ValueError("send --now requires a Python owner; stop then send --flush for a legacy task")
-            print("[agent.sh] queued (#%s) task=%s" % (sequence, name))
-            return 0
+            if not opts.get("--now"):
+                print("[agent.sh] queued (#%s) task=%s" % (sequence, name))
+                return 0
+            if receipt["delivery_status"] == "delivered":
+                print("[agent.sh] already delivered (#%s) task=%s" % (sequence, name))
+                return 0
+            meta = store.read(name)
+            try:
+                serial = request_interrupt_locked(store, name, meta)
+            except OSError as error:
+                raise ValueError("could not request interruption for task '%s'; message #%s was saved in the inbox"
+                                 % (name, sequence)) from error
+    if serial:
+        if not await_interrupt(store, name, meta.get("generation"), serial):
+            raise ValueError("could not confirm interruption for task '%s'; message #%s was saved in the inbox"
+                             % (name, sequence))
+        print("[agent.sh] resuming (#%s) task=%s" % (sequence, name))
+        return 0
     if missing_meta:
         resolved, provider, model, effort, session = preflight(store, name, opts, True, session_override=ref)
     else:
@@ -269,7 +316,7 @@ def send(store, ref, text, opts):
             resolved["_generation"] = uuid.uuid4().hex
             with Lock(store.path(name, ".inbox")):
                 if not opts.get("--flush"):
-                    receipt = store.enqueue_receipt_locked(name, text, opts.get("message_id"))
+                    receipt = store.enqueue_receipt_locked(name, text, opts.get("message_id"), turn_options)
                     queued_event(store, name, receipt)
                     from .ux_tracking import record_history
                     record_history(store, name, "send", sequence=receipt["sequence"], now=False, queued=False)
@@ -277,12 +324,13 @@ def send(store, ref, text, opts):
                 if not files:
                     print("[agent.sh] inbox empty: " + name)
                     return 0
+                model, effort = batch_model_effort(store, name, files, provider, model, effort, turn_options)
                 store.update(name, state="running", core_version="2", exit="", engine=resolved["engine"], session=session,
                              parent=checked_parent(store, name, opts.get("parent", store.read(name).get("parent", "")),
                                                     store.read(name).get("parent", "")),
                              pid=os.getpid(), pid_start=pid_stamp(os.getpid()),
                              winpid=os.getpid() if os.name == "nt" else "", generation=resolved["_generation"],
-                             owns=resolved.get("owns", ""), dir=resolved["dir"])
+                             owns=resolved.get("owns", ""), dir=resolved["dir"], control_event="", control_signal="")
                 store.begin_delivery_locked(name, files, resolved.get("_generation", ""))
         return execute(store, name, resolved, provider, model, effort, session, prompt, True, files)
 
@@ -305,7 +353,7 @@ def run(store, name, prompt, opts, fresh=False):
                          generation=resolved["_generation"], state="running", engine=resolved["engine"],
                          resolved_model=model, effort=effort, model=model + ("-" + effort if effort else ""),
                          dir=resolved["dir"], pid=os.getpid(), pid_start=pid_stamp(os.getpid()),
-                         winpid=os.getpid() if os.name == "nt" else "")
+                         winpid=os.getpid() if os.name == "nt" else "", control_event="", control_signal="")
         if not fresh:
             atomic_write(store.path(name, ".log"), "")
             for suffix in (".activity.jsonl", ".history.jsonl", ".answer"):
@@ -328,11 +376,15 @@ def release_delivery(store, name, delivered, generation, outcome):
     if not delivered:
         return []
     with Lock(store.path(name, ".inbox")):
-        receipts = store.finish_delivery_locked(name, delivered, generation, delivered=False, outcome=outcome)
-        for receipt in receipts:
-            store.lifecycle_event(name, "delivery_unknown", dict(receipt_id=receipt["id"],
-                                  sequence=receipt["sequence"], revision=receipt["rev"]))
-        return receipts
+        return release_delivery_locked(store, name, delivered, generation, outcome)
+
+
+def release_delivery_locked(store, name, delivered, generation, outcome):
+    receipts = store.finish_delivery_locked(name, delivered, generation, delivered=False, outcome=outcome)
+    for receipt in receipts:
+        store.lifecycle_event(name, "delivery_unknown", dict(receipt_id=receipt["id"],
+                              sequence=receipt["sequence"], revision=receipt["rev"]))
+    return receipts
 
 
 def provider_limit_seen(turn_failure, output_filter):
@@ -557,14 +609,7 @@ def execute(store, name, opts, provider, model, effort, session, prompt, resume,
             reason = (cause + " (" + exhausted + ")") if cause else exhausted
             # The owner asked to be told when a worker finally gives up; AGENT_NOTIFY_RETRY_EXHAUSTED=0 mutes it.
             notify = notify or os.environ.get("AGENT_NOTIFY_RETRY_EXHAUSTED", "1") != "0"
-        if action == "interrupt":
-            notes.append("↻ INTERRUPTED+RESUMED task=%s session=%s\n" % (name, session))
-            code = 0
-            if delivered:
-                # The messages stay queued for redelivery; record an unknown attempt only.
-                release_delivery(store, name, delivered, generation, "interrupted; queued for redelivery")
-            delivered = []
-        elif retry_cause and retries < retry_cap:
+        if retry_cause and retries < retry_cap:
             retries += 1
             with TailWriter(store.path(name, ".log"), keep_logs) as log:
                 log.write("[agent.sh] RETRY %s/%s after %s\n" % (retries, retry_cap, retry_cause))
@@ -572,7 +617,13 @@ def execute(store, name, opts, provider, model, effort, session, prompt, resume,
             # A free-tier limit needs minutes, growing with each attempt; every other retry keeps its short backoff.
             pause = retry_exact or (retry_pause * retries if retry_pause else
                                     number_env("AGENT_RETRY_DELAY", provider.retry_delay(retries)))
-            if not retry_wait(turn, pause):
+            if retry_wait(turn, pause):
+                resume = bool(session)
+                if resume:
+                    provider.prepare_resume(session, opts["dir"])
+                continue
+            action, reason, by = turn.action, turn.reason, turn.by
+            if action == "stop":
                 block = record_stop(store, name, turn.by or "orchestrator", turn.reason, STOP_EXIT, "stopped", answer, turn.last_activity)
                 release_delivery(store, name, delivered, generation, "stopped during retry wait: " + turn.reason)
                 if quiet_answer:
@@ -583,11 +634,7 @@ def execute(store, name, opts, provider, model, effort, session, prompt, resume,
                 render_md(store, name)
                 finish_completion(store, name, notify)
                 return STOP_EXIT
-            resume = bool(session)
-            if resume:
-                provider.prepare_resume(session, opts["dir"])
-            continue
-        elif (action == "failure") or (output_filter and output_filter.final_failure(code)):
+        if action != "interrupt" and (action == "failure" or (output_filter and output_filter.final_failure(code))):
             reason = reason or (output_filter.final_failure(code) if output_filter else failure_reason(answer))
             from activity import redact
             reason = redact(reason)
@@ -621,8 +668,21 @@ def execute(store, name, opts, provider, model, effort, session, prompt, resume,
             finish_completion(store, name, notify)
             return code
         with Lock(store.path(name, ".inbox")):
-            # Publish known completion before unlink. A crash leaves a matching queue
-            # entry that batch reconciliation can remove without a second invocation.
+            from .runtime import consume_control_locked
+            interrupted = []
+            interrupt_serial = 0
+            if action == "interrupt":
+                code = 0
+                interrupt_serial = turn.interrupt_serial
+                # Only a current send --now request authorizes replay of this batch.
+                interrupted = delivered if interrupt_serial else []
+                release_delivery_locked(store, name, delivered, generation, "interrupted; inbox retained")
+                delivered = []
+            elif not action and not code:
+                # The provider may have completed before the owner saw the request.
+                # Settle that attempt normally and start the requested follow-up.
+                request = consume_control_locked(store, name, generation, only_interrupt=True)
+                interrupt_serial = request.get("serial", 0)
             if code == 0 and action != "interrupt" and not answer.strip():
                 code = 3
                 reason = "provider returned an empty answer; inspect the working tree (changes may have landed)"
@@ -634,11 +694,19 @@ def execute(store, name, opts, provider, model, effort, session, prompt, resume,
                                           dict(receipt_id=receipt["id"], sequence=receipt["sequence"], revision=receipt["rev"]))
             from .message_receipts import cleanup_completed_locked
             cleanup_completed_locked(store, name)
-            files, batch = store.batch_locked(name, include_unknown=False)
+            files, batch = store.batch_locked(name, include_unknown=False, interrupted=interrupted)
             if files and code == 0 and turns < number_env("AGENT_INBOX_MAX_TURNS", 32) and session and provider.supports_resume:
                 delivered, prompt, resume = files, batch, True
+                model, effort = batch_model_effort(store, name, files, provider, model, effort)
                 turns += 1
                 store.begin_delivery_locked(name, delivered, generation, turn=turns)
+                fields = dict(model=model + ("-" + effort if effort else ""), resolved_model=model, effort=effort)
+                if interrupt_serial:
+                    fields["interrupt_handled"] = interrupt_serial
+                store.update(name, **fields)
+                if action == "interrupt":
+                    notes.append("↻ INTERRUPTED+RESUMED task=%s session=%s\n" % (name, session))
+                    retries = 0
                 continue
             # Unknown attempts remain visible but require an explicit caller retry.
             files = store.inbox(name)

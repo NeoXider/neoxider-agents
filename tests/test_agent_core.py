@@ -83,10 +83,12 @@ class CoreTests(unittest.TestCase):
             time.sleep(0.025)
         self.fail("readiness deadline exceeded")
 
-    def start(self, name="task", blocked="1", **extra):
+    def start(self, name="task", blocked="1", engine="fixture", owner_code="", run_options=(), **extra):
         env = dict(self.env, FIXTURE_BLOCK_TURNS=blocked, **extra)
-        job = subprocess.Popen([sys.executable, str(ROOT / "agent.py"), "run", "-e", "fixture", "-t", name,
-                                "-C", self.work.as_posix(), "--no-progress", "--no-terse", "ORIGINAL"], cwd=str(ROOT), env=env,
+        entry = ["-c", owner_code + "\nfrom agent import main\nraise SystemExit(main())"] if owner_code else [str(ROOT / "agent.py")]
+        job = subprocess.Popen([sys.executable, *entry, "run", "-e", engine, "-t", name,
+                                "-C", self.work.as_posix(), "--no-progress", "--no-terse", *run_options, "ORIGINAL"],
+                               cwd=str(ROOT), env=env,
                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8", errors="replace", **hidden_kwargs())
         self.jobs.append((job, name))
         self.until(lambda: (self.work / "turn.1.started").exists())
@@ -182,6 +184,102 @@ class CoreTests(unittest.TestCase):
         self.assertFalse((self.work / "turn.1.finished").exists())
         self.assertEqual(self.store.session("task"), sid)
         self.assertEqual((self.work / "turn.2.prompt").read_text(), "Message #1:\nEARLIER\n\nMessage #2:\nINTERRUPT")
+
+    def start_codex(self, **kwargs):
+        codex_bin = self.env["FIXTURE_SCRIPT"]
+        self.env = dict(self.env, AGENT_CODEX_BIN=codex_bin, CODEX_HOME=str(self.base / "codex"),
+                        AGENT_PROVIDER_DIR=str(ROOT / "providers"))
+        return self.start(engine="codex", run_options=("-m", "gpt-6.2-astra", "-f", "medium"), **kwargs)
+
+    def test_codex_interrupt_survives_windows_sharing_violation_without_wake(self):
+        job = self.start_codex(owner_code="""
+import os
+from pathlib import Path
+unlink = Path.unlink
+def deny_first_control_delete(path, *args, **kwargs):
+    marker = path.parent / 'sharing-violation'
+    if path.suffix == '.control' and not marker.exists():
+        marker.touch()
+        if os.name == 'nt':
+            with path.open('rb'):
+                return unlink(path, *args, **kwargs)
+        raise PermissionError('simulated Windows sharing violation')
+    return unlink(path, *args, **kwargs)
+Path.unlink = deny_first_control_delete
+""")
+        sid = self.store.session("task")
+        previous = self.store.read("task")
+        self.store.update("task", control_event="")
+        self.okay("send", "task", "EARLIER")
+        self.assertIn("resuming (#2)", self.okay("send", "task", "--now", "INTERRUPT"))
+        self.assertFalse(pid_alive(previous["provider_pid"], previous["provider_start"]))
+        self.until(lambda: (self.work / "turn.2.started").exists(), seconds=5)
+        self.assertIn("INTERRUPTED+RESUMED", self.finish(job))
+        self.assertTrue((self.store.root / "sharing-violation").exists())
+        self.assertFalse((self.work / "turn.1.finished").exists())
+        self.assertEqual((self.work / "turn.2.session").read_text(), sid)
+        self.assertEqual((self.work / "turn.2.prompt").read_text(), "Message #1:\nEARLIER\n\nMessage #2:\nINTERRUPT")
+        self.assertEqual([r["delivery_status"] for r in self.store.receipts("task")], ["delivered", "delivered"])
+
+    def test_codex_interrupt_applies_model_and_effort_to_resumed_session(self):
+        job = self.start_codex(blocked="1 2")
+        sid = self.store.session("task")
+        self.okay("send", "task", "--now", "-m", "gpt-6.2-sol", "-f", "high", "INTERRUPT")
+        self.until(lambda: (self.work / "turn.2.started").exists(), seconds=5)
+        args = json.loads((self.work / "turn.2.argv").read_text())
+        self.assertEqual(args[-2], sid)
+        self.assertEqual(args[args.index("-m") + 1], "gpt-6.2-sol")
+        self.assertIn('model_reasoning_effort="high"', args)
+        self.assertIn("codex/gpt-6.2-sol-high", self.okay("status", "task"))
+        self.release(2)
+        self.finish(job)
+
+    def test_codex_queued_model_applies_on_the_next_turn(self):
+        job = self.start_codex()
+        self.assertIn("queued (#1)", self.okay("send", "task", "-m", "gpt-6.2-sol", "QUEUED"))
+        self.assertFalse((self.work / "turn.2.started").exists())
+        self.release(1)
+        self.finish(job)
+        args = json.loads((self.work / "turn.2.argv").read_text())
+        self.assertEqual(args[args.index("-m") + 1], "gpt-6.2-sol")
+
+    def test_interrupt_redelivers_the_active_inbox_batch(self):
+        job = self.start(blocked="1 2")
+        self.okay("send", "task", "FIRST")
+        self.release(1)
+        self.until(lambda: (self.work / "turn.2.started").exists())
+        self.okay("send", "task", "--now", "SECOND")
+        self.finish(job)
+        self.assertFalse((self.work / "turn.2.finished").exists())
+        self.assertEqual((self.work / "turn.3.prompt").read_text(), "Message #1:\nFIRST\n\nMessage #2:\nSECOND")
+        self.assertEqual([r["delivery_status"] for r in self.store.receipts("task")], ["delivered", "delivered"])
+
+    def test_interrupt_reports_when_owner_cannot_process_control(self):
+        self.start(owner_code="""
+from pathlib import Path
+read_text = Path.read_text
+def block_control(path, *args, **kwargs):
+    text = read_text(path, *args, **kwargs)
+    if path.suffix == '.control' and '"interrupt"' in text:
+        raise PermissionError('control unreadable')
+    return text
+Path.read_text = block_control
+""")
+        result = self.cli("send", "task", "--now", "INTERRUPT")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("could not confirm interruption", result.stdout)
+        self.assertNotIn("queued (#1)", result.stdout)
+        self.assertEqual(self.store.receipt("task", 1)["delivery_status"], "pending")
+
+    def test_interrupt_during_retry_delay_skips_the_retry(self):
+        (self.work / "fail-turn-1").touch()
+        job = self.start(blocked="2", FIXTURE_RETRY="1", AGENT_RETRIES="1", AGENT_RETRY_DELAY="30")
+        self.until(lambda: "RETRY" in self.store.path("task", ".log").read_text(encoding="utf-8"))
+        self.okay("send", "task", "--now", "INTERRUPT THE BACKOFF")
+        self.until(lambda: (self.work / "turn.2.started").exists(), seconds=5)
+        self.assertEqual((self.work / "turn.2.prompt").read_text(), "Message #1:\nINTERRUPT THE BACKOFF")
+        self.release(2)
+        self.assertIn("INTERRUPTED+RESUMED", self.finish(job))
 
     def test_stop_reaches_launcher_and_preserves_inbox_progress(self):
         job = self.start()

@@ -640,9 +640,17 @@ acknowledgement may replay the batch. Inspect partial edits before recovery.
 On a settled task, `send` resumes immediately. `reply` is the identical compatibility alias;
 `reply NAME --prompt-file F` reads the file as the message.
 
+For Python-owned tasks, `send -m MODEL -f EFFORT` applies the supplied options to the
+turn that delivers the message. Within a batch, the latest explicit value for each
+option in inbox order wins. `status` shows the model and effort selected for that turn.
+
 Prefer a queued `send` when the current work can finish. Use `send NAME --now "message"` only
-when it must change immediately: stop the current process tree, keep the session and resume
-with the new message plus the existing inbox. An interrupted tool may have applied partial
+when it must change immediately. The Python owner stops the current process tree, keeps the
+session and resumes with the new message, pending inbox messages and any batch interrupted
+by this request. The CLI reports `resuming (#N)` after the owner schedules that turn.
+If the owner cannot confirm within five seconds, the CLI returns an error and identifies
+the durable inbox message. Check its receipt for delivery.
+An interrupted tool may have applied partial
 edits; tell the agent to inspect them before continuing. Stop uses process-tree termination:
 it cannot undo writes, guarantee graceful native cancellation or guarantee a tool finished cleanly.
 
