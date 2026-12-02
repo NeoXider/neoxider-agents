@@ -22,7 +22,7 @@ COMMANDS = {
     "pending": "[--strict]", "wait": "[NAME|GLOB...] [--timeout SECONDS] [--poll SECONDS] [--strict]",
     "clean": "[--all] [--purge] [-n|--dry-run]", "prune": "[--all] [--purge] [-n|--dry-run]",
     "doctor": "[--deep|--json]", "provider-info": "ENGINE",
-    "limits": "[-e ENGINE] [--probe] [--json]  (usage left on a provider, read from its own logs; --probe spends one call only after the recorded reset)",
+    "limits": "[-e ENGINE] [--probe [--force]] [--json]  (usage left on a provider, read from its own logs; --probe spends one call after the recorded reset or once the refusal is older than AGENT_LIMITS_RECHECK_MIN, --force probes now)",
     "install": "ENGINE... [--method npm|script] [--force] [-n|--dry-run]  (install an agent CLI by its vendor's route)",
     "update": "[ENGINE...|--all] [-n|--dry-run]  (update agent CLIs the way they were installed)",
     "models": "[-e ENGINE] [--provider ID] [-m MODEL] [--refresh] [--json]",
@@ -138,7 +138,7 @@ def parse(command, argv):
     if command == "doctor":
         switches.update(("--deep", "--json"))
     if command == "limits":
-        switches.update(("--probe", "--json"))
+        switches.update(("--probe", "--json", "--force"))
         operands.update({"-e": "engine", "--engine": "engine"})
     if command in ("install", "update"):
         switches.update(("-n", "--dry-run", "--force" if command == "install" else "--all"))

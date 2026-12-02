@@ -6,7 +6,7 @@ import sys
 import tempfile
 import time
 import unittest
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -82,6 +82,39 @@ class LimitsTests(unittest.TestCase):
                 mock.patch.object(limits, "probe_codex", return_value=(limits.AVAILABLE, "answered")) as probe:
             write_session(home, [refusal(datetime.now() - timedelta(minutes=5))])
             code = limits.command({"--probe": True}, [])
+            probe.assert_called_once()
+            self.assertEqual(0, code)
+
+    def test_a_successful_turn_after_the_refusal_makes_it_stale(self):
+        with tempfile.TemporaryDirectory() as home:
+            write_session(home, [refusal(datetime.now() + timedelta(days=1)), rate_event(3.0, 40.0)])
+            report = limits.read_codex(home)
+            self.assertEqual(limits.AVAILABLE, report["state"])
+            self.assertIsNone(report["reset"])
+
+    def test_a_capped_turn_after_the_refusal_keeps_it_limited(self):
+        with tempfile.TemporaryDirectory() as home:
+            write_session(home, [refusal(datetime.now() + timedelta(days=1)), rate_event(100.0, 100.0)])
+            self.assertEqual(limits.LIMITED, limits.read_codex(home)["state"])
+
+    def test_a_window_whose_reset_has_passed_no_longer_caps(self):
+        with tempfile.TemporaryDirectory() as home:
+            old = json.loads(rate_event(100.0, 50.0))
+            old["timestamp"] = (datetime.now(timezone.utc) - timedelta(hours=6)).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+            write_session(home, [json.dumps(old)])
+            self.assertEqual(limits.AVAILABLE, limits.read_codex(home)["state"])
+
+    def test_an_old_refusal_is_rechecked_before_its_stated_reset(self):
+        with tempfile.TemporaryDirectory() as home, mock.patch.dict(os.environ, {"CODEX_HOME": home}),                 mock.patch.object(limits, "probe_codex", return_value=(limits.AVAILABLE, "answered")) as probe:
+            write_session(home, [refusal(datetime.now() + timedelta(days=1))], age=2 * 3600)
+            code = limits.command({"--probe": True}, [])
+            probe.assert_called_once()
+            self.assertEqual(0, code)
+
+    def test_force_probes_a_recent_refusal_at_once(self):
+        with tempfile.TemporaryDirectory() as home, mock.patch.dict(os.environ, {"CODEX_HOME": home}),                 mock.patch.object(limits, "probe_codex", return_value=(limits.AVAILABLE, "answered")) as probe:
+            write_session(home, [refusal(datetime.now() + timedelta(days=1))])
+            code = limits.command({"--probe": True, "--force": True}, [])
             probe.assert_called_once()
             self.assertEqual(0, code)
 

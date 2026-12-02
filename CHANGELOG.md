@@ -6,6 +6,8 @@ All notable changes to this project are documented here. Format follows
 
 ## [Unreleased]
 
+- `limits` no longer trusts a stale refusal: a successful turn logged after the "try again at" line makes it stale, a window whose own reset has passed no longer counts as capped, and `--probe` re-checks an old refusal every `AGENT_LIMITS_RECHECK_MIN` minutes (default 60) even before the stated reset, because a provider can lift the limit early. `--force` probes at once. Seen live: Codex said "try again at Dec 3rd 4:31 PM" yet answered again the same morning, while `limits --probe` kept skipping. Tests: `tests/test_limits.py`.
+
 - Claude Code's `{"type":"system","subtype":"api_retry"}` backoff notice no longer stops a task: Claude repeats the request itself (up to its `max_retries`), and a real failure still arrives as an error result. The watchdog treated the notice's `"error": "unknown"` field as a provider failure, so busy unattended runs ended with `error unknown`, exit 126, after the first transient API hiccup. Activity logs now show it as `retry`. Test: `tests/test_claude_api_retry_signal.py`.
 
 ### Fixed

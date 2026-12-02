@@ -272,7 +272,9 @@ notification, so the user sees nothing. If you already launched that way, attach
 Codex prints its limits only inside its terminal UI (`codex doctor` is silent headless), so `limits` reads them from
 Codex's own session logs (`~/.codex/sessions`, or `CODEX_HOME`): the `rate_limits` windows and a refused turn's
 "try again at" time. Exit 0 available, 3 limited, 1 unknown. Before routing work to Codex, run it; a scheduled check
-can poll it cheaply because nothing is spent while the reset time is still ahead.
+can poll it cheaply. A refusal followed by a successful turn is ignored as stale. `--probe` spends its one call after the
+recorded reset, and also once the refusal is older than `AGENT_LIMITS_RECHECK_MIN` (default 60): providers lift limits
+earlier than they say (credits bought, a plan change). `--force` probes at once.
 
 ## Discover models and check the requested route
 
