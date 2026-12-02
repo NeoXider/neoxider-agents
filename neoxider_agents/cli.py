@@ -22,6 +22,7 @@ COMMANDS = {
     "pending": "[--strict]", "wait": "[NAME|GLOB...] [--timeout SECONDS] [--poll SECONDS] [--strict]",
     "clean": "[--all] [--purge] [-n|--dry-run]", "prune": "[--all] [--purge] [-n|--dry-run]",
     "doctor": "[--deep|--json]", "provider-info": "ENGINE",
+    "limits": "[-e ENGINE] [--probe] [--json]  (usage left on a provider, read from its own logs; --probe spends one call only after the recorded reset)",
     "models": "[-e ENGINE] [--provider ID] [-m MODEL] [--refresh] [--json]",
     "swarm": "record TASK --role ROLE --verdict pass|fail --gate review:pass|fail|n/a [--note TEXT] [--override TEXT] | score [--json] | map show|set ROLE ROUTE[,ROUTE...]|unset ROLE | plan OBJECTIVE [--route ENGINE/MODEL] [--json]",
     "ultra": "(alias for swarm)",
@@ -134,6 +135,9 @@ def parse(command, argv):
         switches.update(("--all", "--purge", "-n", "--dry-run"))
     if command == "doctor":
         switches.update(("--deep", "--json"))
+    if command == "limits":
+        switches.update(("--probe", "--json"))
+        operands.update({"-e": "engine", "--engine": "engine"})
     if command in ("models", "probe"):
         operands.update({"-e": "engine", "--engine": "engine", "-m": "model", "--model": "model"})
         switches.add("--json")
@@ -467,6 +471,9 @@ def main(argv=None):
         if command == "completion":
             from .completion import complete
             return complete(opts, args)
+        if command == "limits":
+            from .limits import command as limits_command
+            return limits_command(opts, args)
         from .state import Store
         store = Store()
         return dispatch(command, opts, args, store)

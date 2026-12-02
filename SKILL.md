@@ -262,6 +262,18 @@ notification, so the user sees nothing. If you already launched that way, attach
   sweep. It reports unread results/attention; `last NAME` or `wait NAME` acknowledges results,
   and `pending --strict` exits 3 when something is unread.
 
+## Check how much usage a provider has left
+
+```powershell
+& $SK limits                 # codex: limited, reset 2026-12-03 14:14 / codex: available, short window 34%, weekly 80%
+& $SK limits --probe --json  # one tiny call, spent only after the recorded reset time
+```
+
+Codex prints its limits only inside its terminal UI (`codex doctor` is silent headless), so `limits` reads them from
+Codex's own session logs (`~/.codex/sessions`, or `CODEX_HOME`): the `rate_limits` windows and a refused turn's
+"try again at" time. Exit 0 available, 3 limited, 1 unknown. Before routing work to Codex, run it; a scheduled check
+can poll it cheaply because nothing is spent while the reset time is still ahead.
+
 ## Discover models and check the requested route
 
 ```powershell
