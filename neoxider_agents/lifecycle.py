@@ -495,6 +495,7 @@ def execute(store, name, opts, provider, model, effort, session, prompt, resume,
             finish_completion(store, name, notify)
             return code
         retry_cause, retry_cap, retry_pause, retry_exact = "", 0, 0, 0
+        parsed_error = network_wait = ""
         if code and action != "interrupt":
             if not delivered:
                 retry_cause = provider.retry_reason(retry_output, code, session)
@@ -550,7 +551,10 @@ def execute(store, name, opts, provider, model, effort, session, prompt, resume,
             exhausted = "%s; gave up after %s automatic retries" % (retry_cause, retries)
             with TailWriter(store.path(name, ".log"), keep_logs) as log:
                 log.write("[agent.sh] RETRIES EXHAUSTED %s/%s: %s\n" % (retries, retry_cap, retry_cause))
-            reason = (reason + " (" + exhausted + ")") if reason else exhausted
+            # The provider's own error stays the reason, so the failure keeps its category (tls, network):
+            # with only the retry note left, a TLS handshake failure was recorded as `unknown`.
+            cause = reason or parsed_error or network_wait
+            reason = (cause + " (" + exhausted + ")") if cause else exhausted
             # The owner asked to be told when a worker finally gives up; AGENT_NOTIFY_RETRY_EXHAUSTED=0 mutes it.
             notify = notify or os.environ.get("AGENT_NOTIFY_RETRY_EXHAUSTED", "1") != "0"
         if action == "interrupt":

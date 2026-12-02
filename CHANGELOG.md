@@ -6,6 +6,12 @@ All notable changes to this project are documented here. Format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- A task that used up its automatic network retries keeps the provider's own error as its reason: only the retry note
+  was left (`transient network transport failure; gave up after 5 automatic retries`), so a TLS handshake failure was
+  recorded with category `unknown` instead of `tls`. This had kept CI red on every platform since the retries landed.
+
 ### Added
 
 - **Devin and Junie engines.** `-e devin` runs Cognition's Devin CLI and `-e junie` JetBrains' Junie CLI, both through
