@@ -1,0 +1,11 @@
+{
+  "label": "Junie",
+  "models": [],
+  "efforts": [],
+  "default_model": "",
+  "default_effort": "",
+  "limits": null,
+  "resolved_label": "Junie default",
+  "model_labels": {},
+  "supports_resume": true
+}

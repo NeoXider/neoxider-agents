@@ -6,6 +6,27 @@ All notable changes to this project are documented here. Format follows
 
 ## [Unreleased]
 
+### Added
+
+- **Devin and Junie engines.** `-e devin` runs Cognition's Devin CLI and `-e junie` JetBrains' Junie CLI, both through
+  their ACP servers (`devin acp`, `junie --acp=true --skip-update-check`). The ACP client Kimi used is now shared
+  (`neoxider_agents/acp.py`, `python -m neoxider_agents.acp --engine ENGINE`): the prompt travels inside JSON-RPC,
+  never on argv; messages, tool calls and the session id stream back, `send`/`reply` resume the session, and
+  permission prompts are approved for unattended work and refused for chat-only runs. On Windows the managed
+  `junie.bat` shim is resolved to the versioned `junie.exe` it would start. Devin's INFO span logging is muted with
+  `RUST_LOG=error` unless set. Verified live with Devin 3000.15.14 (`ask -e devin` → done, session saved); Junie
+  26.11.4 answered over ACP but its account had no model available, which now classifies as an access failure.
+- **`glm` engine: the Z.ai GLM Coding Plan.** Z.ai ships no headless CLI that bills the plan (its ZCode CLI mints a
+  pay-as-you-go key in `-p` mode), and documents Claude Code with its Anthropic-compatible endpoint instead. `-e glm`
+  runs Claude Code with `ANTHROPIC_BASE_URL=https://api.z.ai/api/anthropic`, the key from `ZAI_API_KEY` (or
+  `GLM_API_KEY`) and GLM models (`glm-5.3` default, `flash` → `glm-5.3-flash`), set on that process only and with its
+  own `CLAUDE_CONFIG_DIR`, so the owner's Claude Code login, settings and history are never redirected.
+- **`neoxider install ENGINE...` and `neoxider update [ENGINE...|--all]`.** Install an agent CLI by its vendor's route
+  (official installer script, or npm with `--method npm`), or update every installed one the way it was installed:
+  npm under npm's global prefix, else the CLI's own self-update (`claude update`, `kimi upgrade`, `opencode upgrade`,
+  `devin update`, `junie update`, `codex update`) when its `--help` lists it, else the vendor installer again. Every
+  command is printed before it runs; `--dry-run` prints the plan only. `glm` installs and updates Claude Code.
+
 - `wait` also sees a foreground OpenCode command (logged only when it completes, run under the shared pty daemon): a long job the daemon started within seconds of the task's last log write counts as the task's own, so a running release build is no longer stopped as a hang.
 
 - `wait` does not stop a quiet worker when the Windows process table cannot be read (the query timed out under a Unity build and a waiting release build looked hung); the query timeout is now 90 s.

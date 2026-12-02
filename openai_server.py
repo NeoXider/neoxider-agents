@@ -199,7 +199,7 @@ def read_log(name):
         return ""
 
 
-_PROVIDER_NOISE_RE = re.compile(r"^(?:\[(?:agent-activity|opencode|codex|kimi|gemini|claude)\] "
+_PROVIDER_NOISE_RE = re.compile(r"^(?:\[(?:agent-activity|opencode|codex|kimi|gemini|claude|devin|junie|glm)\] "
                                 r"|session id: |AGENT_PROVIDER_ERROR: |!! TIMEOUT: )")
 
 

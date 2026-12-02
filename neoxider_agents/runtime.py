@@ -151,7 +151,7 @@ class Turn:
         if line.endswith("\r\n"):
             line = line[:-2] + "\n"
         from .diagnostics import classify_failure
-        if self.provider.engine in ("codex", "opencode", "kimi", "claude") and line.lstrip().startswith("{"):
+        if self.provider.engine in ("codex", "opencode", "kimi", "devin", "junie", "claude", "glm") and line.lstrip().startswith("{"):
             log.write(line)
         fragments = output_filter.feed(line)
         # Codex's parser owns the retry/terminal distinction. In particular, a

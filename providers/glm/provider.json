@@ -1,0 +1,21 @@
+{
+  "label": "GLM (Z.ai Coding Plan)",
+  "models": [
+    "glm-5.3",
+    "glm-5.3-flash",
+    "glm-5.2",
+    "glm-4.7-flash"
+  ],
+  "efforts": [],
+  "default_model": "glm-5.3",
+  "default_effort": "",
+  "limits": null,
+  "resolved_label": "GLM-5.3",
+  "model_labels": {
+    "glm-5.3": "GLM-5.3",
+    "glm-5.3-flash": "GLM-5.3 Flash",
+    "glm-5.2": "GLM-5.2",
+    "glm-4.7-flash": "GLM-4.7 Flash (free)"
+  },
+  "supports_resume": true
+}

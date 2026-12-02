@@ -23,6 +23,8 @@ COMMANDS = {
     "clean": "[--all] [--purge] [-n|--dry-run]", "prune": "[--all] [--purge] [-n|--dry-run]",
     "doctor": "[--deep|--json]", "provider-info": "ENGINE",
     "limits": "[-e ENGINE] [--probe] [--json]  (usage left on a provider, read from its own logs; --probe spends one call only after the recorded reset)",
+    "install": "ENGINE... [--method npm|script] [--force] [-n|--dry-run]  (install an agent CLI by its vendor's route)",
+    "update": "[ENGINE...|--all] [-n|--dry-run]  (update agent CLIs the way they were installed)",
     "models": "[-e ENGINE] [--provider ID] [-m MODEL] [--refresh] [--json]",
     "swarm": "record TASK --role ROLE --verdict pass|fail --gate review:pass|fail|n/a [--note TEXT] [--override TEXT] | score [--json] | map show|set ROLE ROUTE[,ROUTE...]|unset ROLE | plan OBJECTIVE [--route ENGINE/MODEL] [--json]",
     "ultra": "(alias for swarm)",
@@ -138,6 +140,10 @@ def parse(command, argv):
     if command == "limits":
         switches.update(("--probe", "--json"))
         operands.update({"-e": "engine", "--engine": "engine"})
+    if command in ("install", "update"):
+        switches.update(("-n", "--dry-run", "--force" if command == "install" else "--all"))
+        if command == "install":
+            operands["--method"] = "method"
     if command in ("models", "probe"):
         operands.update({"-e": "engine", "--engine": "engine", "-m": "model", "--model": "model"})
         switches.add("--json")
@@ -474,6 +480,9 @@ def main(argv=None):
         if command == "limits":
             from .limits import command as limits_command
             return limits_command(opts, args)
+        if command in ("install", "update"):
+            from .installer import command as install_command
+            return install_command(command, opts, args)
         from .state import Store
         store = Store()
         return dispatch(command, opts, args, store)

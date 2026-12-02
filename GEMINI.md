@@ -1,7 +1,7 @@
 # neoxider-agents — agent instructions (Gemini CLI)
 
 This repo is the Python `neoxider_agents/` core + native launchers + `gui.py`/`gui.html`: a non-interactive wrapper for launching
-and managing CLI coding subagents (Codex, Claude Code, Kimi Code, opencode, Gemini CLI) across a
+and managing CLI coding subagents (Codex, Claude Code, Kimi Code, opencode, Gemini CLI, Devin, Junie, GLM via Z.ai) across a
 tracked task state and a redacted activity digest, plus an optional zero-dependency local web GUI.
 
 Gemini CLI doesn't read the cross-tool `AGENTS.md` convention (Codex CLI and opencode
@@ -38,7 +38,7 @@ $SK = './agent.ps1'
 & $SK -p prompt.txt                          # file prompt; or pipe text into & $SK -
 & $SK run  -t <name> -C <dir> "<prompt>"     # tracked foreground task
 & $SK run  -e kimi -t <name> -C <dir> "..."  # Kimi Code, Kimi K3 by default
-& $SK run  -e claude -t <name> -C <dir> "..." # -e: codex|claude|kimi|opencode|gemini
+& $SK run  -e claude -t <name> -C <dir> "..." # -e: codex|claude|kimi|opencode|gemini|devin|junie|glm
 & $SK fan  -t <base> -C <dir> "p1" "p2" ...   # N parallel background tasks (<base>-01, -02, ...)
 & $SK send <name> "<message>"                 # queue while running; resume otherwise (reply is an alias)
 & $SK send <name> --prompt-file F             # options also work after the task name

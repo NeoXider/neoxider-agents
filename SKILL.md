@@ -1,6 +1,6 @@
 ---
 name: neoxider-agents
-description: Delegate and coordinate CLI coding workers through neoxider launchers (Codex, Claude Code, Kimi Code, OpenCode or Gemini), inspect their results, send durable follow-ups and recover settled tasks. Use for CLI fleet work or an explicit CLI/model request; normally create workers only for tasks estimated at 15 minutes or more of useful work, keep smaller work local, and honor the requested native/CLI route.
+description: Delegate and coordinate CLI coding workers through neoxider launchers (Codex, Claude Code, Kimi Code, OpenCode, Gemini, Devin, Junie or GLM via Z.ai), inspect their results, send durable follow-ups and recover settled tasks. Use for CLI fleet work or an explicit CLI/model request; normally create workers only for tasks estimated at 15 minutes or more of useful work, keep smaller work local, and honor the requested native/CLI route.
 ---
 
 # CLI Subagents (Codex Orchestration)

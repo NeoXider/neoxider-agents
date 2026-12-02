@@ -13,8 +13,12 @@ from functools import lru_cache
 from threading import Event
 
 ROOT = Path(__file__).resolve().parent.parent
-ENGINES = ("codex", "claude", "kimi", "opencode", "gemini")
-FAILURE = re.compile(r"usage limit|rate.?limit|quota exceeded|insufficient (quota|credit)|payment required|requires a newer version of|unrecognized_model|issue with the selected model|model[^.?!]*(not found|unavailable|unknown)|unauthoriz|invalid api key|authentication (failed|error)|token expired|session expired|not logged in|please (run|log ?in)", re.I)
+ENGINES = ("codex", "claude", "kimi", "opencode", "gemini", "devin", "junie", "glm")
+# Engines that speak through the shared ACP client (neoxider_agents.acp) and its JSON events.
+ACP_ENGINES = ("kimi", "devin", "junie")
+# Engines whose process is Claude Code and prints its stream-json.
+CLAUDE_ENGINES = ("claude", "glm")
+FAILURE = re.compile(r"usage limit|rate.?limit|quota exceeded|insufficient (quota|credit)|payment required|requires a newer version of|unrecognized_model|issue with the selected model|model[^.?!]*(not found|unavailable|unknown)|unauthoriz|invalid api key|authentication (failed|error)|token expired|session expired|not logged in|please (run|log ?in)|no models are currently available", re.I)
 RESET_PATTERNS = (
     re.compile(r"try again at ([^.;\n]+)", re.I),
     re.compile(r"resets?\s+in\s+(\d+(?:\.\d+)?\s*(?:ms|milliseconds?|seconds?|secs?|s|minutes?|mins?|m|hours?|hrs?|h|days?|d))", re.I),

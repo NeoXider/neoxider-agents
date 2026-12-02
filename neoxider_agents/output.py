@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 import time
 import uuid
-from .providers import failure_reason
+from .providers import ACP_ENGINES, CLAUDE_ENGINES, failure_reason
 
 MARK = "---------- output ----------"
 LIMIT = 262144
@@ -318,7 +318,7 @@ class OutputFilter:
         except ValueError:
             if self.engine == "opencode":
                 output.append((line if line.startswith("[opencode] ") else "[opencode] " + line).rstrip("\r\n") + "\n")
-            if self.engine in ("claude", "gemini") or self.engine not in ("codex", "kimi", "opencode"):
+            if self.engine in ("claude", "gemini", "glm") or self.engine not in ("codex", "opencode") + ACP_ENGINES:
                 session = line.strip().partition("session id: ")
                 if session[1] and session[2]:
                     self.session = session[2]
@@ -332,7 +332,7 @@ class OutputFilter:
             return output
         self._activity(event)
         tag = event.get("type") or event.get("role") or "event"
-        if self.engine in ("codex", "kimi", "opencode") and time.monotonic() - self.last_activity >= 10:
+        if self.engine in ("codex", "opencode") + ACP_ENGINES and time.monotonic() - self.last_activity >= 10:
             output.append("[%s] activity: %s\n" % (self.engine, tag))
             self.last_activity = time.monotonic()
         if self.engine == "codex":
@@ -363,7 +363,7 @@ class OutputFilter:
                     self._part(key, str(part["text"]))
             elif tag in ("error", "turn.failed"):
                 self._error(event.get("error") or event.get("message"), output)
-        elif self.engine == "kimi":
+        elif self.engine in ACP_ENGINES:
             if tag == "session.resume_hint":
                 self._session(event.get("session_id"), output)
             elif event.get("role") == "assistant" and not event.get("tool_calls"):
@@ -379,7 +379,7 @@ class OutputFilter:
                         self._append_answer(("\n" if self.had_answer else "") + text)
             elif tag == "error" or "error" in event:
                 self._error(event.get("error") or event.get("message"), output)
-        elif self.engine == "claude":
+        elif self.engine in CLAUDE_ENGINES:
             self._claude(event, tag, output)
         else:
             output.append(line if line.endswith("\n") else line + "\n")
@@ -446,7 +446,7 @@ class OutputFilter:
             return [("" if self.at_line_start else "\n") + MARK + "\n", answer + ("" if answer.endswith("\n") else "\n")]
         if self.provider_error:
             return [MARK + "\n", "[no agent message before the provider ended the turn: %s]\n" % self.provider_error]
-        if self.engine in ("codex", "kimi", "opencode"):
+        if self.engine in ("codex", "opencode") + ACP_ENGINES:
             return list(self.raw)
         return []
 

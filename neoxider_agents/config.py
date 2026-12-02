@@ -45,7 +45,7 @@ def installed_engine():
         return "claude"
     if found:
         return found[0]
-    raise NoInstalledEngine("no agent CLI found; install codex, claude, kimi, opencode or gemini, then use neoxider config set engine ENGINE")
+    raise NoInstalledEngine("no agent CLI found; install one with neoxider install ENGINE (codex, claude, kimi, opencode, gemini, devin or junie), then use neoxider config set engine ENGINE")
 
 
 def launch_options(opts):

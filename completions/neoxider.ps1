@@ -7,6 +7,8 @@ $neoxiderModels = @{
     kimi = @('k3','k3-256k','coding','highspeed')
     opencode = @('free','spark','muse','muse-spark','ox','ox-alpha','alpha','pickle','big-pickle','hy3','mimo','nemotron','ultra','lightning','nemotron-fast')
     gemini = @('gemini-2.5-pro','gemini-2.5-flash')
+    devin = @('adaptive','swe-2-1','swe-2-flash-high','claude-opus-5-5-high','gpt-6-2-astra-high','glm-5-3-high','kimi-k3-high')
+    glm = @('glm-5.3','glm-5.3-flash','glm-5.2')
 }
 Register-ArgumentCompleter -Native -CommandName neoxider,neoxider.cmd,neoxider.ps1,agent.ps1,agent.cmd -ScriptBlock {
     param($wordToComplete, $commandAst, $cursorPosition)
@@ -15,7 +17,7 @@ Register-ArgumentCompleter -Native -CommandName neoxider,neoxider.cmd,neoxider.p
     $previous = if ($words.Count -gt 0 -and $elements[-1].Extent.EndOffset -lt $cursorPosition) { $words[-1] } elseif ($words.Count -gt 1) { $words[-2] } else { '' }
     $choices = @()
     if ($previous -in @('-e','--engine') -or ($words.Count -gt 1 -and $words[1] -eq 'provider-info')) {
-        $choices = @('codex','claude','kimi','opencode','gemini')
+        $choices = @('codex','claude','kimi','opencode','gemini','devin','junie','glm')
     } elseif ($previous -in @('-m','--model')) {
         $engine = ''
         for ($i = 1; $i -lt $words.Count - 1; $i++) { if ($words[$i] -in @('-e','--engine')) { $engine = $words[$i + 1] } }

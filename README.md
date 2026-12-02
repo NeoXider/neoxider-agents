@@ -89,6 +89,13 @@ job through your orchestrator's harness to receive completion notifications. Fro
 shell use `neoxider peek fix-readme`, `neoxider stop fix-readme` or `neoxider restart fix-readme`.
 Without installing PATH, use `.\agent.ps1` or `.\bin\neoxider.cmd`.
 
+No agent CLI yet, or an old one? `neoxider install devin` installs a CLI by its vendor's route (`--method npm`
+where a package exists), and `neoxider update --all` updates every installed CLI the way it was installed: npm,
+its own self-update command, or the vendor installer again. Each command is printed first; `--dry-run` only plans.
+Engines: `codex`, `claude`, `kimi`, `opencode`, `gemini`, `devin` and `junie` (both through their ACP servers), and
+`glm`, the Z.ai GLM Coding Plan through Claude Code at Z.ai's endpoint (set `ZAI_API_KEY`; your own Claude Code
+login and settings are untouched).
+
 ### Models, reasoning modes and a bounded availability check
 
 ```powershell
@@ -576,7 +583,7 @@ they and `pending` report `N undelivered message(s)`; use `send --flush NAME` or
 recover them. `pending` also flags stopped tasks, and `wait` treats `stopped` as settled with
 exit 130 and `WAIT_DONE rc=130`. `clean` protects an undelivered inbox unless `--all` or `--purge` explicitly overrides it.
 
-Resume-capable engines are Claude, Codex, Kimi and OpenCode. Gemini's provider has
+Resume-capable engines are Claude, Codex, Kimi, OpenCode, Devin, Junie and GLM. Gemini's provider has
 `supports_resume=false`: a running follow-up is refused; after a stop, start fresh with
 `restart --fresh` or `run`. Resume preflight failures preserve the task's previous state, exit
 and answer and record `last_send_error` in meta. Options work before or after positionals;

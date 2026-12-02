@@ -139,7 +139,7 @@ class Aliases(unittest.TestCase):
         self.assertEqual(get_provider("gemini").resolve("model-id", "high"), ("model-id", ""))
 
     def test_provider_info_shape(self):
-        self.assertEqual(set(provider_info()), {"codex", "claude", "kimi", "opencode", "gemini"})
+        self.assertEqual(set(provider_info()), {"codex", "claude", "kimi", "opencode", "gemini", "devin", "junie", "glm"})
 
     def test_invalid_plugin_name(self):
         with self.assertRaises(ValueError):
@@ -825,7 +825,7 @@ def prove_defects():
         ("neoxider_agents/output.py", 'if not self.claude_streamed:', 'if True:', "Filters.test_claude_delta_no_duplication"),
         ("neoxider_agents/output.py", 'self._set_answer(text)\n                    else:', 'self._append_answer(text)\n                    else:', "Filters.test_kimi_acp_snapshots_replace"),
         ("neoxider_agents/output.py", 'while self.raw_size > LIMIT and self.raw:', 'while False:', "Filters.test_raw_memory_bounded"),
-        ("providers/kimi/acp_adapter.py", 'if allows and not self.chat_only else', 'if allows else', "ACPTransport.test_chat_permission_denied"),
+        ("neoxider_agents/acp.py", 'if allows and not self.chat_only else', 'if allows else', "ACPTransport.test_chat_permission_denied"),
         ("neoxider_agents/providers.py", ' and target.name.lower() != "node.exe"', '', "NativeLaunchers.test_node_js_unwrapped"),
         ("neoxider_agents/output.py", 'stream.write(text)\n            self.answer_path = path', 'stream.write(text[-LIMIT:])\n            self.answer_path = path', "Filters.test_large_codex_answer_replayed_exactly"),
         ("providers/opencode/provider.py", 'args += ["--dir", str(cwd)]', 'args += []', "Commands.test_opencode_directory_explicit"),

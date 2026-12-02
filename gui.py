@@ -90,6 +90,9 @@ _DEFAULT_PROVIDERS = {
     "kimi":    {"label": "Kimi Code", "models": ["k3", "k3-256k", "coding", "highspeed"], "limits": None},
     "opencode":{"label": "opencode", "models": [], "limits": None},
     "gemini":  {"label": "Gemini", "models": [], "limits": None},
+    "devin":   {"label": "Devin", "models": [], "limits": None},
+    "junie":   {"label": "Junie", "models": [], "limits": None},
+    "glm":     {"label": "GLM (Z.ai Coding Plan)", "models": ["glm-5.3", "glm-5.3-flash"], "limits": None},
 }
 def load_providers():
     """Glob-load providers/*/provider.json for display metadata (label/models/default_model/
