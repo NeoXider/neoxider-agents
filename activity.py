@@ -170,6 +170,11 @@ def digest(event):
     if not isinstance(event, dict):
         return
     tag = event.get("type") or event.get("role") or ""
+    if tag == "system" and event.get("subtype") == "api_retry":
+        # Claude Code's own backoff notice: progress, not an error.
+        yield "retry", compact("api retry %s/%s %s" % (event.get("attempt"), event.get("max_retries"),
+                                                      event.get("error_status") or event.get("error") or ""))
+        return
     if tag in ("error", "turn.failed", "retry", "retrying") or "error" in event:
         err = event.get("error") or event.get("message") or event.get("part") or tag
         yield "retry" if "retry" in tag else "error", compact(err)

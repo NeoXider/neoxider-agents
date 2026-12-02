@@ -398,10 +398,17 @@ class FailureReport:
 
 
 MAX_ANNOUNCED_RETRY = 8
+MAX_CLAUDE_API_RETRY = 32
 
 
 def _announced_retry(event):
     """A bounded in-progress provider retry announcement, not a failure boundary."""
+    if event.get("type") == "system" and event.get("subtype") == "api_retry":
+        # Claude Code announces each automatic API backoff and repeats the request itself; a real
+        # failure arrives later as an error result once its own retry budget is spent.
+        attempt, budget = event.get("attempt"), event.get("max_retries")
+        return (all(isinstance(value, int) and not isinstance(value, bool) for value in (attempt, budget))
+                and 0 < attempt <= budget <= MAX_CLAUDE_API_RETRY)
     if event.get("type") != "retry" or not event.get("nextRetryAt"):
         return False
     attempt = event.get("attempt")

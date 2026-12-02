@@ -6,6 +6,8 @@ All notable changes to this project are documented here. Format follows
 
 ## [Unreleased]
 
+- Claude Code's `{"type":"system","subtype":"api_retry"}` backoff notice no longer stops a task: Claude repeats the request itself (up to its `max_retries`), and a real failure still arrives as an error result. The watchdog treated the notice's `"error": "unknown"` field as a provider failure, so busy unattended runs ended with `error unknown`, exit 126, after the first transient API hiccup. Activity logs now show it as `retry`. Test: `tests/test_claude_api_retry_signal.py`.
+
 ### Fixed
 
 - A task that used up its automatic network retries keeps the provider's own error as its reason: only the retry note
