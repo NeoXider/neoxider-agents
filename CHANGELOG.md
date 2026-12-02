@@ -36,6 +36,7 @@ All notable changes to this project are documented here. Format follows
   npm under npm's global prefix, else the CLI's own self-update (`claude update`, `kimi upgrade`, `opencode upgrade`,
   `devin update`, `junie update`, `codex update`) when its `--help` lists it, else the vendor installer again. Every
   command is printed before it runs; `--dry-run` prints the plan only. `glm` installs and updates Claude Code.
+- `lazy_gate.py`: a start-on-demand gate for the OpenAI bridge. It listens on the public port (for example 8801) and starts the real `openai_server.py` on a private port (default public + 10000) the first time a client connects, waits until `/v1/models` answers, then pipes the bytes both ways (streaming and keep-alive unchanged). The backend is started detached, a backend that already runs is reused, and a backend that died is started again by the next request; a backend that cannot start answers 503 `gate_unavailable`. `--idle-exit MIN` optionally stops the backend after MIN idle minutes. Example: `python lazy_gate.py -p 8801 --backend-port 18801 -- -m opencode/hy4-flash-free --name neoxider-api`. Tests: `tests/test_lazy_gate.py`.
 
 - `wait` also sees a foreground OpenCode command (logged only when it completes, run under the shared pty daemon): a long job the daemon started within seconds of the task's last log write counts as the task's own, so a running release build is no longer stopped as a hang.
 
