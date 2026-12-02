@@ -261,8 +261,11 @@ notification, so the user sees nothing. If you already launched that way, attach
 ## Check how much usage a provider has left
 
 ```powershell
-& $SK limits                 # codex: limited, reset 2026-12-03 14:14 / codex: available, short window 34%, weekly 80%
-& $SK limits --probe --json  # one tiny call, spent only after the recorded reset time
+& $SK limits                       # one line each for codex, claude and opencode (exit code follows codex)
+& $SK limits -e codex              # codex: limited, reset 2026-12-03 14:14 / codex: available, short window 34%, weekly 80%
+& $SK limits -e claude             # claude: available, weekly 42% (resets 2026-12-09 08:00), seen 2026-12-02 22:37 in task NAME
+& $SK limits -e claude --json      # windows{five_hour,seven_day}: used_percent, resets_at, reset, stale; source, task, seen_at
+& $SK limits --probe --json        # one tiny codex call, spent only after the recorded reset time
 ```
 
 Codex prints its limits only inside its terminal UI (`codex doctor` is silent headless), so `limits` reads them from
@@ -271,6 +274,24 @@ Codex's own session logs (`~/.codex/sessions`, or `CODEX_HOME`): the `rate_limit
 can poll it cheaply. A refusal followed by a successful turn is ignored as stale. `--probe` spends its one call after the
 recorded reset, and also once the refusal is older than `AGENT_LIMITS_RECHECK_MIN` (default 60): providers lift limits
 earlier than they say (credits bought, a plan change). `--force` probes at once.
+
+Claude Code prints a `rate_limit_event` into its stream-json during each turn, and neoxider keeps that stream in the
+task's raw log (`NAME.log` under `AGENT_CLI_LOGS`). `limits -e claude` returns the newest such reading across Claude
+tasks (`engine=claude` in the task meta; `glm` runs Claude Code against Z.ai and is skipped): every window Claude
+reported (`five_hour`, `seven_day`) with `used_percent` (from its `utilization` fraction), `resets_at` and local
+`reset`, plus the request `status` (`allowed`, `allowed_warning`, `rejected`), the `source` log, `task` and `seen_at`.
+Claude names only the windows it reports in that event (usually just `seven_day`): a missing window is unknown, not 0%.
+A capped or `rejected` window reads `limited` until its reset; a window whose reset has passed is marked `stale`, and
+when every window has, the reading is `stale` with state `unknown` (the next Claude turn writes a fresh one). A Claude
+refusal a task recorded after the reading also reads `limited`. Raw logs are pruned after 24 h
+(`AGENT_LOG_TTL_HOURS`), so without a recent Claude task the answer is `unknown`. `--probe` is codex only.
+
+OpenCode (and every other engine) records no usage windows locally; free OpenCode routes only refuse a call once
+their limit is reached. For them `limits -e ENGINE` reports the last refusal a task recorded in `limits.json` (time,
+model, the reset the provider named, and whether it is still in force: an exact reset in the future, else 6 hours),
+or says that none was recorded since the engine's last completed turn. A bare `limits` lists codex, claude and
+opencode, plus any other engine with a recorded refusal; `--json` prints `{"engines": [...]}` and `-e ENGINE --json`
+one report in the Codex shape (`engine`, `state`, `windows`, `reset`, `refused_at`, `source`, plus engine fields).
 
 ## Discover models and check the requested route
 

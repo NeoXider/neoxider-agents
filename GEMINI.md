@@ -61,6 +61,7 @@ $SK = './agent.ps1'
 & $SK status <name>                           # state / current step / needs a reply?
 & $SK doctor                                   # foreign CLI availability + limits, when needed
 & $SK doctor --deep                            # + one REAL run per engine that must EXECUTE a shell command
+& $SK limits [-e ENGINE] [--json]             # usage windows without a call: codex sessions, claude task logs; opencode refusals only
 & $SK gui                                      # web GUI (stable default port 8765; or: ./bin/neoxider gui)
 ```
 

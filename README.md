@@ -623,6 +623,14 @@ The last limit each engine reported is remembered in `limits.json` (agent logs d
 on stderr (it never blocks; a completed turn clears the note). A limit the provider already
 reported wins over a racing stop, so the task still ends `limited`/126 with its terminal event.
 
+`limits` reads what is left without spending a call (exit 0 available, 3 limited, 1 unknown):
+`limits -e codex` from Codex's session logs; `limits -e claude` from the newest `rate_limit_event`
+Claude Code printed into a Claude task's raw log (each window, `five_hour` / `seven_day`, with used
+percent and reset, the source log and when it was seen; a reading whose windows have all reset since
+is reported `stale`); any other engine, OpenCode included, keeps no usage windows locally, so it shows
+only the last refusal recorded in `limits.json`. A bare `limits` lists codex, claude and opencode. See
+[SKILL.md](SKILL.md#check-how-much-usage-a-provider-has-left).
+
 ---
 
 ## OpenAI-compatible bridge (`openai-server`)
