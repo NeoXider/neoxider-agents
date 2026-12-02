@@ -15,6 +15,7 @@ sys.path.insert(0, str(ROOT))
 from neoxider_agents.process import hidden_kwargs
 
 BASH = "C:/Program Files/Git/bin/bash.exe" if os.name == "nt" else shutil.which("bash")
+CONTROL_TIMEOUT = 120
 DEFAULT_RESTART = ("The previous turn was interrupted. First check the working tree (git status/diff) "
                    "for partial edits, then continue the assignment from where you stopped; do not redo finished work.")
 
@@ -64,7 +65,7 @@ class ControlRegressions(unittest.TestCase):
     def cli(self, *args, env=None):
         return subprocess.run([BASH, (ROOT / "legacy/agent.sh").as_posix(), *args], env=env or self.env,
                               cwd=ROOT, text=True, encoding="utf-8", errors="replace",
-                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=120, **hidden_kwargs())
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=CONTROL_TIMEOUT, **hidden_kwargs())
 
     def ok(self, *args, env=None):
         result = self.cli(*args, env=env)
@@ -102,7 +103,7 @@ class ControlRegressions(unittest.TestCase):
         # The legacy resume acquires the original launcher's owner lock. Reap the
         # interrupted child concurrently so kill -0 can observe that it has exited.
         with ThreadPoolExecutor(max_workers=1) as executor:
-            reaped = executor.submit(job.communicate, timeout=30)
+            reaped = executor.submit(job.communicate, timeout=CONTROL_TIMEOUT)
             result = self.ok(*args)
             reaped.result()
         return result

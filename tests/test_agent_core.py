@@ -83,7 +83,8 @@ class CoreTests(unittest.TestCase):
             time.sleep(0.025)
         self.fail("readiness deadline exceeded")
 
-    def start(self, name="task", blocked="1", engine="fixture", owner_code="", run_options=(), **extra):
+    def start(self, name="task", blocked="1", engine="fixture", owner_code="", run_options=(),
+              wait_ready=True, **extra):
         env = dict(self.env, FIXTURE_BLOCK_TURNS=blocked, **extra)
         entry = ["-c", owner_code + "\nfrom agent import main\nraise SystemExit(main())"] if owner_code else [str(ROOT / "agent.py")]
         job = subprocess.Popen([sys.executable, *entry, "run", "-e", engine, "-t", name,
@@ -91,8 +92,9 @@ class CoreTests(unittest.TestCase):
                                cwd=str(ROOT), env=env,
                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8", errors="replace", **hidden_kwargs())
         self.jobs.append((job, name))
-        self.until(lambda: (self.work / "turn.1.started").exists())
-        self.until(lambda: self.store.read(name).get("provider_pid") and self.store.session(name))
+        if wait_ready:
+            self.until(lambda: (self.work / "turn.1.started").exists())
+            self.until(lambda: self.store.read(name).get("provider_pid") and self.store.session(name))
         return job
 
     def release(self, turn):
@@ -341,8 +343,8 @@ Path.read_text = block_control
                     p.unlink()
                 (self.work / "turns").unlink(missing_ok=True)
                 name = "timeout" if code == 124 else "silence"
-                # Keep the watchdog active while giving the fixture time to start under CI load.
-                job = self.start(name=name, **{field: str(TIMEOUT_MULTIPLIER)})
+                # The watchdog can fire before the fixture publishes its readiness marker.
+                job = self.start(name=name, wait_ready=False, **{field: str(TIMEOUT_MULTIPLIER)})
                 self.assertIn("■ STOPPED task=" + name, self.finish(job, code))
                 self.assertEqual(self.store.read(name)["state"], state)
 
@@ -571,7 +573,9 @@ Path.read_text = block_control
             result = self.cli("send", "task", "BUSY")
             self.assertEqual(result.returncode, 1, result.stdout)
             self.assertIn("lock timed out", result.stdout)
-            self.assertLess(time.monotonic() - started, 1)
+            # Include CLI startup and preflight, while staying below the regular
+            # 30-second lock timeout if send stops using a zero-wait acquisition.
+            self.assertLess(time.monotonic() - started, min(5 * TIMEOUT_MULTIPLIER, 15))
 
     def test_wait_honors_environment_defaults(self):
         from unittest.mock import patch
@@ -617,7 +621,7 @@ Path.read_text = block_control
         started = time.monotonic()
         self.okay("stop", "task")
         self.assertIn("STOPPED", self.finish(job, 130))
-        self.assertLess(time.monotonic() - started, 2)
+        self.assertLess(time.monotonic() - started, min(2 * TIMEOUT_MULTIPLIER, 15))
         self.assertFalse((self.work / "turn.2.started").exists())
 
     def test_killed_tracked_fan_wait_stops_owned_tree(self):

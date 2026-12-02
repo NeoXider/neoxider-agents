@@ -12,6 +12,9 @@ All notable changes to this project are documented here. Format follows
 
 ### Fixed
 
+- Diagnostic cleanup verifies process identities after its polling budget expires.
+  This avoids stale descendant-cleanup warnings after a successful reap.
+
 - Python `send --now` retries control-file polling after Windows sharing violations and can
   interrupt retry backoff. It resumes the same session with the pending inbox and the interrupted
   delivery batch, and reports when the owner cannot confirm the handoff. Queued `-m` and `-f`

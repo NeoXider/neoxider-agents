@@ -362,10 +362,14 @@ def close_diagnostic_tree(tree):
             if pid != tree.pid and pid_alive(pid, stamp):
                 kill_tree(pid, stamp=stamp)
         sleeper = Event()
-        while owned and time.monotonic() < deadline:
+        # Termination can consume the wait budget even when every process is gone.
+        # Verify the recorded identities before treating this snapshot as live.
+        while owned:
             owned = {pid: stamp for pid, stamp in owned.items() if pid_alive(pid, stamp)}
-            if owned:
-                sleeper.wait(min(0.01, max(0, deadline - time.monotonic())))
+            remaining = deadline - time.monotonic()
+            if not owned or remaining <= 0:
+                break
+            sleeper.wait(min(0.01, remaining))
         if owned:
             problem = "diagnostic descendants cleanup incomplete"
     finally:

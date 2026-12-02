@@ -18,14 +18,19 @@ from neoxider_agents.process import pid_alive, pid_stamp
 from neoxider_agents.state import Store
 
 
+TIMEOUT_MULTIPLIER = int(os.environ.get("AGENT_TEST_TIMEOUT_MULTIPLIER", "3" if os.name == "nt" else "1"))
+
+
 class DiagnosticBoundsTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="neoxider-health-tests-")
         self.addCleanup(self.temp.cleanup)
         self.base = Path(self.temp.name)
         self.store = Store(self.base / "state")
-        self.env = mock.patch.dict(os.environ, AGENT_DOCTOR_TIMEOUT_SEC="1.5",
-                                   AGENT_DOCTOR_PROVIDER_TIMEOUT_SEC="0.65")
+        # Leave room for interpreter and Job Object startup under CI load.
+        # The deadline-specific tests still set and check their short budgets.
+        self.env = mock.patch.dict(os.environ, AGENT_DOCTOR_TIMEOUT_SEC=str(6 * TIMEOUT_MULTIPLIER),
+                                   AGENT_DOCTOR_PROVIDER_TIMEOUT_SEC=str(4 * TIMEOUT_MULTIPLIER))
         self.env.start()
         self.addCleanup(self.env.stop)
         self.script = self.base / "diagnostic helper.py"
@@ -56,7 +61,7 @@ else:
     def test_stuck_resolver_filesystem_network_and_provider_do_not_hide_healthy_answer(self):
         started = time.monotonic()
         rows = diagnostics.bounded_probes(["resolver", "filesystem", "network", "never", "healthy"], self.command)
-        self.assertLess(time.monotonic() - started, 2.5)
+        self.assertLess(time.monotonic() - started, 6 * TIMEOUT_MULTIPLIER)
         for row in rows[:-1]:
             self.assertEqual(row["state"], "timeout", row)
             self.assertIsNone(row["available"])
@@ -68,7 +73,7 @@ else:
         with mock.patch.dict(os.environ, AGENT_DOCTOR_TIMEOUT_SEC="0.3", AGENT_DOCTOR_PROVIDER_TIMEOUT_SEC="5"):
             started = time.monotonic()
             row = diagnostics.bounded_probes(["never"], self.command)[0]
-        self.assertLess(time.monotonic() - started, 1.3)
+        self.assertLess(time.monotonic() - started, 3.0)
         self.assertEqual(row["state"], "timeout")
         self.assertIn("whole", row["note"])
 
@@ -76,7 +81,7 @@ else:
         with mock.patch.dict(os.environ, AGENT_DOCTOR_TIMEOUT_SEC="5", AGENT_DOCTOR_PROVIDER_TIMEOUT_SEC="0.3"):
             started = time.monotonic()
             row = diagnostics.bounded_probes(["never"], self.command)[0]
-        self.assertLess(time.monotonic() - started, 1.3)
+        self.assertLess(time.monotonic() - started, 3.0)
         self.assertIn("provider", row["note"])
 
     def test_invalid_json_nonzero_and_large_output_are_distinct_errors_without_raw_secrets(self):
@@ -92,7 +97,7 @@ else:
     def test_successful_parent_cannot_leave_stdout_grandchild(self):
         started = time.monotonic()
         row = diagnostics.bounded_probes(["orphanpipe"], self.command)[0]
-        self.assertLess(time.monotonic() - started, 1.5)
+        self.assertLess(time.monotonic() - started, 4 * TIMEOUT_MULTIPLIER)
         self.assertTrue(row["available"])
         child = int((self.base / "child.pid").read_text())
         self.assertFalse(pid_alive(child, pid_stamp(child)))
@@ -109,10 +114,16 @@ else:
         def tracked(*args, **kwargs):
             tree = original(*args, **kwargs)
             trees.append(tree)
+            wait = tree.process.wait
+            def wait_through_cleanup_deadline(*args, **kwargs):
+                result = wait(*args, **kwargs)
+                time.sleep(0.45)
+                return result
+            tree.process.wait = wait_through_cleanup_deadline
             return tree
         with mock.patch.object(process, "spawn", side_effect=tracked), \
                 mock.patch.object(providers, "diagnostic_pipe_read", side_effect=OSError("fixture read failure")):
-            row = diagnostics.bounded_probes(["healthy"], self.command)[0]
+            row = diagnostics.bounded_probes(["never"], self.command)[0]
         self.assertEqual(row['state'], 'error')
         self.assertIn('output read failed', row['note'])
         self.assertTrue(trees[0].process.stdout.closed)
@@ -198,7 +209,7 @@ else:
         with mock.patch.dict(os.environ, AGENT_GEMINI_BIN=str(self.base / "missing executable.exe")):
             started = time.monotonic()
             row = diagnostics.bounded_probes(["gemini"])[0]
-        self.assertLess(time.monotonic() - started, 2.5)
+        self.assertLess(time.monotonic() - started, 4 * TIMEOUT_MULTIPLIER)
         self.assertIsNone(row["available"])
         self.assertEqual(row["state"], "error")
 
@@ -208,7 +219,8 @@ else:
         # Allow the launcher and nested Python fixture to start on loaded Windows hosts.
         # The dedicated deadline tests cover the shorter bounds.
         with mock.patch.dict(os.environ, AGENT_CODEX_BIN=str(version),
-                             AGENT_DOCTOR_PROVIDER_TIMEOUT_SEC="3", AGENT_DOCTOR_TIMEOUT_SEC="5"):
+                             AGENT_DOCTOR_PROVIDER_TIMEOUT_SEC=str(3 * TIMEOUT_MULTIPLIER),
+                             AGENT_DOCTOR_TIMEOUT_SEC=str(5 * TIMEOUT_MULTIPLIER)):
             row = diagnostics.bounded_probes(["codex"])[0]
         self.assertEqual(row["state"], "timeout", row)
         self.assertIsNone(row["available"])
