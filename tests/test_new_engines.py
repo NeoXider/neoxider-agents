@@ -117,11 +117,98 @@ class JunieResolution(Folder):
         self.assertEqual(server, [str(exe), "--acp=true", "--skip-update-check", "--model", "mix.normal"])
         self.assertEqual(env["EJ_RUNNER_PWD"], "D:/work")
 
-    def test_command_runs_through_the_acp_client(self):
+    def test_command_runs_through_the_non_interactive_cli(self):
         data, _ = self.managed()
         with patch.dict(os.environ, {"JUNIE_DATA": str(data), "AGENT_JUNIE_BIN": sys.executable}):
-            args, _ = get_provider("junie").command("", "", "D:/work")
-        self.assertEqual(args[args.index("--engine") + 1], "junie")
+            provider = get_provider("junie")
+            model, effort = provider.resolve("junie-lite", "high")
+            args, _ = provider.command(model, effort, "D:/work", session="session-1")
+        self.assertIn("neoxider_agents.junie_cli", args)
+        self.assertNotIn("neoxider_agents.acp", args)
+        self.assertEqual(args[args.index("--model") + 1], "junie-lite")
+        self.assertEqual(args[args.index("--effort") + 1], "high")
+        self.assertEqual(args[args.index("--session") + 1], "session-1")
+
+
+class JunieCliStream(unittest.TestCase):
+    """neoxider_agents.junie_cli: Junie json-stream lines -> the ACP-shaped events the output filter reads."""
+
+    def capture(self, lines, started_ms=1000, resumed=False):
+        from neoxider_agents import junie_cli
+        events = []
+        with patch.object(junie_cli, "emit", events.append):
+            stream = junie_cli.Stream(started_ms, resumed=resumed)
+            for line in lines:
+                stream.feed(line)
+        return stream, events
+
+    def test_session_steps_and_result_become_resume_hint_activity_and_final(self):
+        stream, events = self.capture([
+            '{"type":"session","timestamp":2000,"sessionId":"session-abc"}',
+            '{"type":"step","timestamp":2100,"name":"Opened file","details":"note.txt"}',
+            '{"type":"step","timestamp":2200,"name":"TASK RESULT","details":"DONE"}',
+            '{"type":"result","timestamp":2300,"result":"DONE","llmUsage":[{"model":"junie-lite/gpt-6-luna",'
+            '"cost":0.0,"inputTokens":10,"outputTokens":5,"cacheInputTokens":100,"cacheCreateTokens":7}]}',
+        ])
+        self.assertEqual(events[0], {"role": "meta", "type": "session.resume_hint", "session_id": "session-abc"})
+        self.assertEqual(events[1]["part"]["tool"], "Opened file")
+        self.assertEqual([e.get("type") for e in events[2:]], ["acp.final", "result"])
+        self.assertEqual(events[2]["content"], "DONE")
+        self.assertEqual(events[3]["usage"], {"input_tokens": 10, "output_tokens": 5,
+                                              "cache_read_tokens": 100, "cache_write_tokens": 7})
+        self.assertEqual(events[3]["cost"], 0.0)
+        self.assertEqual(stream.final, "DONE")
+
+    def test_a_follow_up_skips_the_replayed_steps_of_the_earlier_turn(self):
+        _, events = self.capture([
+            '{"type":"session","timestamp":500,"sessionId":"session-abc"}',
+            '{"type":"step","timestamp":600,"name":"Edited files","details":"old turn"}',
+            '{"type":"step","timestamp":1500,"name":"Opened file","details":"new turn"}',
+        ], started_ms=1000, resumed=True)
+        tools = [e["part"]["tool"] for e in events if e.get("type") == "tool_use"]
+        self.assertEqual(tools, ["Opened file"])
+
+    def test_failure_message_prefers_junies_own_line_and_lists_models(self):
+        from neoxider_agents.junie_cli import failure_message
+        self.assertEqual(failure_message(1, ["x", "Junie failed with the message: quota"]),
+                         "Junie failed with the message: quota")
+        message = failure_message(1, ["Invalid model: nope Available models:", "- junie-lite", "- gpt-6-luna"])
+        self.assertIn("junie-lite, gpt-6-luna", message)
+        self.assertIn("code 3", failure_message(3, []))
+
+    def test_run_reports_a_nonzero_exit_and_a_missing_result_as_errors(self):
+        from neoxider_agents import junie_cli
+        script = "import sys; sys.stdin.read(); sys.stderr.write('Junie failed with the message: no quota\\n'); sys.exit(1)"
+        events = []
+        with patch.object(junie_cli, "emit", events.append):
+            code = junie_cli.run([sys.executable, "-c", script], os.getcwd(), "hello")
+        self.assertEqual(code, 1)
+        self.assertEqual(events[-1], {"type": "error", "message": "Junie failed with the message: no quota"})
+        script = "import sys; print(sys.stdin.read().strip() and '{\"type\":\"session\",\"sessionId\":\"s\"}')"
+        events = []
+        with patch.object(junie_cli, "emit", events.append):
+            code = junie_cli.run([sys.executable, "-c", script], os.getcwd(), "hello")
+        self.assertEqual(code, 1)
+        self.assertEqual(events[-1]["message"], "junie finished without a result event")
+
+    def test_run_pipes_the_prompt_and_succeeds_on_a_result(self):
+        from neoxider_agents import junie_cli
+        script = ("import sys, json; p = sys.stdin.buffer.read().decode('utf-8');"
+                  " print(json.dumps({'type': 'result', 'result': p.strip().upper()}))")
+        events = []
+        with patch.object(junie_cli, "emit", events.append):
+            code = junie_cli.run([sys.executable, "-c", script], os.getcwd(), "привет")
+        self.assertEqual(code, 0)
+        self.assertEqual(events[-1]["content"], "ПРИВЕТ")
+
+    def test_argv_and_env(self):
+        from neoxider_agents.junie_cli import build_argv, junie_env
+        args = build_argv(["junie.exe"], "D:/w", "junie-lite", "high", "session-1")
+        self.assertEqual(args[:6], ["junie.exe", "--input-format", "text", "--output-format", "json-stream", "--skip-update-check"])
+        self.assertEqual(args[args.index("--session-id") + 1], "session-1")
+        self.assertNotIn("--task", args)
+        self.assertIn("stdout.encoding=UTF-8", junie_env({"JAVA_TOOL_OPTIONS": "-Xmx1g"})["JAVA_TOOL_OPTIONS"])
+        self.assertTrue(junie_env({"JAVA_TOOL_OPTIONS": "-Xmx1g"})["JAVA_TOOL_OPTIONS"].startswith("-Xmx1g"))
 
 
 class GlmCommands(Folder):

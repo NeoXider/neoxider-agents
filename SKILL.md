@@ -129,10 +129,16 @@ See [Swarm memory and routing](docs/SWARM.md) for the CLI and storage details.
 
 - Free path first: OpenCode (and Kimi Code / Gemini where configured). OpenCode free tier: **DeepSeek is currently the best free model**.
 - **Route by difficulty (rule from Victor, 2026-12-03; holds in every chat, no need to restate):**
-  - **Simple or bulk work goes to Junie or Devin** (`-e junie`, `-e devin`, their default model, around GPT-6 Luna
-    level): testing and test runs, mass or regression QA against a checklist, "go and look into X" research, log and
-    report reading, doc or locale completeness checks, screenshot or crop checks. Brief them recipe-style (exact
-    steps, paths, the return format) and check their output before acting on it.
+  - **Simple or bulk work goes to Junie or Devin** (around GPT-6 Luna level, no Codex budget): testing and test runs,
+    mass or regression QA against a checklist, "go and look into X" research, log and report reading, doc or locale
+    completeness checks, screenshot or crop checks. Brief them recipe-style (exact steps, paths, the return format,
+    one output file) and check their output before acting on it.
+    - Junie: `-e junie -m junie-lite -f high` (Junie Lite = GPT-6 Luna, cost 0; this account has no licence, so the
+      other models in `junie list-models` refuse). Runs through Junie's non-interactive CLI; `send` continues the
+      session.
+    - Devin: `-e devin -m swe-2-flash-high` (SWE-2 Flash). Runs through `devin acp`; `send` continues the session.
+    - Failures land in `status`/`result` as the provider's own message (no model, quota, wrong `-m`); read it before
+      a retry, and move the task to the other of the two instead of repeating the same refusal.
   - **Ordinary engineering goes to Codex** (gpt-6.2-sol high): features, fixes, merges and conflicts, releases,
     integration.
   - **Very hard work goes to Codex gpt-6.2-astra** or a native Claude agent: architecture, deep debugging.

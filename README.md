@@ -92,7 +92,9 @@ Without installing PATH, use `.\agent.ps1` or `.\bin\neoxider.cmd`.
 No agent CLI yet, or an old one? `neoxider install devin` installs a CLI by its vendor's route (`--method npm`
 where a package exists), and `neoxider update --all` updates every installed CLI the way it was installed: npm,
 its own self-update command, or the vendor installer again. Each command is printed first; `--dry-run` only plans.
-Engines: `codex`, `claude`, `kimi`, `opencode`, `gemini`, `devin` and `junie` (both through their ACP servers), and
+Engines: `codex`, `claude`, `kimi`, `opencode`, `gemini`, `devin` (through its ACP server), `junie` (through its
+non-interactive CLI with `--output-format json-stream`; use `-m junie-lite`, GPT-6 Luna, when the account has no
+licence), and
 `glm`, the Z.ai GLM Coding Plan through Claude Code at Z.ai's endpoint (set `ZAI_API_KEY`; your own Claude Code
 login and settings are untouched).
 

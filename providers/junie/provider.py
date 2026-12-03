@@ -1,4 +1,8 @@
-"""JetBrains Junie CLI through its ACP server (`junie --acp=true`).
+"""JetBrains Junie CLI through its non-interactive mode (neoxider_agents.junie_cli).
+
+Tasks run `junie --input-format text --output-format json-stream` with the prompt on stdin and
+`--session-id` for follow-ups. `acp_server` (`junie --acp=true`) stays for ACP clients; on accounts
+without an IDE licence that server refuses every prompt, so tasks no longer use it.
 
 On Windows `junie` is a managed `junie.bat` shim that picks a version from %JUNIE_DATA%\\current and
 starts versions\\<version>\\junie\\junie.exe; a batch file cannot be launched without a command shell,
@@ -54,7 +58,9 @@ class Provider(BaseProvider):
     engine = "junie"
 
     def resolve(self, model="", effort=""):
-        return {"default": ""}.get(model, model), ""
+        # Junie takes the effort as its own `--effort` flag (valid values depend on the model,
+        # see `junie list-models`); without it gpt-6-luna and gpt-6.2-sol run at their default `low`.
+        return {"default": ""}.get(model, model), effort
 
     def acp_server(self, model="", chat_only=False, cwd=""):
         args = junie_argv() + ["--acp=true", "--skip-update-check"]
@@ -67,7 +73,11 @@ class Provider(BaseProvider):
 
     def command(self, model, effort, cwd, session="", chat_only=False):
         junie_argv()  # a missing CLI fails here, before a task is created
-        args = [sys.executable, "-u", "-m", "neoxider_agents.acp", "--engine", self.engine, "--cwd", str(cwd), "--model", model]
+        # The non-interactive CLI, not ACP: Junie's ACP server refuses prompts ("No models are currently
+        # available for submission") on accounts without an IDE licence, Junie Lite included.
+        args = [sys.executable, "-u", "-m", "neoxider_agents.junie_cli", "--cwd", str(cwd), "--model", model]
+        if effort:
+            args += ["--effort", effort]
         if session:
             args += ["--session", session]
         if chat_only or os.environ.get("AGENT_CHAT_ONLY") == "1":
