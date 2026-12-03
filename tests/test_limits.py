@@ -191,6 +191,93 @@ class LimitsTests(unittest.TestCase):
             self.assertEqual(CODEX_FIELDS, set(json.loads(out)))
             self.assertEqual(0, code)
 
+    # 2026-12-03 regression: the limit was lifted days early, a newer turn answered with a credits plan
+    # (rate_limits primary/secondary null), and the older refusal still read as limited until its stated reset.
+    def test_a_newer_answered_session_without_windows_lifts_an_older_refusal(self):
+        with tempfile.TemporaryDirectory() as home:
+            write_session(home, [refusal(datetime.now() + timedelta(days=6))], name="refused.jsonl", age=3600)
+            answered = json.dumps({"type": "event_msg", "payload": {
+                "type": "token_count", "info": {"total_token_usage": {"input_tokens": 30645}},
+                "rate_limits": {"limit_id": "premium", "primary": None, "secondary": None,
+                                "rate_limit_reached_type": None}}})
+            write_session(home, [answered], name="answered.jsonl")
+            report = limits.read_codex(home)
+            self.assertEqual(limits.AVAILABLE, report["state"])
+            self.assertIsNone(report["reset"])
+
+    def test_a_refused_turns_own_token_count_is_not_an_answer(self):
+        # A refused turn logs token_count with info null (and null windows on a credits plan) before the refusal.
+        with tempfile.TemporaryDirectory() as home:
+            write_session(home, [refusal(datetime.now() + timedelta(days=6))], name="refused.jsonl", age=3600)
+            unanswered = json.dumps({"type": "event_msg", "payload": {"type": "token_count", "info": None,
+                "rate_limits": {"limit_id": "premium", "primary": None, "secondary": None,
+                                "rate_limit_reached_type": None}}})
+            write_session(home, [unanswered], name="refusing-now.jsonl")
+            self.assertEqual(limits.LIMITED, limits.read_codex(home)["state"])
+
+    def test_a_turn_that_reports_a_reached_limit_reads_as_limited(self):
+        with tempfile.TemporaryDirectory() as home:
+            reached = json.dumps({"type": "event_msg", "payload": {"type": "token_count", "rate_limits": {
+                "primary": None, "secondary": None, "rate_limit_reached_type": "usage_limit"}}})
+            write_session(home, [reached])
+            self.assertEqual(limits.LIMITED, limits.read_codex(home)["state"])
+
+    def test_probe_spends_nothing_while_the_last_turn_answered(self):
+        with tempfile.TemporaryDirectory() as home, mock.patch.dict(os.environ, {"CODEX_HOME": home}), \
+                mock.patch.object(limits, "probe_codex") as probe:
+            write_session(home, [rate_event(5.0, 6.0)])
+            self.assertEqual(0, limits.command({"--probe": True}, []))
+            probe.assert_not_called()
+
+    def test_polling_probe_spends_at_most_one_call_per_interval(self):
+        with tempfile.TemporaryDirectory() as home, mock.patch.dict(os.environ, {"CODEX_HOME": home}), \
+                mock.patch.object(limits, "probe_codex", return_value=(limits.LIMITED, "usage limit")) as probe:
+            write_session(home, [refusal(datetime.now() + timedelta(days=1))], age=2 * 3600)
+            for _ in range(3):
+                limits.command({"--probe": True}, [])
+            probe.assert_called_once()
+
+    def test_an_answered_probe_clears_the_recorded_refusal_and_outranks_the_old_log(self):
+        from neoxider_agents import providers
+        with tempfile.TemporaryDirectory() as home, mock.patch.dict(os.environ, {"CODEX_HOME": home}), \
+                mock.patch.object(limits, "probe_codex", return_value=(limits.AVAILABLE, "answered")):
+            write_session(home, [refusal(datetime.now() + timedelta(days=6))], age=2 * 3600)
+            write_refusal(os.environ["AGENT_CLI_LOGS"], "codex", time.time() - 2 * 3600,
+                          resets_epoch=time.time() + 6 * 86400)
+            self.assertIn("codex", providers.known_limits())
+            self.assertEqual(0, limits.command({"--probe": True}, []))
+            self.assertNotIn("codex", providers.known_limits())
+            # The probe left no session behind: the next plain read still trusts the probe over the old refusal.
+            self.assertEqual(0, limits.command({}, []))
+
+    def test_revive_gate_resumes_codex_only_once_it_answers_again(self):
+        from neoxider_agents import providers
+        with tempfile.TemporaryDirectory() as home, tempfile.TemporaryDirectory() as store_root, \
+                mock.patch.dict(os.environ, {"CODEX_HOME": home}):
+            write_session(home, [refusal(datetime.now() + timedelta(days=6))], age=2 * 3600)
+            write_refusal(store_root, "codex", time.time() - 2 * 3600, resets_epoch=time.time() + 6 * 86400)
+            with mock.patch.object(limits, "probe_codex", return_value=(limits.LIMITED, "usage limit")):
+                self.assertFalse(limits.codex_answers_again(store_root))
+            self.assertIn("codex", providers.known_limits(store_root))
+            Path(os.environ["AGENT_CLI_LOGS"], "codex-probe.json").unlink()  # the next interval has come
+            with mock.patch.object(limits, "probe_codex", return_value=(limits.AVAILABLE, "answered")):
+                self.assertTrue(limits.codex_answers_again(store_root))
+            self.assertNotIn("codex", providers.known_limits(store_root))
+
+    def test_an_answer_older_than_the_recorded_refusal_does_not_lift_it(self):
+        # A task with its own CODEX_HOME was refused after the last answer in ~/.codex; a later follow-up written
+        # to that old session (fresh file time) is not an answer.
+        from neoxider_agents import providers
+        with tempfile.TemporaryDirectory() as home, tempfile.TemporaryDirectory() as store_root, \
+                mock.patch.dict(os.environ, {"CODEX_HOME": home}):
+            answer = json.loads(rate_event(5.0, 6.0))
+            answer["timestamp"] = (datetime.now(timezone.utc) - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+            follow_up = json.dumps({"type": "event_msg", "payload": {"type": "user_message", "message": "next"}})
+            write_session(home, [json.dumps(answer), follow_up])
+            write_refusal(store_root, "codex", time.time() - 1800, resets_epoch=time.time() + 6 * 86400)
+            self.assertFalse(limits.codex_answers_again(store_root, probe=False))
+            self.assertIn("codex", providers.known_limits(store_root))
+
 
 class ClaudeLimitsTests(unittest.TestCase):
     def setUp(self):

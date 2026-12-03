@@ -4,9 +4,13 @@ Codex keeps no command that prints the limits outside its terminal UI (``codex d
 every session log records them: ``token_count`` events carry ``rate_limits`` (used percent and reset of the short and
 the weekly window) and a refused turn says "try again at <time>". ``limits`` reads the newest logs; with ``--probe`` it
 spends one tiny call to confirm the provider answers again: once the recorded reset time has passed, and also when the
-refusal is older than the re-check interval (``AGENT_LIMITS_RECHECK_MIN``, default 60), because a provider can lift the
+refusal is older than the re-check interval (``AGENT_LIMITS_RECHECK_MIN``, default 10), because a provider can lift the
 limit earlier than it said (credits bought, a plan change, a shifted window). ``--force`` probes at once. A refusal
-followed by a successful turn in the same log is stale and is ignored.
+followed by a successful turn, in the same log or a newer one, is stale and is ignored; a turn counts as successful
+when its token_count spent tokens (``info`` set) or reported windows, so a credits plan with null
+``primary``/``secondary`` still counts, while a refused turn's own token_count (``info`` null) does not. ``--probe``
+is safe to poll: it spends nothing while the last turn answered, probes at most once per re-check interval, and a probe
+that answers clears the engine's recorded refusal in ``limits.json`` so ``revive`` and schedulers resume at once.
 
 Claude Code prints a ``rate_limit_event`` into its stream-json during a turn: ``rate_limit_info.unifiedWindows`` maps
 each window it reports (``five_hour``, ``seven_day``) to ``utilization`` (a fraction, 0.41 = 41%) and ``resetsAt``
@@ -26,7 +30,9 @@ import time
 from datetime import datetime, timedelta, timezone
 
 AVAILABLE, LIMITED, UNKNOWN = "available", "limited", "unknown"
-RECHECK_MINUTES = 60
+# 2026-12-03: Codex lifted a weekly limit days before the stated reset; with an hourly re-check (and callers that did
+# not probe at all) the team sat idle for hours. Ten minutes bounds that idle time for one tiny call per interval.
+RECHECK_MINUTES = 10
 _RESET = re.compile(r"try again at ([A-Z][a-z]{2}) (\d{1,2})(?:st|nd|rd|th)?, (\d{4}) (\d{1,2}:\d{2} ?[AP]M)")
 # Window lengths of the Claude windows seen in rate_limit_event records; any other window keeps an unknown length.
 CLAUDE_WINDOW_MINUTES = {"five_hour": 300, "seven_day": 7 * 24 * 60}
@@ -79,8 +85,12 @@ def _window_passed(window, seen):
     return False
 
 
-def read_codex(home=None, newest=20):
-    """The latest recorded Codex limits: the windows' use, and a reset time when a turn was refused."""
+def read_codex(home=None, newest=20, details=None):
+    """The latest recorded Codex limits: the windows' use, and a reset time when a turn was refused.
+
+    DETAILS, a dict when given, receives ``answered_at``: the epoch of the answering token_count itself (a later
+    write to the same log, such as a follow-up prompt, is not an answer). The report keeps its public fields.
+    """
     report = {"engine": "codex", "state": UNKNOWN, "windows": {}, "reset": None, "refused_at": None, "source": None}
     for path in reversed(_sessions(home or codex_home(), newest)):
         try:
@@ -91,6 +101,7 @@ def read_codex(home=None, newest=20):
             continue
         refused = refused_at = windows = windows_seen = None
         refused_index = windows_index = -1
+        reached = answered = False
         for index in range(len(lines) - 1, -1, -1):
             line = lines[index]
             if refused is None and "try again at" in line:
@@ -108,15 +119,22 @@ def read_codex(home=None, newest=20):
                 found = _find(event, "rate_limits")
                 if found is not None:
                     windows, windows_index, windows_seen = _windows(found), index, _event_time(line, modified)
+                    reached = isinstance(found, dict) and bool(found.get("rate_limit_reached_type"))
+                    # Answered: the turn spent tokens (``info`` set) or reported windows. A refused turn also logs a
+                    # token_count, with ``info`` null and, on a credits plan, null windows (2026-12-03 logs, 108/108).
+                    payload = event.get("payload") if isinstance(event, dict) else None
+                    answered = bool(windows) or (isinstance(payload, dict) and payload.get("info") is not None)
             if refused is not None and windows is not None:
                 break
-        if refused is None and not windows:
+        # A newer answered session is the latest evidence and wins over an older refusal, even when a credits plan
+        # reports no windows; a session whose last token_count did not answer says nothing on its own.
+        if refused is None and not answered and not reached:
             continue
         report["source"] = path
         report["windows"] = windows or {}
         live = {key: window for key, window in report["windows"].items() if not _window_passed(window, windows_seen)}
-        capped = any(window["used_percent"] >= 100 for window in live.values())
-        if refused is not None and windows_index > refused_index and not capped:
+        capped = reached or any(window["used_percent"] >= 100 for window in live.values())
+        if refused is not None and windows_index > refused_index and answered and not capped:
             refused = None  # a successful turn came after the refusal: the limit was lifted
         if refused is not None:
             report["reset"] = refused.strftime("%Y-%m-%d %H:%M")
@@ -124,8 +142,10 @@ def read_codex(home=None, newest=20):
             report["state"] = LIMITED if datetime.now() < refused else UNKNOWN
         elif capped:
             report["state"] = LIMITED
-        elif report["windows"]:
+        elif answered:
             report["state"] = AVAILABLE
+            if details is not None and windows_seen is not None:
+                details["answered_at"] = windows_seen.timestamp()
         return report
     return report
 
@@ -399,17 +419,110 @@ def describe(report):
 LISTED = ("codex", "claude", "opencode")
 
 
-def _codex_report(opts):
-    report = read_codex()
+def _probe_path():
+    from .providers import limits_path
+    return limits_path().with_name("codex-probe.json")
+
+
+def _last_probe():
+    """The last probe's moment and answer ({} when none): it rate-limits probes and outranks an older refusal."""
+    try:
+        data = json.loads(_probe_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) and isinstance(data.get("at"), (int, float)) else {}
+
+
+def _remember_probe(state, detail):
+    path = _probe_path()
+    temporary = path.with_name("%s.tmp.%s" % (path.name, os.getpid()))
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary.write_text(json.dumps({"at": time.time(), "state": state, "detail": str(detail)[:200]}),
+                             encoding="utf-8")
+        os.replace(temporary, path)
+    except OSError:
+        pass  # rate limiting is best effort: a lost stamp only allows one more tiny probe
+    finally:
+        try:
+            temporary.unlink()
+        except OSError:
+            pass
+
+
+def _probe_now():
+    """Run one probe; the stamp is taken first so a second process polling meanwhile skips instead of probing."""
+    _remember_probe("probing", "started")
+    state, detail = probe_codex()
+    _remember_probe(state, detail)
+    if state == AVAILABLE:
+        from .providers import clear_limit
+        clear_limit(None, "codex")  # revive and schedulers read limits.json: let them resume now
+    return state, detail
+
+
+def _refused_epoch(report):
+    try:
+        return datetime.strptime(report["refused_at"], "%Y-%m-%d %H:%M").timestamp()
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def _codex_report(opts, details=None):
+    report = read_codex(details=details)
+    last = _last_probe()
+    refused = _refused_epoch(report)
+    # The probe answered after this refusal (its own session may record no turn). refused_at keeps only the minute,
+    # so the probe must come a full minute later to be surely after it.
+    if (report["state"] == LIMITED and last.get("state") == AVAILABLE and refused is not None
+            and last["at"] >= refused + 60):
+        report["state"], report["reset"], report["refused_at"] = AVAILABLE, None, None
     if opts.get("--probe"):
-        recorded_reset = report.get("reset")
-        if report["state"] == LIMITED and recorded_reset and not opts.get("--force") and not _due_for_recheck(report):
+        force, recorded_reset = opts.get("--force"), report.get("reset")
+        since = time.time() - float(last.get("at") or 0)
+        if report["state"] == AVAILABLE and not force:
+            report["probe"] = "not needed: the last turn answered"
+        elif report["state"] == LIMITED and recorded_reset and not force and not _due_for_recheck(report):
             report["probe"] = "skipped until %s (re-checked every %d min; --force probes now)" % (
                 recorded_reset, recheck_minutes())
+        elif not force and since < recheck_minutes() * 60:
+            report["probe"] = "skipped: probed %d min ago (at most every %d min; --force probes now)" % (
+                since // 60, recheck_minutes())
         else:
-            state, detail = probe_codex()
+            state, detail = _probe_now()
+            if state == AVAILABLE:
+                report["reset"] = report["refused_at"] = None
             report["state"], report["probe"] = state, detail
     return report
+
+
+def _answered_at(details, last):
+    """When Codex last answered as far as we know: the answering token_count's own time, or an answering probe."""
+    moment = last["at"] if last.get("state") == AVAILABLE else 0.0
+    return max(moment, float(details.get("answered_at") or 0.0))
+
+
+def codex_answers_again(root=None, probe=True):
+    """For schedulers holding work behind a recorded Codex refusal: True once Codex answered after that refusal.
+
+    The answer must be newer than the refusal recorded under ROOT (a task with its own CODEX_HOME can be refused
+    after an older answer in ~/.codex); otherwise one throttled probe decides. With PROBE false (a dry run) nothing
+    is spent or cleared; with it, an answer clears the refusal under ROOT too."""
+    from .providers import clear_limit, known_limits
+    since = float((known_limits(root).get("codex") or {}).get("recorded_epoch") or 0)
+    details = {}
+    report = _codex_report({"--probe": True} if probe else {}, details)
+    if report["state"] != AVAILABLE:
+        return False
+    last = _last_probe()
+    if _answered_at(details, last) <= since:
+        if not probe or time.time() - float(last.get("at") or 0) < recheck_minutes() * 60:
+            return False
+        if _probe_now()[0] != AVAILABLE:
+            return False
+    if probe:
+        clear_limit(root, "codex")
+    return True
 
 
 def _report(engine, opts, recorded):

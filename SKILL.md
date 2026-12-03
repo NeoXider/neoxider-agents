@@ -299,15 +299,20 @@ notification, so the user sees nothing. If you already launched that way, attach
 & $SK limits -e codex              # codex: limited, reset 2026-12-03 14:14 / codex: available, short window 34%, weekly 80%
 & $SK limits -e claude             # claude: available, weekly 42% (resets 2026-12-09 08:00), seen 2026-12-02 22:37 in task NAME
 & $SK limits -e claude --json      # windows{five_hour,seven_day}: used_percent, resets_at, reset, stale; source, task, seen_at
-& $SK limits --probe --json        # one tiny codex call, spent only after the recorded reset time
+& $SK limits --probe --json        # safe to poll: probes only while limited/unknown, at most once per 10 min
 ```
 
 Codex prints its limits only inside its terminal UI (`codex doctor` is silent headless), so `limits` reads them from
 Codex's own session logs (`~/.codex/sessions`, or `CODEX_HOME`): the `rate_limits` windows and a refused turn's
 "try again at" time. Exit 0 available, 3 limited, 1 unknown. Before routing work to Codex, run it; a scheduled check
-can poll it cheaply. A refusal followed by a successful turn is ignored as stale. `--probe` spends its one call after the
-recorded reset, and also once the refusal is older than `AGENT_LIMITS_RECHECK_MIN` (default 60): providers lift limits
-earlier than they say (credits bought, a plan change). `--force` probes at once.
+can poll it cheaply. A refusal followed by a successful turn (in the same log or a newer one; successful = the turn
+spent tokens, `info` set, or reported windows, so a credits plan with null windows counts and a refused turn's own
+token_count does not) is ignored as stale. `--probe` is safe to poll: nothing is spent while the last turn answered; while
+limited it probes after the recorded reset and once the refusal is older than `AGENT_LIMITS_RECHECK_MIN` (default 10),
+at most once per that interval, because providers lift limits early (2026-12-03: days before the stated reset). A
+probe that answers clears the recorded refusal, so `revive --watch` and schedulers resume; `revive` itself runs the
+same throttled probe before skipping a Codex task as limited. A scheduler holding Codex work should poll
+`limits -e codex --probe --json`, not the plain read. `--force` probes at once.
 
 Claude Code prints a `rate_limit_event` into its stream-json during each turn, and neoxider keeps that stream in the
 task's raw log (`NAME.log` under `AGENT_CLI_LOGS`). `limits -e claude` returns the newest such reading across Claude

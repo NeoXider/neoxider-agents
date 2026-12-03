@@ -300,6 +300,27 @@ class ReviveTests(unittest.TestCase):
         actions = {row["name"]: row["action"] for row in data["skipped"]}
         self.assertIn("usage limit not reset", actions["loop"])
 
+    def test_a_recorded_codex_limit_is_rechecked_and_a_dry_run_never_probes(self):
+        # 2026-12-03: Codex lifted its limit days early; revive kept skipping on the recorded reset until then.
+        from neoxider_agents import limits, providers
+        self.seed("coder", "error")
+        providers.record_limit(self.store.root, "codex", "m", "usage limit; try again at Dec 31st, 2099 11:00 AM")
+        real = providers.get_provider
+
+        def as_codex(engine):
+            provider = real("fixture")
+            provider.engine = "codex"
+            return provider
+
+        with mock.patch.object(providers, "get_provider", as_codex):
+            with mock.patch.object(limits, "codex_answers_again", return_value=False) as gate:
+                _, data, _ = self.json_revive("--dry-run", "--max-attempts", "0")
+            self.assertIn("usage limit not reset", {r["name"]: r["action"] for r in data["skipped"]}["coder"])
+            self.assertEqual({"probe": False}, gate.call_args.kwargs)
+            with mock.patch.object(limits, "codex_answers_again", return_value=True):
+                _, data, _ = self.json_revive("--dry-run", "--max-attempts", "0")
+            self.assertIn("coder", [row["name"] for row in data["candidates"]])
+
     def test_failed_launch_is_collected_and_the_sweep_continues(self):
         self.seed("ghost", "error", dir=(self.base / "missing-dir").as_posix())
         self.seed("ghost2", "error", dir=(self.base / "missing-dir").as_posix())
