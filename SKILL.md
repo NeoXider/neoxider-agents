@@ -640,6 +640,12 @@ occurrence of each key. `.activity.jsonl` is one compact redacted JSON object pe
 `stop_report`, `engine`, `model`, `session`, `directory`, `changed_files`, `baseline_known`,
 `baseline_partial`, `baseline_warning`, `duration_sec`, `usage`, `tokens`, `cost_usd`, `history`,
 `overlaps` and `attribution`, plus `limit` when limited. These formats are not interchangeable.
+Codex and Junie tasks count tokens from the provider's own per-request records (Codex rollout
+`token_count`, Junie `events.jsonl`), once per session, stopped turns included, and add
+`api_equivalent_usd` + `api_prices`: the same requests at OpenAI API Standard list prices
+(`neoxider_agents/pricing.py`, dated; `AGENT_API_PRICES` JSON overrides), an estimate, not a bill.
+Plain `result` prints it on a `usage:` line; `status`/`top` show it as `~$` in COST USD when the
+provider reports no cost or 0 (subscription Codex, free Junie Lite).
 Raw `.log` is a bounded 2 MiB tail, deleted on `clean` or after 24 hours at the next CLI/GUI state
 read. TTL cleanup is lazy, with no background deletion daemon. Default `fan` discards launcher
 stdout; only `--log` creates `.launcher.log`. `AGENT_LOG_MAX_BYTES` and `AGENT_LOG_TTL_HOURS` change those bounds; `--log` keeps full

@@ -366,7 +366,7 @@ def run(store, name, prompt, opts, fresh=False):
                     store.path(name, suffix).unlink()
                 except FileNotFoundError:
                     pass
-            store.update(name, usage_json="", cost_usd="")
+            store.update(name, usage_json="", usage_sessions_json="", cost_usd="", api_usd="", api_unpriced_requests="")
         original = store.path(name, ".original.prompt")
         atomic_write(original, prompt)
         store.update(name, original_prompt=original.as_posix(), original_engine=resolved["engine"],
@@ -514,7 +514,17 @@ def execute(store, name, opts, provider, model, effort, session, prompt, resume,
         answer = output_filter.last_assistant if output_filter else ""
         answer = answer or (last_output(store.path(name, ".log")) if output_filter is None else "")
         save_answer(store, name, output_filter, answer)
-        if output_filter:
+        from .running_usage import RUNNING_TOTAL_ENGINES
+        if provider.engine in RUNNING_TOTAL_ENGINES:
+            # Codex and Junie report the session's running total, not this turn's: keep the latest one per session.
+            from .running_usage import record as record_running_usage
+            try:
+                record_running_usage(store, name, provider.engine, session,
+                                     dict(output_filter.usage) if output_filter else {},
+                                     output_filter.cost if output_filter else None)
+            except (OSError, ValueError):
+                pass
+        elif output_filter:
             usage = dict(output_filter.usage)
             if usage:
                 previous = json.loads(store.read(name).get("usage_json") or "{}")

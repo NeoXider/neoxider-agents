@@ -251,7 +251,11 @@ def dashboard_data(store, names=None):
                 activity_epoch = store.path(name, ".log").stat().st_mtime
             except OSError:
                 activity_epoch = stamp
+        from .running_usage import needs_recount, refresh, api_estimate
+        if needs_recount(meta):
+            meta = refresh(store, name, meta)  # one-time recount of a total an older neoxider summed per turn
         usage, tokens, cost = _usage(meta)
+        api = api_estimate(meta)
         from .views import failure_cause
         rows.append(dict(name=name, state=state, engine=meta.get("engine", ""), model=meta.get("model", ""),
                          cause="" if state in ACTIVE else failure_cause(store, name, meta, state),
@@ -260,8 +264,36 @@ def dashboard_data(store, names=None):
                          activity_age_sec=max(0, round(now - activity_epoch, 1)),
                          files_changed=len(names) if meta.get("delta_known") != "0" and not unreconciled else None,
                          baseline_partial=bool(baseline.get("partial")), baseline_warning=warning,
-                         queued=len(store.inbox(name)), usage=usage, tokens=tokens, cost_usd=cost))
+                         queued=len(store.inbox(name)), usage=usage, tokens=tokens, cost_usd=cost,
+                         api_equivalent_usd=api[0] if api else None))
     return rows
+
+
+def describe_usage(data):
+    """``usage: 266.8M tokens (input 266.5M, cached 264.4M, output 252.2k); API-equivalent ~$47.80 ...`` or ''."""
+    usage = data.get("usage") or {}
+    parts = []
+    for key, label in (("input_tokens", "input"), ("cached_input_tokens", "cached"), ("cache_read_tokens", "cache read"),
+                       ("cache_write_tokens", "cache write"), ("output_tokens", "output"),
+                       ("reasoning_output_tokens", "reasoning")):
+        if isinstance(usage.get(key), (int, float)):
+            parts.append("%s %s" % (label, _count(usage[key])))
+    pieces = ["usage: %s tokens (%s)" % (_count(data.get("tokens")), ", ".join(parts))] if data.get("tokens") is not None else []
+    if data.get("cost_usd"):
+        pieces.append("cost $%.4f" % data["cost_usd"])
+    if data.get("api_equivalent_usd") is not None:
+        pieces.append("API-equivalent ~$%.2f (%s%s)" % (data["api_equivalent_usd"], data.get("api_prices", ""),
+                                                       "; %d unpriced requests" % data["api_unpriced_requests"]
+                                                       if data.get("api_unpriced_requests") else ""))
+    return "; ".join(pieces)
+
+
+def _cost_cell(row):
+    """Reported cost; for free or subscription usage (no cost, or 0) the API-equivalent estimate marked with ~."""
+    cost, api = row.get("cost_usd"), row.get("api_equivalent_usd")
+    if api is not None and not cost:
+        return "~$%.2f" % api
+    return "$%.4f" % cost if cost is not None else "-"
 
 
 def _age(seconds):
@@ -325,7 +357,7 @@ def render_table(rows, out=None):
         partial += 1 if row["baseline_partial"] or row["baseline_warning"] else 0
         print(line % (ICONS.get(row["state"], "•"), row["name"], row["state"], _short_model(row["model"]), _age(row["age_sec"]),
                       _age(row["activity_age_sec"]), files, row["queued"], _count(row["tokens"]),
-                      "$%.4f" % row["cost_usd"] if row["cost_usd"] is not None else "-", brief_activity(row["last_activity"])), file=out)
+                      _cost_cell(row), brief_activity(row["last_activity"])), file=out)
     if rows:
         counts = {}
         for row in rows:
@@ -333,6 +365,9 @@ def render_table(rows, out=None):
         print("%d task(s): %s" % (len(rows), ", ".join("%d %s" % (count, state) for state, count in sorted(counts.items(), key=lambda item: (-item[1], item[0])))), file=out)
         if partial:
             print("* partial baseline on %d task(s): FILES may be incomplete" % partial, file=out)
+        if any(_cost_cell(row).startswith("~") for row in rows):
+            from .pricing import AS_OF
+            print("~ API-equivalent estimate at OpenAI list prices as of %s, not a bill" % AS_OF, file=out)
         needs = attention(rows)
         if needs:
             print("needs attention: " + "; ".join("%s (%s)" % item for item in needs), file=out)
@@ -497,7 +532,10 @@ def collect_result(store, name, verification_receipts=(), current_source_hash=No
             end = datetime.strptime(meta.get("stopped_at", ""), "%Y-%m-%d %H:%M:%S").timestamp()
         except ValueError:
             end = store.path(name, ".meta").stat().st_mtime
+    from .running_usage import refresh, api_estimate
+    meta = refresh(store, name, meta)  # Codex/Junie: the provider's own per-request records, stopped turns included
     usage, tokens, cost = _usage(meta)
+    api = api_estimate(meta)
     history = []
     try:
         with store.path(name, ".history.jsonl").open(encoding="utf-8") as source:
@@ -518,6 +556,10 @@ def collect_result(store, name, verification_receipts=(), current_source_hash=No
                 usage=usage, tokens=tokens, cost_usd=cost, history=history,
                 overlaps=overlaps(store, name, [entry["path"] for entry in changes]), attribution=ATTRIBUTION,
                 **_limit_object(meta, state))
+    if api:
+        data.update(api_equivalent_usd=round(api[0], 4), api_prices=api[2])
+        if api[1]:
+            data["api_unpriced_requests"] = api[1]
     from .diagnostics import compact_result, FailureReport, CostFact
     failure = FailureReport(**json.loads(meta["failure_json"])) if meta.get("failure_json") else None
     facts = list(cost_facts)
@@ -528,6 +570,10 @@ def collect_result(store, name, verification_receipts=(), current_source_hash=No
                      provenance="provider output for task " + name,
                      measurement_window=window if all(window) else None,
                      input_tokens=(usage or {}).get("input_tokens"), output_tokens=(usage or {}).get("output_tokens")))
+    if api:
+        facts.append(CostFact(kind="catalog_estimate", amount=round(api[0], 6), currency="USD",
+                              provenance="API-equivalent of task %s at %s" % (name, api[2]),
+                              input_tokens=(usage or {}).get("input_tokens"), output_tokens=(usage or {}).get("output_tokens")))
     data["diagnostics"] = compact_result(dict(data, scope_declared=owns_list(meta.get("owns", ""))),
          receipts=verification_receipts, current_source_hash=current_source_hash, failure=failure,
          cost_facts=facts, cost_decision=cost_decision)
@@ -548,6 +594,9 @@ def result(store, name, opts=None):
               (name, data["state"], data["exit_code"], data["duration_sec"], len(data["changed_files"])))
         answer = data["stop_report"] or data["final_answer"]
         print(answer, end="" if answer.endswith("\n") else "\n")
+        usage_line = describe_usage(data)
+        if usage_line:
+            print(usage_line)
         if data.get("limit"):
             from .providers import format_limit_hit
             print(format_limit_hit(name, data["engine"], data["model"], data["limit"]["resets"]))
