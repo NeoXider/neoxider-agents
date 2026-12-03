@@ -442,10 +442,11 @@ Both servers refuse to be careless about it:
   machine was turned off) / `stopped` (`⏹`, stopped by the orchestrator) / `limited` (provider
   limit/auth/model failure) / `silent` (no-output watchdog). The GUI shares the owner-liveness
   rule; the CLI additionally checks engine descendants for legacy quiet tasks (see [GUI notes](docs/GUI.md)).
-- **No silent forever-hangs.** Every step runs under a wall-clock deadline (`AGENT_TIMEOUT_SEC`,
-  default 30 min). On expiry the whole process tree is killed — including the native Windows
-  grandchildren a plain `timeout` leaves orphaned — the log gets an explicit `!! TIMEOUT …` line
-  and the task ends as `error` exit 124, instead of sitting in `running` for hours unnoticed.
+- **No silent forever-hangs.** A step that produces nothing for `AGENT_SILENCE_SEC` (default 10 min)
+  is killed and ends as `silent` exit 125. A wall-clock deadline per step (`AGENT_TIMEOUT_SEC`) is
+  off by default so long, active turns run to the end; when set, expiry kills the whole process tree
+  — including the native Windows grandchildren a plain `timeout` leaves orphaned — the log gets an
+  explicit `!! TIMEOUT …` line and the task ends as `error` exit 124.
 - **Durable checkpoints.** A markdown snapshot (`<name>.md`) after every step, plus the CLI's own
   resumable sessions: a task survives a reboot, and `agent.sh reply <name> "continue"` picks up
   where it left off. Each task also keeps its own `PROGRESS.<task>.md` checklist in the working

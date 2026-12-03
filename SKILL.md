@@ -861,7 +861,7 @@ until restarted by the new core.
 
 | Variable | Default | What it does |
 |---|---|---|
-| `AGENT_TIMEOUT_SEC` | `1800` | Wall-clock deadline for ONE step (`run`/`reply`). On expiry the whole process tree is killed, `!! TIMEOUT: step exceeded AGENT_TIMEOUT_SEC=<N>s and was killed` is appended to the log, and the task ends as `state=error exit=124`. `0` disables it (only for genuinely long jobs). |
+| `AGENT_TIMEOUT_SEC` | `0` (off) | Optional wall-clock deadline for ONE step (`run`/`reply`/`send` turn). Off by default since 2026-12-03 (owner's rule): active hands-on turns were killed at the old 30-min default; `AGENT_SILENCE_SEC` still ends a hung step. When set, expiry kills the whole process tree, appends `!! TIMEOUT: step exceeded AGENT_TIMEOUT_SEC=<N>s and was killed` and ends the task as `state=error exit=124` ("step watchdog timeout"). |
 | `AGENT_RETRIES` | `2` | Additional provider attempts after a transient failure. Set `0` when an outer caller (such as the API bridge) owns retries. Attempts stop when retrying could repeat autonomous side effects. |
 | `AGENT_RETRY_DELAY` | `8` | Seconds between safe transient retries. |
 | `AGENT_TRANSPORT_RETRIES` | `5` (`0` when `AGENT_RETRIES=0`) | Automatic retries of a turn the provider ended on a NETWORK fault (`provider.transport`, DNS `ENOTFOUND`, `ECONNRESET`, `ETIMEDOUT`, `fetch failed`...), for every engine, also when the turn carried queued messages (a `restart` or `send`). Each retry continues the same session; backoff 15s/30s/60s/120s. A turn that worked longer than `AGENT_TRANSPORT_RESET_SEC` before the fault starts a fresh budget, so a long task survives many separate blips. Quota, auth, rate-limit and unknown-model errors are never retried this way. When the budget runs out the task ends `state=error` with `gave up after N automatic retries` in the reason, `RETRIES EXHAUSTED` in the log and a desktop notification. |
@@ -1217,7 +1217,7 @@ native Windows enumeration and POSIX process inspection run in Python without `p
 or sleep subprocess polling. Per-task threads handle log output, control files and watchdogs.
 
 **No silent forever-hangs — two watchdogs, two observed triggers.** Every step runs under `AGENT_TIMEOUT_SEC`
-(default 30 min, "took too long overall") AND `AGENT_SILENCE_SEC` (default 10 min, "produced nothing
+(off by default; set it to cap a turn, "took too long overall") AND `AGENT_SILENCE_SEC` (default 10 min, "produced nothing
 for too long"). Either expiring kills the whole process tree — including the native Windows grandchild
 (`codex.exe` and whatever it spawned), which plain `timeout`/`kill` leaves orphaned. `AGENT_TIMEOUT_SEC`
 ends the task as `state=error exit=124` with a `!! TIMEOUT` log line; `AGENT_SILENCE_SEC` ends it as the

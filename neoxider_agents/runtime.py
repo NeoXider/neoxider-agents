@@ -288,7 +288,10 @@ class Turn:
                         log.write("[agent-activity] " + activity + "\n")
                         log.flush()
                         self.store.update(self.name, activity_epoch=time.time(), last_activity=activity)
-                    timeout = number_env("AGENT_TIMEOUT_SEC", 1800)
+                    # No wall-clock cap by default (owner's rule, 2026-12-03): long hands-on turns (playing a
+                    # game, device work) were killed at 30 min while active. AGENT_SILENCE_SEC still ends a
+                    # hung step; set AGENT_TIMEOUT_SEC to cap a turn explicitly.
+                    timeout = number_env("AGENT_TIMEOUT_SEC", 0)
                     if self.provider.engine == "opencode":
                         timeout = number_env("AGENT_OPENCODE_TIMEOUT_SEC", timeout)
                     silence = number_env("AGENT_SILENCE_SEC", 600)

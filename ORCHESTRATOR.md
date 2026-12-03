@@ -238,8 +238,9 @@ biggest lever is still model/effort — drop to `spark`/`haiku`/`-f low` for eas
 
 ## Watching a fan-out: what the states mean
 
-A delegated step can never hang silently forever — `AGENT_TIMEOUT_SEC` (default 30 min) kills the whole
-process tree and ends the task as `error`/`exit=124` with a `!! TIMEOUT …` line in the log. So when you
+A delegated step can never hang silently forever — `AGENT_SILENCE_SEC` (default 10 min without output)
+kills the whole process tree and ends the task as `silent`/`exit=125`. `AGENT_TIMEOUT_SEC` (off by default;
+set it to cap a turn) ends it as `error`/`exit=124` with a `!! TIMEOUT …` line in the log. So when you
 poll `agent.sh list` / `status <name>`:
 
 | State | What it means | What you do |

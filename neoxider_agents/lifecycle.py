@@ -535,7 +535,7 @@ def execute(store, name, opts, provider, model, effort, session, prompt, resume,
             block = record_stop(store, name, by or "orchestrator", reason, code, state, answer, turn.last_activity)
             release_delivery(store, name, delivered, generation, "turn stopped before delivery: " + reason)
             if code == 124:
-                store.update(name, timeout=number_env("AGENT_TIMEOUT_SEC", 1800))
+                store.update(name, timeout=number_env("AGENT_TIMEOUT_SEC", 0))
             if code == 125:
                 store.update(name, silence=number_env("AGENT_SILENCE_SEC", 600))
             if quiet_answer:

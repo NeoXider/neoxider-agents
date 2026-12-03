@@ -85,8 +85,9 @@ class Provider(BaseProvider):
                 return True if exc.errno in (errno.EACCES, errno.EAGAIN, getattr(errno, "EDEADLK", -1)) else None
 
     def prepare_resume(self, session, cwd):
-        value = os.environ.get("AGENT_CODEX_WRITER_WAIT_SEC", os.environ.get("AGENT_TIMEOUT_SEC", "1800"))
-        seconds = int(value) if value.isdigit() else 1800
+        # The writer wait keeps its own 30-min ceiling: AGENT_TIMEOUT_SEC is unset/0 (no step cap) by default.
+        value = os.environ.get("AGENT_CODEX_WRITER_WAIT_SEC") or os.environ.get("AGENT_TIMEOUT_SEC", "")
+        seconds = int(value) if value.isdigit() and int(value) > 0 else 1800
         start = time.monotonic()
         sleeper = Event()
         pause = 0.1
