@@ -150,6 +150,8 @@ lock errors name the holder PID. See [performance limits](docs/PERFORMANCE.md).
 A running `send` returns `queued (#N)` and saves ordered messages atomically in
 `$AGENT_CLI_LOGS/NAME.inbox/`; the owner drains them in the same session after the turn,
 before finishing. A tracked `wait NAME` includes the drain. `reply` has identical behavior.
+`send --if-running` queues only into a running or idle task and returns 3 without enqueueing for a
+settled one, so a scheduler never starts a new turn by accident.
 Use `--now` only when the current work must change immediately; interruption can leave
 partial edits, so inspect the working tree before continuing. The Python owner resumes
 with the pending inbox and any batch interrupted by this request. The CLI prints

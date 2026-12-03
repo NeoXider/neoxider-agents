@@ -151,6 +151,21 @@ class CoreTests(unittest.TestCase):
         self.assertIn("FOLLOW", self.finish(job))
         self.assertFalse(self.store.inbox("task"))
 
+    def test_send_if_running_never_resumes_a_settled_task(self):
+        # A scheduler's soft-pause notice must reach a running turn or nothing: a plain send resumes a settled task.
+        self.seed(state="done")
+        result = self.cli("send", "task", "--if-running", "PAUSE")
+        self.assertEqual(3, result.returncode, result.stdout)
+        self.assertIn("--if-running sent nothing", result.stdout)
+        self.assertFalse(self.store.inbox("task"))
+        self.assertFalse((self.work / "turn.1.prompt").exists())
+
+    def test_send_if_running_queues_into_a_running_turn(self):
+        job = self.start()
+        self.assertIn("queued (#1)", self.okay("send", "task", "--if-running", "PAUSE"))
+        self.release(1)
+        self.assertIn("PAUSE", self.finish(job))
+
     def test_atomic_concurrent_ordered_inbox(self):
         job = self.start()
         texts = ["FIRST\n" + "a" * 8192, "SECOND\n" + "b" * 8192]

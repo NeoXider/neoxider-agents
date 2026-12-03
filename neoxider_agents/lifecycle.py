@@ -270,6 +270,11 @@ def send(store, ref, text, opts):
     serial = 0
     with Lock(store.path(name, ".inbox")):
         state = effective(store, name)
+        if opts.get("--if-running") and state not in ("running", "idle"):
+            # Queue-only delivery for schedulers (a soft-pause notice): a settled task is never resumed by it.
+            # Checked under the inbox lock, so the task cannot settle between the check and the enqueue.
+            print("[agent.sh] %s is %s; --if-running sent nothing" % (name, state or "unknown"))
+            return 3
         if state in ("running", "idle"):
             if opts.get("--flush"):
                 print("[agent.sh] %s running; inbox will drain after turn" % name)
