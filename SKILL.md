@@ -128,6 +128,16 @@ See [Swarm memory and routing](docs/SWARM.md) for the CLI and storage details.
 `delegate_task` cannot choose a model per call: children take the global `delegation.provider` / `delegation.model` pin or inherit the parent. So when a task needs a specific model or a specific CLI agent, build and drive the worker here instead of flipping the global pin.
 
 - Free path first: OpenCode (and Kimi Code / Gemini where configured). OpenCode free tier: **DeepSeek is currently the best free model**.
+- **Route by difficulty (rule from Victor, 2026-12-03; holds in every chat, no need to restate):**
+  - **Simple or bulk work goes to Junie or Devin** (`-e junie`, `-e devin`, their default model, around GPT-6 Luna
+    level): testing and test runs, mass or regression QA against a checklist, "go and look into X" research, log and
+    report reading, doc or locale completeness checks, screenshot or crop checks. Brief them recipe-style (exact
+    steps, paths, the return format) and check their output before acting on it.
+  - **Ordinary engineering goes to Codex** (gpt-6.2-sol high): features, fixes, merges and conflicts, releases,
+    integration.
+  - **Very hard work goes to Codex gpt-6.2-astra** or a native Claude agent: architecture, deep debugging.
+  - When Codex is near its limit, move the simple work to Junie or Devin first, so the Codex budget goes to
+    engineering.
 - Paid agents — **Claude Code and Codex only with Victor's explicit permission** for that task; ask before launching them.
 - Apply the 15-minute effort gate above before choosing a provider; model variety or parallelism alone does not justify a worker.
 - Judge a finished worker by its artifact delta (`files changed ... COUNT`), not by wall time. A research worker that hits `by=watchdog` with `files changed: 0` wasted the whole slot — do not re-run the same prompt, redo the lookup inline: pricing/token/usage questions close in a handful of local queries (sqlite + one public API pull), which is cheaper than another 30-minute worker. Re-dispatch only after changing the prompt to force incremental writes to a file.
