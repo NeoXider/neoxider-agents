@@ -7,18 +7,35 @@ spends one tiny call to confirm the provider answers again: once the recorded re
 refusal is older than the re-check interval (``AGENT_LIMITS_RECHECK_MIN``, default 60), because a provider can lift the
 limit earlier than it said (credits bought, a plan change, a shifted window). ``--force`` probes at once. A refusal
 followed by a successful turn in the same log is stale and is ignored.
+
+Claude Code prints a ``rate_limit_event`` into its stream-json during a turn: ``rate_limit_info.unifiedWindows`` maps
+each window it reports (``five_hour``, ``seven_day``) to ``utilization`` (a fraction, 0.41 = 41%) and ``resetsAt``
+(epoch seconds), next to the request's overall ``status`` (``allowed``, ``allowed_warning``, ``rejected``). neoxider
+keeps that stream in each Claude task's raw log (``NAME.log`` in the agent logs directory), so ``limits -e claude``
+reads the newest such reading. Other engines record no windows locally; for them ``limits`` reports the last refusal a
+task recorded in ``limits.json`` (the note ``doctor`` also reads), if any.
 """
 import glob
 import json
+import math
 import os
 import re
 import subprocess
 import tempfile
+import time
 from datetime import datetime, timedelta, timezone
 
 AVAILABLE, LIMITED, UNKNOWN = "available", "limited", "unknown"
 RECHECK_MINUTES = 60
 _RESET = re.compile(r"try again at ([A-Z][a-z]{2}) (\d{1,2})(?:st|nd|rd|th)?, (\d{4}) (\d{1,2}:\d{2} ?[AP]M)")
+# Window lengths of the Claude windows seen in rate_limit_event records; any other window keeps an unknown length.
+CLAUDE_WINDOW_MINUTES = {"five_hour": 300, "seven_day": 7 * 24 * 60}
+WINDOW_NAMES = {"primary": "short window", "secondary": "weekly", "five_hour": "five-hour", "seven_day": "weekly"}
+CLAUDE_LOG_TAIL = 4 * 1024 * 1024
+UNTIMED_REFUSAL_SECONDS = 6 * 3600  # same horizon as providers.known_limits for a refusal without a reset time
+NO_LOCAL_WINDOWS = {
+    "opencode": "OpenCode does not record usage limits locally (free routes report refusals only)",
+}
 
 
 def codex_home():
@@ -145,6 +162,193 @@ def _find(value, key):
     return None
 
 
+def _number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def _local(epoch):
+    try:
+        return datetime.fromtimestamp(epoch).strftime("%Y-%m-%d %H:%M")
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def logs_dir(root=None):
+    from .providers import limits_path
+    return str(limits_path(root).parent)
+
+
+def _claude_window(data, fallback=None):
+    """One window of a rate_limit_event: used percent from the ``utilization`` fraction, and its reset."""
+    fallback = fallback or {}
+    utilization = data.get("utilization", fallback.get("utilization"))
+    resets_at = data.get("resetsAt", fallback.get("resetsAt"))
+    status = data.get("status")
+    if _number(utilization) and 0 <= utilization <= 1:
+        used = round(float(utilization) * 100, 2)
+    elif status == "rejected":
+        used = 100.0  # the provider refuses this window: it is at its cap
+    else:
+        return None
+    window = {"used_percent": used, "resets_at": resets_at if _number(resets_at) else None}
+    if status:
+        window["status"] = status
+    return window
+
+
+def _claude_reading(line, fallback_seen):
+    """A Claude ``rate_limit_event`` stream line as a reading, or None for any other line.
+
+    Only whole event lines count: an activity line or a tool result can quote the same words."""
+    try:
+        event = json.loads(line)
+    except ValueError:
+        return None
+    info = event.get("rate_limit_info") if isinstance(event, dict) and event.get("type") == "rate_limit_event" else None
+    if not isinstance(info, dict):
+        return None
+    unified = info.get("unifiedWindows") if isinstance(info.get("unifiedWindows"), dict) else {}
+    kind = info.get("rateLimitType") if isinstance(info.get("rateLimitType"), str) else ""
+    windows = {}
+    for key, data in unified.items():
+        window = _claude_window(data, info if key == kind else None) if isinstance(data, dict) else None
+        if window:
+            windows[key] = window
+    if kind and kind not in windows:
+        window = _claude_window({"utilization": info.get("utilization"), "resetsAt": info.get("resetsAt")})
+        if window:
+            windows[kind] = window
+    for key, window in windows.items():
+        window["window_minutes"] = CLAUDE_WINDOW_MINUTES.get(key)
+    try:
+        seen = datetime.fromisoformat(str(event.get("written_at")).replace("Z", "+00:00")).timestamp()
+    except (ValueError, TypeError, OverflowError):
+        seen = fallback_seen
+    resets_at = info.get("resetsAt")
+    return {"windows": windows, "status": info.get("status") if isinstance(info.get("status"), str) else None,
+            "resets_at": resets_at if _number(resets_at) else None, "seen": seen}
+
+
+def _last_claude_reading(path, modified, tail=CLAUDE_LOG_TAIL):
+    try:
+        with open(path, "rb") as handle:
+            handle.seek(0, os.SEEK_END)
+            handle.seek(max(0, handle.tell() - tail))
+            data = handle.read()
+    except OSError:
+        return None
+    for raw in reversed(data.split(b"\n")):
+        if b'"rate_limit_event"' in raw and raw.lstrip().startswith(b"{"):
+            reading = _claude_reading(raw.decode("utf-8", "replace"), modified)
+            if reading is not None:
+                return reading
+    return None
+
+
+def _task_logs(root):
+    """Raw task logs (``NAME.log``) in the agent logs directory, newest first."""
+    logs = []
+    try:
+        with os.scandir(root) as entries:
+            for entry in entries:
+                if entry.name.endswith(".log"):
+                    try:
+                        logs.append((entry.stat().st_mtime, entry.path, entry.name[:-len(".log")]))
+                    except OSError:
+                        continue
+    except OSError:
+        return []
+    return sorted(logs, reverse=True)
+
+
+def _recorded_limits(root=None):
+    from .providers import limits_path
+    try:
+        known = json.loads(limits_path(root).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return known if isinstance(known, dict) else {}
+
+
+def _refusal(engine, recorded, now):
+    """The last refusal a task of ENGINE recorded (kept until a later turn of that engine completes)."""
+    row = recorded.get(engine)
+    if not isinstance(row, dict) or not _number(row.get("recorded_epoch")):
+        return None
+    until = row.get("resets_epoch")
+    if not _number(until):
+        until = row["recorded_epoch"] + UNTIMED_REFUSAL_SECONDS
+    return {"at": _local(row["recorded_epoch"]), "epoch": row["recorded_epoch"], "model": row.get("model") or None,
+            "resets": row.get("resets") or None, "in_force": until > now, "reason": row.get("reason") or None}
+
+
+def _public_refusal(refusal):
+    return {key: value for key, value in refusal.items() if key != "epoch"}
+
+
+def read_claude(root=None, newest=200, recorded=None):
+    """The newest rate_limit_event across Claude task logs: each window's use and reset, its log and moment."""
+    from .state import read_meta
+    root = logs_dir(root)
+    now = time.time()
+    report = {"engine": "claude", "state": UNKNOWN, "windows": {}, "reset": None, "refused_at": None, "source": None,
+              "task": None, "seen_at": None, "status": None, "stale": False}
+    best, examined = None, 0
+    for modified, path, name in _task_logs(root):
+        if examined >= newest or (best is not None and modified < best["seen"]):
+            break  # every event in an older log was written before the reading already found
+        if read_meta(os.path.join(root, name + ".meta")).get("engine") != "claude":
+            continue  # glm also runs Claude Code, but against Z.ai: its windows are not Claude's
+        examined += 1
+        reading = _last_claude_reading(path, modified)
+        if reading is not None and (best is None or reading["seen"] > best["seen"]):
+            best = dict(reading, source=path, task=name)
+    refusal = _refusal("claude", _recorded_limits(root) if recorded is None else recorded, now)
+    if best is None:
+        report["note"] = "no rate_limit_event in recent Claude task logs; the next Claude task records one"
+    else:
+        report.update(source=best["source"], task=best["task"], seen_at=_local(best["seen"]), status=best["status"],
+                      windows=best["windows"])
+        for window in report["windows"].values():
+            resets_at = window["resets_at"]
+            window["reset"] = _local(resets_at) if resets_at is not None else None
+            window["stale"] = resets_at is not None and resets_at <= now
+        live = [window for window in report["windows"].values() if not window["stale"]]
+        capped = [window for window in live if window["used_percent"] >= 100 or window.get("status") == "rejected"]
+        until = best["resets_at"] if best["resets_at"] is not None else best["seen"] + UNTIMED_REFUSAL_SECONDS
+        rejected = best["status"] == "rejected" and until > now
+        if capped or rejected:
+            resets = [window["resets_at"] for window in capped if window["resets_at"] is not None]
+            if rejected and best["resets_at"] is not None:
+                resets.append(best["resets_at"])
+            report["state"], report["refused_at"] = LIMITED, report["seen_at"]
+            report["reset"] = _local(max(resets)) if resets else None
+        elif live:
+            report["state"] = AVAILABLE
+        elif report["windows"]:
+            report["stale"] = True  # every window has reset since: the reading no longer tells today's use
+    if refusal and refusal["in_force"] and report["state"] != LIMITED and (
+            best is None or refusal["epoch"] >= best["seen"]):
+        report.update(state=LIMITED, reset=refusal["resets"], refused_at=refusal["at"],
+                      refusal=_public_refusal(refusal))
+    return report
+
+
+def read_recorded(engine, root=None, recorded=None):
+    """An engine that keeps no usage windows locally: only the last refusal one of its tasks recorded."""
+    from .providers import limits_path
+    report = {"engine": engine, "state": UNKNOWN, "windows": {}, "reset": None, "refused_at": None, "source": None,
+              "note": NO_LOCAL_WINDOWS.get(engine, "%s does not record usage limits locally" % engine)}
+    refusal = _refusal(engine, _recorded_limits(root) if recorded is None else recorded, time.time())
+    if refusal is None:
+        report["note"] += "; no refusal recorded since its last completed turn"
+        return report
+    report.update(state=LIMITED if refusal["in_force"] else UNKNOWN, refused_at=refusal["at"],
+                  reset=refusal["resets"] if refusal["in_force"] else None, source=str(limits_path(root)),
+                  refusal=_public_refusal(refusal))
+    return report
+
+
 def probe_codex(timeout=180):
     """One tiny read-only turn in an empty folder; the answer or the refusal decides."""
     with tempfile.TemporaryDirectory() as empty:
@@ -165,20 +369,37 @@ def probe_codex(timeout=180):
 
 def describe(report):
     parts = ["%s: %s" % (report["engine"], report["state"])]
-    if report.get("reset"):
+    refusal = report.get("refusal")
+    if report.get("reset") and not (refusal and report["reset"] == refusal.get("resets")):
         parts.append("reset %s" % report["reset"])
-    names = {"primary": "short window", "secondary": "weekly"}
     for key, window in sorted(report.get("windows", {}).items()):
-        parts.append("%s %.0f%%" % (names.get(key, key), window["used_percent"]))
+        text = "%s %.0f%%" % (WINDOW_NAMES.get(key, key), window["used_percent"])
+        if window.get("stale"):
+            text += " (reset %s has passed)" % window["reset"]
+        elif window.get("reset"):
+            text += " (resets %s)" % window["reset"]
+        parts.append(text)
+    if report.get("seen_at"):
+        parts.append("seen %s in task %s" % (report["seen_at"], report.get("task")))
+    if report.get("stale"):
+        parts.append("stale: every window has reset since this reading")
+    if refusal:
+        details = [detail for detail in (refusal.get("model"), refusal.get("resets") and "resets " + refusal["resets"])
+                   if detail]
+        parts.append("last refusal %s%s%s" % (refusal["at"], " (%s)" % "; ".join(details) if details else "",
+                                              "" if refusal.get("in_force") else ", no longer in force"))
+    if report.get("note"):
+        parts.append(report["note"])
     if report.get("probe"):
         parts.append("probe: %s" % report["probe"])
     return ", ".join(parts)
 
 
-def command(opts, args):
-    engine = opts.get("engine") or (args[0] if args else "codex")
-    if engine != "codex":
-        raise ValueError("limits: only codex records its limits locally; got '%s'" % engine)
+# Listed by a bare `limits`; another engine joins them once one of its tasks recorded a refusal.
+LISTED = ("codex", "claude", "opencode")
+
+
+def _codex_report(opts):
     report = read_codex()
     if opts.get("--probe"):
         recorded_reset = report.get("reset")
@@ -188,8 +409,31 @@ def command(opts, args):
         else:
             state, detail = probe_codex()
             report["state"], report["probe"] = state, detail
+    return report
+
+
+def _report(engine, opts, recorded):
+    if engine == "codex":
+        return _codex_report(opts)
+    if engine == "claude":
+        return read_claude(recorded=recorded)
+    return read_recorded(engine, recorded=recorded)
+
+
+def command(opts, args):
+    from .providers import ENGINES
+    engine = opts.get("engine") or (args[0] if args else "")
+    if engine and engine not in ENGINES:
+        raise ValueError("limits: unknown engine '%s'; use one of %s" % (engine, ", ".join(ENGINES)))
+    if opts.get("--probe") and engine not in ("", "codex"):
+        raise ValueError("limits: --probe spends a call on codex only; run 'limits -e %s' without --probe" % engine)
+    recorded = _recorded_limits()
+    engines = [engine] if engine else list(LISTED) + [name for name in ENGINES if name not in LISTED and name in recorded]
+    reports = [_report(name, opts, recorded) for name in engines]
     if opts.get("--json"):
-        print(json.dumps(report, ensure_ascii=False))
+        print(json.dumps(reports[0] if engine else {"engines": reports}, ensure_ascii=False))
     else:
-        print(describe(report))
-    return {AVAILABLE: 0, LIMITED: 3}.get(report["state"], 1)
+        for report in reports:
+            print(describe(report))
+    # Without -e the exit code still follows codex, listed first: scheduled checks keep their meaning.
+    return {AVAILABLE: 0, LIMITED: 3}.get(reports[0]["state"], 1)

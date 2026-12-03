@@ -1,4 +1,6 @@
-"""limits reads Codex's own session logs and spends a probe only after the recorded reset."""
+"""limits reads Codex's session logs and Claude's task stream logs, and spends a probe only after the recorded reset."""
+import contextlib
+import io
 import json
 import os
 from pathlib import Path
@@ -12,6 +14,54 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from neoxider_agents import limits  # noqa: E402
+
+CODEX_FIELDS = {"engine", "state", "windows", "reset", "refused_at", "source"}
+
+
+def write_task_log(root, name, lines, engine="claude", age=0):
+    """A task's raw stream log and the meta that names its engine, as neoxider leaves them."""
+    Path(root, name + ".meta").write_text("engine=%s\nstate=done\n" % engine, encoding="utf-8")
+    path = Path(root, name + ".log")
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    stamp = time.time() - age
+    os.utime(path, (stamp, stamp))
+    return path
+
+
+def claude_event(seven_day, resets_in=3 * 86400, written_ago=None, status="allowed", five_hour=None,
+                 five_hour_resets_in=3600):
+    """A Claude Code stream-json rate_limit_event; utilization is a fraction, resetsAt epoch seconds."""
+    now = time.time()
+    unified = {"seven_day": {"utilization": seven_day, "resetsAt": int(now + resets_in), "status": "allowed"}}
+    if five_hour is not None:
+        unified["five_hour"] = {"utilization": five_hour, "resetsAt": int(now + five_hour_resets_in)}
+    event = {"type": "rate_limit_event", "rate_limit_info": {
+        "status": status, "resetsAt": int(now + resets_in), "rateLimitType": "seven_day", "overageStatus": "rejected",
+        "isUsingOverage": False, "unifiedWindows": unified},
+        "uuid": "00000000-0000-4000-8000-000000000001", "session_id": "00000000-0000-4000-8000-000000000002"}
+    if written_ago is not None:
+        moment = datetime.now(timezone.utc) - timedelta(seconds=written_ago)
+        event["written_at"] = moment.strftime("%Y-%m-%dT%H:%M:%S.000Z")
+    return json.dumps(event, separators=(",", ":"))
+
+
+def write_refusal(root, engine, recorded_epoch, resets="7.5 h", resets_epoch=None, model="fixture-model"):
+    """A refusal as a limited task records it in limits.json."""
+    path = Path(root, "limits.json")
+    try:
+        known = json.loads(path.read_text(encoding="utf-8"))
+    except OSError:
+        known = {}
+    known[engine] = {"model": model, "resets": resets, "resets_epoch": resets_epoch, "recorded_epoch": recorded_epoch,
+                     "reason": "Free usage limit reached. (provider reports reset in %s)" % resets}
+    path.write_text(json.dumps(known), encoding="utf-8")
+
+
+def run_command(opts, args=()):
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        code = limits.command(opts, list(args))
+    return code, out.getvalue()
 
 
 def write_session(home, lines, name="rollout-a.jsonl", age=0):
@@ -38,6 +88,14 @@ def refusal(when):
 
 
 class LimitsTests(unittest.TestCase):
+    def setUp(self):
+        # A bare `limits` also reads Claude task logs and limits.json: keep them away from the real agent logs.
+        logs = tempfile.TemporaryDirectory()
+        self.addCleanup(logs.cleanup)
+        environment = mock.patch.dict(os.environ, {"AGENT_CLI_LOGS": logs.name})
+        environment.start()
+        self.addCleanup(environment.stop)
+
     def test_windows_below_the_cap_read_as_available(self):
         with tempfile.TemporaryDirectory() as home:
             write_session(home, [rate_event(34.0, 80.0)])
@@ -118,9 +176,153 @@ class LimitsTests(unittest.TestCase):
             probe.assert_called_once()
             self.assertEqual(0, code)
 
-    def test_other_engines_are_refused_by_name(self):
+    def test_an_unknown_engine_is_refused_by_name(self):
         with self.assertRaises(ValueError):
-            limits.command({"engine": "opencode"}, [])
+            limits.command({"engine": "no-such-engine"}, [])
+
+    def test_probe_is_refused_for_an_engine_without_one(self):
+        with self.assertRaises(ValueError):
+            limits.command({"engine": "claude", "--probe": True}, [])
+
+    def test_the_codex_report_keeps_its_fields(self):
+        with tempfile.TemporaryDirectory() as home, mock.patch.dict(os.environ, {"CODEX_HOME": home}):
+            write_session(home, [rate_event(34.0, 80.0)])
+            code, out = run_command({"engine": "codex", "--json": True})
+            self.assertEqual(CODEX_FIELDS, set(json.loads(out)))
+            self.assertEqual(0, code)
+
+
+class ClaudeLimitsTests(unittest.TestCase):
+    def setUp(self):
+        logs = tempfile.TemporaryDirectory()
+        self.addCleanup(logs.cleanup)
+        self.root = logs.name
+
+    def test_a_reading_reports_each_window_with_its_reset_source_and_moment(self):
+        path = write_task_log(self.root, "task-a", ["[agent-activity] tool Bash",
+                                                    claude_event(0.41, written_ago=60, five_hour=0.05)])
+        report = limits.read_claude(self.root)
+        self.assertEqual(limits.AVAILABLE, report["state"])
+        self.assertEqual((41.0, 10080), (report["windows"]["seven_day"]["used_percent"],
+                                         report["windows"]["seven_day"]["window_minutes"]))
+        self.assertEqual((5.0, 300), (report["windows"]["five_hour"]["used_percent"],
+                                      report["windows"]["five_hour"]["window_minutes"]))
+        self.assertEqual((str(path), "task-a"), (report["source"], report["task"]))
+        self.assertTrue(report["seen_at"] and report["windows"]["seven_day"]["reset"])
+        self.assertIn("weekly 41% (resets ", limits.describe(report))
+
+    def test_the_newest_reading_wins_across_logs_and_within_a_log(self):
+        write_task_log(self.root, "older", [claude_event(0.90, written_ago=4000)], age=3600)
+        write_task_log(self.root, "newer", [claude_event(0.30, written_ago=600), claude_event(0.12, written_ago=60)])
+        report = limits.read_claude(self.root)
+        self.assertEqual(("newer", 12.0), (report["task"], report["windows"]["seven_day"]["used_percent"]))
+
+    def test_the_reading_moment_wins_over_a_log_touched_later(self):
+        write_task_log(self.root, "busy", [claude_event(0.70, written_ago=7200), "[agent-activity] tool Read"])
+        write_task_log(self.root, "fresh", [claude_event(0.20, written_ago=1800)], age=1800)
+        report = limits.read_claude(self.root)
+        self.assertEqual(("fresh", 20.0), (report["task"], report["windows"]["seven_day"]["used_percent"]))
+
+    def test_no_reading_is_unknown_and_says_so(self):
+        report = limits.read_claude(self.root)
+        self.assertEqual((limits.UNKNOWN, {}), (report["state"], report["windows"]))
+        self.assertIn("no rate_limit_event", limits.describe(report))
+
+    def test_quoted_events_and_other_engines_are_not_readings(self):
+        event = claude_event(0.99, written_ago=60)
+        write_task_log(self.root, "glm-task", [event], engine="glm")
+        write_task_log(self.root, "quoting", ["[agent-activity] tool result " + event,
+                                              json.dumps({"type": "user", "message": {"content": [
+                                                  {"type": "tool_result", "content": event}]}})])
+        self.assertEqual(limits.UNKNOWN, limits.read_claude(self.root)["state"])
+
+    def test_a_reading_older_than_its_reset_is_reported_stale(self):
+        write_task_log(self.root, "task-a", [claude_event(0.41, resets_in=-3600, written_ago=8 * 86400)])
+        report = limits.read_claude(self.root)
+        self.assertEqual((limits.UNKNOWN, True), (report["state"], report["stale"]))
+        self.assertTrue(report["windows"]["seven_day"]["stale"])
+        self.assertIn("has passed", limits.describe(report))
+
+    def test_a_passed_short_window_leaves_the_live_weekly_one(self):
+        write_task_log(self.root, "task-a", [claude_event(0.50, written_ago=6 * 3600, five_hour=1.0,
+                                                          five_hour_resets_in=-60)])
+        report = limits.read_claude(self.root)
+        self.assertEqual((limits.AVAILABLE, False), (report["state"], report["stale"]))
+        self.assertTrue(report["windows"]["five_hour"]["stale"])
+
+    def test_a_capped_window_reads_as_limited_until_its_reset(self):
+        write_task_log(self.root, "task-a", [claude_event(1.0, written_ago=60)])
+        report = limits.read_claude(self.root)
+        self.assertEqual(limits.LIMITED, report["state"])
+        self.assertEqual(report["windows"]["seven_day"]["reset"], report["reset"])
+
+    def test_a_rejected_request_reads_as_limited(self):
+        write_task_log(self.root, "task-a", [claude_event(0.97, written_ago=60, status="rejected")])
+        self.assertEqual(limits.LIMITED, limits.read_claude(self.root)["state"])
+
+    def test_a_refusal_recorded_after_the_reading_limits_claude(self):
+        write_task_log(self.root, "task-a", [claude_event(0.50, written_ago=3600)])
+        write_refusal(self.root, "claude", time.time() - 60, resets="Dec 9th, 2026 9:53 AM",
+                      resets_epoch=time.time() + 86400)
+        report = limits.read_claude(self.root)
+        self.assertEqual(limits.LIMITED, report["state"])
+        self.assertEqual("Dec 9th, 2026 9:53 AM", report["reset"])
+
+    def test_a_reading_after_the_refusal_makes_it_stale(self):
+        write_task_log(self.root, "task-a", [claude_event(0.50, written_ago=60)])
+        write_refusal(self.root, "claude", time.time() - 3600, resets_epoch=time.time() + 86400)
+        self.assertEqual(limits.AVAILABLE, limits.read_claude(self.root)["state"])
+
+
+class RecordedLimitsTests(unittest.TestCase):
+    def setUp(self):
+        logs = tempfile.TemporaryDirectory()
+        self.addCleanup(logs.cleanup)
+        self.root = logs.name
+
+    def test_opencode_without_a_refusal_says_it_records_no_limits(self):
+        report = limits.read_recorded("opencode", self.root)
+        self.assertEqual(limits.UNKNOWN, report["state"])
+        self.assertIn("does not record usage limits locally", limits.describe(report))
+
+    def test_opencode_reports_its_latest_recorded_refusal(self):
+        recorded = time.time() - 600
+        write_refusal(self.root, "opencode", recorded)
+        report = limits.read_recorded("opencode", self.root)
+        self.assertEqual(limits.LIMITED, report["state"])
+        self.assertEqual(datetime.fromtimestamp(recorded).strftime("%Y-%m-%d %H:%M"), report["refused_at"])
+        self.assertIn("last refusal", limits.describe(report))
+
+    def test_an_old_refusal_without_a_reset_time_is_no_longer_in_force(self):
+        write_refusal(self.root, "opencode", time.time() - 7 * 3600)
+        report = limits.read_recorded("opencode", self.root)
+        self.assertEqual(limits.UNKNOWN, report["state"])
+        self.assertIn("no longer in force", limits.describe(report))
+
+
+class BareLimitsTests(unittest.TestCase):
+    def setUp(self):
+        home, logs = tempfile.TemporaryDirectory(), tempfile.TemporaryDirectory()
+        self.addCleanup(home.cleanup)
+        self.addCleanup(logs.cleanup)
+        self.home, self.root = home.name, logs.name
+        environment = mock.patch.dict(os.environ, {"CODEX_HOME": self.home, "AGENT_CLI_LOGS": self.root})
+        environment.start()
+        self.addCleanup(environment.stop)
+        write_session(self.home, [rate_event(34.0, 80.0)])
+        write_task_log(self.root, "task-a", [claude_event(0.41, written_ago=60)])
+
+    def test_bare_limits_lists_codex_claude_and_opencode(self):
+        code, out = run_command({})
+        self.assertEqual(["codex", "claude", "opencode"], [line.split(":")[0] for line in out.splitlines()])
+        self.assertEqual(0, code)  # the exit code still follows codex
+
+    def test_bare_limits_json_adds_an_engine_with_a_recorded_refusal(self):
+        write_refusal(self.root, "kimi", time.time() - 60)
+        code, out = run_command({"--json": True})
+        engines = json.loads(out)["engines"]
+        self.assertEqual(["codex", "claude", "opencode", "kimi"], [report["engine"] for report in engines])
+        self.assertEqual(limits.LIMITED, engines[3]["state"])
 
 
 if __name__ == "__main__":

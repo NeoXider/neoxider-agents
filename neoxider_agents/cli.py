@@ -22,7 +22,7 @@ COMMANDS = {
     "pending": "[--strict]", "wait": "[NAME|GLOB...] [--timeout SECONDS] [--poll SECONDS] [--strict]",
     "clean": "[--all] [--purge] [-n|--dry-run]", "prune": "[--all] [--purge] [-n|--dry-run]",
     "doctor": "[--deep|--json]", "provider-info": "ENGINE",
-    "limits": "[-e ENGINE] [--probe [--force]] [--json]  (usage left on a provider, read from its own logs; --probe spends one call after the recorded reset or once the refusal is older than AGENT_LIMITS_RECHECK_MIN, --force probes now)",
+    "limits": "[-e ENGINE] [--probe [--force]] [--json]  (usage left on a provider without spending it: codex from its session logs, claude from the rate_limit_event in its task logs, other engines only their last recorded refusal; no -e lists codex, claude and opencode; --probe (codex only) spends one call after the recorded reset or once the refusal is older than AGENT_LIMITS_RECHECK_MIN, --force probes now)",
     "install": "ENGINE... [--method npm|script] [--force] [-n|--dry-run]  (install an agent CLI by its vendor's route)",
     "update": "[ENGINE...|--all] [-n|--dry-run]  (update agent CLIs the way they were installed)",
     "models": "[-e ENGINE] [--provider ID] [-m MODEL] [--refresh] [--json]",
