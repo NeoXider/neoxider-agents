@@ -547,6 +547,7 @@ Get-Content -Raw prompt.txt | & $SK -            # stdin; Unicode and long text
 & $SK log  -l fix-readme                         # only the last step
 & $SK last fix-readme                            # only the agent's last answer
 & $SK transcript fix-readme -n 40 --out handoff.md # hand a session to another agent: ordered prompts, follow-ups (delivery state) and answers; give that file to the new worker (--session ID reads a Claude Code/Codex session)
+& $SK sessions "widget crash" [-e all] [--since 30d] # find the task/Claude/Codex session where it was discussed (user+assistant text only, newest first, stops at -n 20); no QUERY lists recent sessions; each row prints its transcript command
 & $SK result fix-readme [--json]                 # state, answer, files, duration, known usage/cost, control history
 & $SK pending [--strict]                         # unread results / tasks needing attention; strict exits 3
 & $SK status fix-readme                          # state, last activity/age, queued messages, changed files

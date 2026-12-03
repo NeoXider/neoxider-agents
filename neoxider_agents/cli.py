@@ -17,6 +17,7 @@ COMMANDS = {
     "peek": "NAME [-n N] [-f] [--raw]", "watch": "NAME [-n N] [--raw] (follow activity with status)", "log": "[NAME] [-f] [-n N] [-l]",
     "last": "[NAME]", "result": "[NAME] [--json]",
     "transcript": "(NAME | --session PATH_OR_ID [-e claude|codex]) [-n N] [--role all|user|assistant] [--md|--json] [--max-chars N] [--out FILE]  (ordered prompts, follow-ups and answers; hand a session to another agent)",
+    "sessions": "[QUERY] [-e neoxider|claude|codex|all] [--since 30d|all] [--project TEXT] [--role all|user|assistant] [--regex] [-n N] [--json]  (list recent sessions, or find where something was discussed)",
     "status": "[NAME|GLOB...] [--active] [--state S,S] [--since 2h] [--here] [--json] [--detail] [--strict]  (several names, a glob or a filter print one table)",
     "list": "[LIMIT]",
     "top": "[NAME|GLOB...] [--active] [--state S,S] [--since 2h] [--here] [--once] [--json] [--interval SECONDS]", "dashboard": "(alias for top)",
@@ -68,6 +69,16 @@ def usage(command=""):
             print("developer messages, injected <system-reminder>-style wrappers and image data are dropped ([image] marks one).")
             print("Defaults: the newest -n 30 messages after --role (0 = all), --role all, --md; --max-chars N truncates each; --out writes UTF-8.")
             print("Handoff: neoxider transcript NAME -n 40 --out handoff.md, then give that file to the new worker.")
+        if command == "sessions":
+            print("Without QUERY: the newest sessions first, one row each: engine, last activity, message count, the id")
+            print("transcript accepts (task NAME, or a Claude/Codex session id), title and working directory.")
+            print("With QUERY: a case-insensitive search (literal; --regex for a pattern) over the same text transcript keeps")
+            print("(user and assistant messages only). Sessions are searched newest first and the scan stops at N matching")
+            print("sessions (-n 0 searches all in scope); those are ranked by hits then recency, with up to two snippets and")
+            print("the exact transcript command to read each. Sources: neoxider tasks (AGENT_CLI_LOGS), Claude Code transcripts")
+            print("(CLAUDE_CONFIG_DIR or ~/.claude/projects/*/*.jsonl), Codex rollouts (CODEX_HOME or ~/.codex/sessions).")
+            print("Defaults: -e all, --since 30d (files older by mtime are not opened; 'all' disables it), -n 20 (0 = all).")
+            print("--project TEXT keeps sessions whose working directory (or Claude project folder) contains TEXT. Read-only.")
         if command == "revive":
             print("Resumes each eligible task with `send NAME` in its SAVED session (detached owner); defaults --state error,stopped.")
             print("Never revives running/idle/done/waiting tasks, a live owner/provider process (pid + start stamp, even with")
@@ -126,6 +137,10 @@ def parse(command, argv):
         switches.update(("--json", "--detail", "--strict"))
     if command == "result":
         switches.add("--json")
+    if command == "sessions":
+        switches.update(("--json", "--regex"))
+        operands.update({"-n": "count", "--role": "role", "--since": "since", "--project": "project",
+                         "-e": "engine", "--engine": "engine"})
     if command == "transcript":
         switches.update(("--md", "--json"))
         operands.update({"-n": "count", "--role": "role", "--out": "out", "--max-chars": "max_chars",
@@ -502,6 +517,9 @@ def main(argv=None):
             # Read-only: never builds a Store through paths that prune raw logs.
             from .transcript import command as transcript_command
             return transcript_command(opts, args)
+        if command == "sessions":
+            from .sessions import command as sessions_command
+            return sessions_command(opts, args)
         from .state import Store
         store = Store()
         return dispatch(command, opts, args, store)

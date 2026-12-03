@@ -425,23 +425,59 @@ def codex_home():
     return Path(os.environ.get("CODEX_HOME") or str(Path.home() / ".codex"))
 
 
-def _records(path, needles, skip=()):
-    """JSON objects of a JSONL file whose raw line holds one of NEEDLES and none of SKIP.
+# Byte-level line classes: most of a session file is tool output, images and request blobs.
+# HEAD markers are tested on a line's first bytes only, so those lines are never decoded or
+# scanned; a JSON key never matches message text, where its quotes are escaped. A layout
+# these markers do not recognise falls through to the full parse, never to a skip.
+CLAUDE_LINES = dict(
+    needles=(b'"user"', b'"assistant"'), meta=(b'"custom-title"', b'"type":"summary"'),
+    head=(b'"tool_use_id"', b'"isSidechain":true', b'{"type":"api-request', b'{"type":"data-flow',
+          b'{"type":"file-history', b'{"type":"queue-operation', b'"content":[{"type":"tool_use"'),
+    skip=(b'"toolUseResult":',))
+CODEX_LINES = dict(
+    needles=(b'"message"',), meta=(b'"type":"session_meta"', b'"type":"turn_context"'),
+    head=(b'"type":"event_msg"', b'"type":"token_usage_record"', b'"type":"world_state"', b'"type":"reasoning"',
+          b'"type":"custom_tool_call', b'"type":"function_call', b'"type":"local_shell_call"', b'"type":"additional_tools"'),
+    skip=())
+HEAD_BYTES = 640
 
-    Sessions run to hundreds of MB, mostly tool output and request blobs; testing raw
-    lines first keeps a read to seconds. A JSON key in SKIP never matches message text,
-    where its quotes are escaped.
-    """
-    with Path(path).open(encoding="utf-8", errors="replace") as source:
-        for line in source:
-            if not any(needle in line for needle in needles) or any(marker in line for marker in skip):
-                continue
-            try:
-                record = json.loads(line)
-            except ValueError:
-                continue
-            if isinstance(record, dict):
-                yield record
+
+def _alternation(markers):
+    return re.compile(b"|".join(re.escape(marker) for marker in markers)) if markers else None
+
+
+for _lines in (CLAUDE_LINES, CODEX_LINES):
+    _lines.update({key + "_re": _alternation(_lines[key]) for key in ("needles", "meta", "head", "skip")})
+del _lines
+
+
+def classify(raw, lines):
+    """"skip", "meta" (always parsed) or "message" for one raw JSONL line."""
+    if lines["head_re"].search(raw, 0, HEAD_BYTES):
+        return "skip"
+    if lines["meta_re"].search(raw):
+        return "meta"
+    if not lines["needles_re"].search(raw) or (lines["skip_re"] and lines["skip_re"].search(raw)):
+        return "skip"
+    return "message"
+
+
+def parse_line(raw):
+    try:
+        record = json.loads(raw.decode("utf-8", "replace"))
+    except ValueError:
+        return None
+    return record if isinstance(record, dict) else None
+
+
+def _records(path, lines):
+    """JSON objects of a JSONL session file's metadata and message lines (see CLAUDE_LINES)."""
+    with Path(path).open("rb") as source:
+        for raw in source:
+            if classify(raw, lines) != "skip":
+                record = parse_line(raw)
+                if record is not None:
+                    yield record
 
 
 def _user_text(content):
@@ -464,75 +500,109 @@ def _user_text(content):
     return "\n\n".join(part for part in parts if part)
 
 
-def claude_transcript(path):
-    items, seen = [], set()
-    info = dict(engine="claude", model="", cwd="", session="", title_text="")
-    skip = ('"toolUseResult":', '"isSidechain":true', '{"type":"api-request', '{"type":"data-flow', '{"type":"file-history')
-    for record in _records(path, ('"user"', '"assistant"', "custom-title"), skip):
-        kind = record.get("type")
-        if kind == "custom-title":
-            info["title_text"] = record.get("customTitle") or info["title_text"]
-            continue
-        if kind not in ("user", "assistant") or record.get("isSidechain"):
-            continue
-        info["cwd"] = record.get("cwd") or info["cwd"]
-        info["session"] = record.get("sessionId") or info["session"]
-        message = record.get("message") or {}
-        content = message.get("content")
-        at = _epoch_iso(record.get("timestamp"))
-        if kind == "assistant":
-            if message.get("model") == "<synthetic>":
-                continue
-            info["model"] = message.get("model") or info["model"]
-            blocks = content if isinstance(content, list) else [dict(type="text", text=content)] if isinstance(content, str) else []
-            text = "\n\n".join(block.get("text") or "" for block in blocks
-                               if isinstance(block, dict) and block.get("type") == "text" and (block.get("text") or "").strip())
-            key = (message.get("id"), text)
-            if text.strip() and key not in seen:
-                seen.add(key)
-                _add_assistant(items, text, at)
-            continue
-        if record.get("isMeta") or record.get("isCompactSummary") or record.get("toolUseResult") is not None:
-            continue
-        origin = (record.get("origin") or {}).get("kind") if isinstance(record.get("origin"), dict) else None
-        origin = origin or record.get("turnOrigin")
-        if origin and origin != "human":
-            continue  # task notifications, peer sessions, scheduled check-ins, hooks
+def new_info(engine):
+    return dict(engine=engine, model="", cwd="", session="", title_text="")
+
+
+def claude_record(record, info, seen):
+    """One Claude Code record -> (role, text, epoch) when it carries human or assistant text; fills INFO."""
+    kind = record.get("type")
+    if kind == "custom-title":
+        info["title_text"] = record.get("customTitle") or info["title_text"]
+        return None
+    if kind == "summary":
+        info["title_text"] = info["title_text"] or record.get("summary") or ""
+        return None
+    if kind not in ("user", "assistant") or record.get("isSidechain"):
+        return None
+    info["cwd"] = record.get("cwd") or info["cwd"]
+    info["session"] = record.get("sessionId") or info["session"]
+    message = record.get("message") or {}
+    content = message.get("content")
+    at = _epoch_iso(record.get("timestamp"))
+    if kind == "assistant":
+        if message.get("model") == "<synthetic>":
+            return None
+        info["model"] = message.get("model") or info["model"]
+        blocks = content if isinstance(content, list) else [dict(type="text", text=content)] if isinstance(content, str) else []
+        text = "\n\n".join(block.get("text") or "" for block in blocks
+                           if isinstance(block, dict) and block.get("type") == "text" and (block.get("text") or "").strip())
+        key = (message.get("id"), text)
+        if not text.strip() or key in seen:
+            return None
+        seen.add(key)
+        return "assistant", text, at
+    if record.get("isMeta") or record.get("isCompactSummary") or record.get("toolUseResult") is not None:
+        return None
+    origin = (record.get("origin") or {}).get("kind") if isinstance(record.get("origin"), dict) else None
+    origin = origin or record.get("turnOrigin")
+    if origin and origin != "human":
+        return None  # task notifications, peer sessions, scheduled check-ins, hooks
+    text = _user_text(content)
+    return ("user", text, at) if text else None
+
+
+def codex_record(record, info, seen=None):
+    """One Codex rollout record -> (role, text, epoch) when it carries user or assistant text; fills INFO."""
+    kind = record.get("type")
+    payload = record.get("payload") if isinstance(record.get("payload"), dict) else {}
+    if kind == "session_meta":
+        info["session"] = payload.get("id") or payload.get("session_id") or info["session"]
+        info["cwd"] = payload.get("cwd") or info["cwd"]
+        return None
+    if kind == "turn_context":
+        info["model"] = payload.get("model") or info["model"]
+        info["cwd"] = payload.get("cwd") or info["cwd"]
+        return None
+    if kind == "message" and "role" in record:
+        payload = record  # early rollouts stored response items unwrapped
+    elif kind != "response_item" or payload.get("type") != "message":
+        return None
+    at = _epoch_iso(record.get("timestamp"))
+    content = payload.get("content") or []
+    if payload.get("role") == "assistant":
+        text = "\n\n".join(block.get("text") or "" for block in content
+                           if isinstance(block, dict) and block.get("type") in ("output_text", "text"))
+        return ("assistant", text, at) if text.strip() else None
+    if payload.get("role") == "user":
         text = _user_text(content)
-        if text:
+        text = strip_neoxider_suffix(text).strip() if text else ""
+        return ("user", text, at) if text else None
+    return None
+
+
+def reader(engine):
+    """(line classes, record extractor) for a session engine."""
+    return (CODEX_LINES, codex_record) if engine == "codex" else (CLAUDE_LINES, claude_record)
+
+
+def session_messages(path, engine, info):
+    """(role, text, epoch) pieces of a Claude/Codex session in file order; INFO is filled as read."""
+    lines, extract = reader(engine)
+    seen = set()
+    for record in _records(path, lines):
+        piece = extract(record, info, seen)
+        if piece:
+            yield piece
+
+
+def _session_items(path, engine):
+    info = new_info(engine)
+    items = []
+    for role, text, at in session_messages(path, engine, info):
+        if role == "assistant":
+            _add_assistant(items, text, at)
+        else:
             items.append(dict(role="user", at=at, text=text))
     return items, info
 
 
+def claude_transcript(path):
+    return _session_items(path, "claude")
+
+
 def codex_transcript(path):
-    items = []
-    info = dict(engine="codex", model="", cwd="", session="", title_text="")
-    for record in _records(path, ('"message"', "session_meta", "turn_context"), ('"type":"event_msg"', '"type":"token_count"')):
-        kind = record.get("type")
-        payload = record.get("payload") if isinstance(record.get("payload"), dict) else {}
-        if kind == "session_meta":
-            info["session"] = payload.get("id") or payload.get("session_id") or info["session"]
-            info["cwd"] = payload.get("cwd") or info["cwd"]
-            continue
-        if kind == "turn_context":
-            info["model"] = payload.get("model") or info["model"]
-            info["cwd"] = payload.get("cwd") or info["cwd"]
-            continue
-        if kind == "message" and "role" in record:
-            payload = record  # early rollouts stored response items unwrapped
-        elif kind != "response_item" or payload.get("type") != "message":
-            continue
-        at = _epoch_iso(record.get("timestamp"))
-        role = payload.get("role")
-        content = payload.get("content") or []
-        if role == "assistant":
-            _add_assistant(items, "\n\n".join(block.get("text") or "" for block in content
-                                              if isinstance(block, dict) and block.get("type") in ("output_text", "text")), at)
-        elif role == "user":
-            text = _user_text(content)
-            if text:
-                items.append(dict(role="user", at=at, text=strip_neoxider_suffix(text).strip()))
-    return items, info
+    return _session_items(path, "codex")
 
 
 def sniff(path):
