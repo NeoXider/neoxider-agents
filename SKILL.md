@@ -143,10 +143,15 @@ See [Swarm memory and routing](docs/SWARM.md) for the CLI and storage details.
       - GDD completeness audit, ~6 min each: Devin 61 findings with line references, Junie 18 (accurate, deduplicated).
       - Hard algorithmic task (Goods Sort solver, 37 hidden levels, 10 s cap), ~12 min each: Devin 37/37, ≤2.3 s per
         level, shortest solutions; Junie 24/37 (every rule and impossible case right, timed out on 8+ shelf levels).
-      - Junie reads game screenshots correctly and can drive a phone with gameplay-lab, slowly (single-move batches
-        unless told to batch 3–6).
-      - So: **Devin first for anything that needs depth or performance** (audits, solvers, tricky QA, reviews);
-        **Junie for bulk, frequent and simple work** (cost 0). Re-measure when either CLI or model changes.
+      - Images: Junie Lite reads game screenshots correctly; Devin `swe-2-flash-max` has **no image input** (it says
+        the picture did not reach it), so give Devin text-only work.
+      - Playing a game on the owner's phone (gameplay-lab, pause-and-batch turns): Junie Lite is **not enough** —
+        in ~2 h it finished no level (one-move batches, twice quit the level through the exit dialog, losing a
+        life) and wrote no level rows or journal. Hands-on play from screenshots needs a strong vision model
+        (Codex gpt-6.2-sol or a native Claude agent).
+      - So: **Devin first for text work that needs depth or performance** (audits, solvers, code, reviews);
+        **Junie for bulk, frequent and simple work, including screenshot checks** (cost 0); neither for driving a
+        game. Re-measure when either CLI or model changes.
     - Junie: no `send --now` mid-turn. Interrupting Junie loses the unfinished turn (it re-reads its session index
       to find the task); queue follow-ups with plain `send` (delivered after the turn, context kept) or put the
       correction in the brief.
