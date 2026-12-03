@@ -46,6 +46,24 @@ def build_argv(base, cwd, model="", effort="", session=""):
     return args
 
 
+EFFORT_ORDER = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
+
+
+def max_effort(base, model, env=None, timeout=60):
+    """The highest effort `junie list-models` lists for MODEL (owner's rule: maximum thinking by default)."""
+    try:
+        done = subprocess.run(list(base) + ["list-models", "--skip-update-check"], input=b"", capture_output=True,
+                              timeout=timeout, env=env, **hidden_options())
+        data = json.loads(done.stdout.decode("utf-8", "replace"))
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return ""
+    for entry in data.get("models") or []:
+        if isinstance(entry, dict) and entry.get("id") == model:
+            levels = [level for level in entry.get("efforts") or [] if level in EFFORT_ORDER]
+            return max(levels, key=EFFORT_ORDER.index) if levels else ""
+    return ""
+
+
 def junie_env(base=None):
     env = dict(os.environ if base is None else base)
     current = env.get("JAVA_TOOL_OPTIONS", "")
@@ -213,8 +231,13 @@ def main(argv=None):
     except (AttributeError, KeyError, OSError, ValueError) as error:
         emit({"type": "error", "message": "junie: %s" % error})
         return 1
-    argv = build_argv(base, options.cwd, options.model, options.effort, options.session)
-    return run(argv, options.cwd, prompt, options.session, junie_env(), options.chat_only)
+    env = junie_env()
+    effort = options.effort or (max_effort(base, options.model, env) if options.model else "")
+    if effort and not options.effort:
+        emit({"type": "tool_use", "part": {"tool": "junie", "state": {"input": {
+            "note": "effort %s (highest listed for %s)" % (effort, options.model)}}}})
+    argv = build_argv(base, options.cwd, options.model, effort, options.session)
+    return run(argv, options.cwd, prompt, options.session, env, options.chat_only)
 
 
 if __name__ == "__main__":

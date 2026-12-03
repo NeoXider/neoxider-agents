@@ -15,7 +15,9 @@ COMMANDS = {
     "send": "NAME [--now] [-e ENGINE] [-m MODEL] [-f EFFORT] [-C DIR] (TEXT | --prompt-file F) | --flush NAME",
     "stop": "NAME|GLOB... | --all-mine", "restart": "NAME [TEXT | --prompt-file F] [--fresh] [-C DIR]",
     "peek": "NAME [-n N] [-f] [--raw]", "watch": "NAME [-n N] [--raw] (follow activity with status)", "log": "[NAME] [-f] [-n N] [-l]",
-    "last": "[NAME]", "result": "[NAME] [--json]", "status": "[NAME|GLOB...] [--active] [--state S,S] [--since 2h] [--here] [--json] [--detail] [--strict]  (several names, a glob or a filter print one table)",
+    "last": "[NAME]", "result": "[NAME] [--json]",
+    "transcript": "(NAME | --session PATH_OR_ID [-e claude|codex]) [-n N] [--role all|user|assistant] [--md|--json] [--max-chars N] [--out FILE]  (ordered prompts, follow-ups and answers; hand a session to another agent)",
+    "status": "[NAME|GLOB...] [--active] [--state S,S] [--since 2h] [--here] [--json] [--detail] [--strict]  (several names, a glob or a filter print one table)",
     "list": "[LIMIT]",
     "top": "[NAME|GLOB...] [--active] [--state S,S] [--since 2h] [--here] [--once] [--json] [--interval SECONDS]", "dashboard": "(alias for top)",
     "diff": "NAME [--stat|--names] (changes since the task baseline)",
@@ -57,6 +59,15 @@ def usage(command=""):
             print("Pipe the contract: neoxider brief --outcome TEXT --owns GLOBS | neoxider run -t NAME -")
         if command == "completion":
             print("Install once: neoxider completion powershell --install; open a new shell to activate.")
+        if command == "transcript":
+            print("NAME: the launch prompt, every send/reply follow-up with its delivery state (delivered, queued, attempting,")
+            print("unknown) and each turn's final answer, oldest first. Text the pruned or trimmed raw log no longer holds is")
+            print("marked, never invented. --session reads a Claude Code transcript (~/.claude/projects/*/ID.jsonl) or a Codex")
+            print("rollout (~/.codex/sessions/**/rollout-*ID.jsonl) by path, id or unique id prefix; -e picks one when unsure.")
+            print("Only human-written user text and assistant text are kept: tool calls and results, thinking, system and")
+            print("developer messages, injected <system-reminder>-style wrappers and image data are dropped ([image] marks one).")
+            print("Defaults: the newest -n 30 messages after --role (0 = all), --role all, --md; --max-chars N truncates each; --out writes UTF-8.")
+            print("Handoff: neoxider transcript NAME -n 40 --out handoff.md, then give that file to the new worker.")
         if command == "revive":
             print("Resumes each eligible task with `send NAME` in its SAVED session (detached owner); defaults --state error,stopped.")
             print("Never revives running/idle/done/waiting tasks, a live owner/provider process (pid + start stamp, even with")
@@ -115,6 +126,10 @@ def parse(command, argv):
         switches.update(("--json", "--detail", "--strict"))
     if command == "result":
         switches.add("--json")
+    if command == "transcript":
+        switches.update(("--md", "--json"))
+        operands.update({"-n": "count", "--role": "role", "--out": "out", "--max-chars": "max_chars",
+                         "--session": "session", "-e": "engine", "--engine": "engine"})
     if command == "swarm":
         operands.update({"--role": "role", "--verdict": "verdict", "--gate": "gate",
                          "--note": "note", "--override": "override", "--route": "route"})
@@ -483,6 +498,10 @@ def main(argv=None):
         if command in ("install", "update"):
             from .installer import command as install_command
             return install_command(command, opts, args)
+        if command == "transcript":
+            # Read-only: never builds a Store through paths that prune raw logs.
+            from .transcript import command as transcript_command
+            return transcript_command(opts, args)
         from .state import Store
         store = Store()
         return dispatch(command, opts, args, store)

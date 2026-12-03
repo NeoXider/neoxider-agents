@@ -13,6 +13,8 @@ from pathlib import Path
 import sys
 from neoxider_agents.providers import BaseProvider, ROOT, capture, executable, which_native
 
+DEFAULT_MODEL = "junie-lite"
+
 
 def junie_data():
     if os.environ.get("JUNIE_DATA_DIR"):
@@ -60,7 +62,9 @@ class Provider(BaseProvider):
     def resolve(self, model="", effort=""):
         # Junie takes the effort as its own `--effort` flag (valid values depend on the model,
         # see `junie list-models`); without it gpt-6-luna and gpt-6.2-sol run at their default `low`.
-        return {"default": ""}.get(model, model), effort
+        # Default model: Junie Lite (GPT-6 Luna), the one model an unlicensed account can use. With no -f
+        # the adapter picks the model's highest effort from `junie list-models` (owner's rule: maximum).
+        return {"default": ""}.get(model, model) or DEFAULT_MODEL, effort
 
     def acp_server(self, model="", chat_only=False, cwd=""):
         args = junie_argv() + ["--acp=true", "--skip-update-check"]

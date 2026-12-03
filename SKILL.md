@@ -133,10 +133,23 @@ See [Swarm memory and routing](docs/SWARM.md) for the CLI and storage details.
     mass or regression QA against a checklist, "go and look into X" research, log and report reading, doc or locale
     completeness checks, screenshot or crop checks. Brief them recipe-style (exact steps, paths, the return format,
     one output file) and check their output before acting on it.
-    - Junie: `-e junie -m junie-lite -f high` (Junie Lite = GPT-6 Luna, cost 0; this account has no licence, so the
-      other models in `junie list-models` refuse). Runs through Junie's non-interactive CLI; `send` continues the
-      session.
-    - Devin: `-e devin -m swe-2-flash-high` (SWE-2 Flash). Runs through `devin acp`; `send` continues the session.
+    - **Both default to maximum thinking (owner's rule): just `-e junie` / `-e devin`.** Junie → `junie-lite` (Junie
+      Lite = GPT-6 Luna, cost 0; this account has no licence, so the other models in `junie list-models` refuse) at the
+      model's highest listed effort (`high` for Lite). Devin → `swe-2-flash-max`; a bare SWE id gets `-max`, `-f`
+      replaces the effort. Junie runs through its non-interactive CLI, Devin through `devin acp`; `send` continues
+      the session for both.
+    - **Recommendation as of 2026-12-03** — models: Devin CLI 3000.15.14 `swe-2-flash-max` (SWE-2 Flash Max) vs
+      Junie CLI 26.11.4 `junie-lite` at `high` (Junie Lite = GPT-6 Luna). Same tasks, separate folders:
+      - GDD completeness audit, ~6 min each: Devin 61 findings with line references, Junie 18 (accurate, deduplicated).
+      - Hard algorithmic task (Goods Sort solver, 37 hidden levels, 10 s cap), ~12 min each: Devin 37/37, ≤2.3 s per
+        level, shortest solutions; Junie 24/37 (every rule and impossible case right, timed out on 8+ shelf levels).
+      - Junie reads game screenshots correctly and can drive a phone with gameplay-lab, slowly (single-move batches
+        unless told to batch 3–6).
+      - So: **Devin first for anything that needs depth or performance** (audits, solvers, tricky QA, reviews);
+        **Junie for bulk, frequent and simple work** (cost 0). Re-measure when either CLI or model changes.
+    - Junie: no `send --now` mid-turn. Interrupting Junie loses the unfinished turn (it re-reads its session index
+      to find the task); queue follow-ups with plain `send` (delivered after the turn, context kept) or put the
+      correction in the brief.
     - Failures land in `status`/`result` as the provider's own message (no model, quota, wrong `-m`); read it before
       a retry, and move the task to the other of the two instead of repeating the same refusal.
   - **Ordinary engineering goes to Codex** (gpt-6.2-sol high): features, fixes, merges and conflicts, releases,
@@ -533,6 +546,7 @@ Get-Content -Raw prompt.txt | & $SK -            # stdin; Unicode and long text
 & $SK log  -f fix-readme                         # follow a live background agent (tail -f)
 & $SK log  -l fix-readme                         # only the last step
 & $SK last fix-readme                            # only the agent's last answer
+& $SK transcript fix-readme -n 40 --out handoff.md # hand a session to another agent: ordered prompts, follow-ups (delivery state) and answers; give that file to the new worker (--session ID reads a Claude Code/Codex session)
 & $SK result fix-readme [--json]                 # state, answer, files, duration, known usage/cost, control history
 & $SK pending [--strict]                         # unread results / tasks needing attention; strict exits 3
 & $SK status fix-readme                          # state, last activity/age, queued messages, changed files

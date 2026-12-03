@@ -9,18 +9,28 @@ import os
 import sys
 from neoxider_agents.providers import BaseProvider, ROOT, capture, executable
 
+DEFAULT_MODEL = "swe-2-flash"
+EFFORTS = ("xhigh", "low", "medium", "high", "max")  # xhigh before high: suffix match
+SWE_PREFIXES = ("swe-2",)
+
 
 class Provider(BaseProvider):
     engine = "devin"
 
     def resolve(self, model="", effort=""):
         # Devin takes fuzzy names (`opus`, `swe-2.1`) and the effort inside the id (`glm-5-3-high`).
-        aliases = {"default": "", "swe": "swe-2-1", "flash": "swe-2-flash-high", "glm": "glm-5-3-high",
+        # Default (owner's rule): SWE-2 Flash at maximum thinking. The SWE families list -low…-max ids
+        # (`devin models`), so a bare SWE id gets `-max` unless -f names another effort.
+        aliases = {"default": "", "swe": "swe-2-1", "flash": "swe-2-flash", "glm": "glm-5-3-high",
                    "opus55": "claude-opus-5-5-high", "fable": "claude-fable-5-2-high"}
-        base = aliases.get(model, model)
-        if effort and base and not base.endswith("-" + effort):
-            base = "%s-%s" % (base, effort)
-        return base, ""
+        base = aliases.get(model, model) or DEFAULT_MODEL
+        lightning = base.endswith("-lightning")
+        stem = base[:-len("-lightning")] if lightning else base
+        current = next((level for level in EFFORTS if stem.endswith("-" + level)), "")
+        wanted = effort or ("" if current or not stem.startswith(SWE_PREFIXES) else "max")
+        if wanted and wanted != current:
+            stem = (stem[:-len(current) - 1] if current else stem) + "-" + wanted
+        return stem + ("-lightning" if lightning else ""), ""
 
     def acp_server(self, model="", chat_only=False, cwd=""):
         args = executable(self.engine) + ["acp"]

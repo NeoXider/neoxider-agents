@@ -73,7 +73,19 @@ class DevinCommands(unittest.TestCase):
         self.assertEqual(server[-3:], ["acp", "--model", "glm-5-3-high"])
         self.assertEqual(self.provider().resolve("glm-5-3", "high"), ("glm-5-3-high", ""))
         self.assertEqual(self.provider().resolve("glm-5-3-high", "high"), ("glm-5-3-high", ""))
-        self.assertEqual(self.provider().resolve("default"), ("", ""))
+
+    def test_default_is_swe_2_flash_at_maximum_thinking(self):
+        resolve = self.provider().resolve
+        self.assertEqual(resolve("default"), ("swe-2-flash-max", ""))
+        self.assertEqual(resolve(""), ("swe-2-flash-max", ""))
+        self.assertEqual(resolve("flash"), ("swe-2-flash-max", ""))
+        self.assertEqual(resolve("swe-2-1"), ("swe-2-1-max", ""))
+        self.assertEqual(resolve("swe-2-flash-high"), ("swe-2-flash-high", ""))  # an explicit effort stays
+        self.assertEqual(resolve("swe-2-flash-high", "max"), ("swe-2-flash-max", ""))  # -f replaces it
+        self.assertEqual(resolve("swe-2-flash-xhigh", "medium"), ("swe-2-flash-medium", ""))
+        self.assertEqual(resolve("swe-2-high-lightning"), ("swe-2-high-lightning", ""))
+        self.assertEqual(resolve("swe-2-lightning"), ("swe-2-max-lightning", ""))
+        self.assertEqual(resolve("adaptive"), ("adaptive", ""))  # no effort ids outside the SWE families
 
     def test_missing_cli_fails_before_a_task_exists(self):
         with patch.dict(os.environ, {"AGENT_DEVIN_BIN": "", "PATH": ""}):
@@ -200,6 +212,19 @@ class JunieCliStream(unittest.TestCase):
             code = junie_cli.run([sys.executable, "-c", script], os.getcwd(), "привет")
         self.assertEqual(code, 0)
         self.assertEqual(events[-1]["content"], "ПРИВЕТ")
+
+    def test_default_model_is_junie_lite_and_max_effort_comes_from_list_models(self):
+        from neoxider_agents import junie_cli
+        self.assertEqual(get_provider("junie").resolve("", ""), ("junie-lite", ""))
+        self.assertEqual(get_provider("junie").resolve("default", "low"), ("junie-lite", "low"))
+        listing = json.dumps({"models": [{"id": "junie-lite", "efforts": ["high"]},
+                                         {"id": "gpt-6-luna", "efforts": ["none", "low", "max", "medium"]}]})
+        script = "import sys; print(%r)" % listing
+        base = [sys.executable, "-c", script]
+        self.assertEqual(junie_cli.max_effort(base, "junie-lite"), "high")
+        self.assertEqual(junie_cli.max_effort(base, "gpt-6-luna"), "max")
+        self.assertEqual(junie_cli.max_effort(base, "unknown"), "")
+        self.assertEqual(junie_cli.max_effort([sys.executable, "-c", "print('not json')"], "junie-lite"), "")
 
     def test_argv_and_env(self):
         from neoxider_agents.junie_cli import build_argv, junie_env

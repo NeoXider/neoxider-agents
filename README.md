@@ -341,6 +341,7 @@ AIprovider за пределами прежнего diagnostic workflow.
 | Observe a wave | Activity and queued messages | `top [--once] [--json]`, `peek NAME`, `watch NAME` |
 | Review changes | Compare with the task's starting tree | `diff NAME [--names or --stat]`; dirty trees and non-git directories supported |
 | Review completion | Retained structured report | `result NAME [--json]`, including answer, files, duration, usage when known and control history |
+| Hand a session to another agent | Ordered prompts, follow-ups and answers | `transcript NAME [-n N] [--role user] [--json] [--out FILE]`; `transcript --session ID` reads a Claude Code or Codex session |
 
 Command reference (native PowerShell/cmd: `neoxider`; POSIX: `./agent.sh`):
 
