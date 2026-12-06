@@ -1,6 +1,6 @@
 /* Chat thread rendering: the WHOLE conversation of a task, Claude-Code style -- every
    run/reply step in order (user/orchestrator messages, assistant text, system notes), tool calls
-   collapsed to one line (name + short argument + status/exit code, click for full input/output),
+   grouped by step in a collapsible list with individual input/output controls,
    thinking hidden by default (one thin marker; a global toggle plus a per-message toggle),
    messages still queued in the inbox at the bottom, and the outcome of a finished task.
    History is paged from the end: "load earlier" (button or scrolling to the top) grows the
@@ -14,6 +14,7 @@ const PROMPT_PREVIEW = 700;  // chars of a long prompt shown before "show all"
 let dlgLimit = DLG_PAGE, dlgHasMore = false, dlgLoadingEarlier = false;
 let dlgData = null, dlgBlocks = new Map();
 let shownThoughts = new Set(), fullTools = new Set(), fullPrompts = new Set();
+const expandedToolGroups = new Set();
 let dlgPreviewTask = null, dlgComposerTask = "", dialogQuery = "", lastChatHeader = "";
 const DLG_STORAGE_KEY = "agentgui_dialog_v1";
 const DLG_STORAGE_BUDGET = 512 * 1024; // UTF-16 code units, shared across the tab's snapshots
@@ -163,6 +164,22 @@ function renderTool(b, id) {
     <div class="tool-b">${open ? toolBody(b, id) : ""}</div></div>`;
 }
 
+function renderToolGroup(tools, id) {
+  let running = 0, failed = 0;
+  const rows = tools.map(([tool, toolId]) => {
+    if (tool.status === "running") running++;
+    if (tool.status === "error") failed++;
+    return renderTool(tool, toolId);
+  }).join("");
+  return `<details class="tool-group" data-tool-group="${esc(id)}"${expandedToolGroups.has(id) ? " open" : ""}>
+    <summary class="tool-group-summary"><span>${esc(t("chat.tools_count").replace("{n}", tools.length))}</span>
+      ${running ? `<span class="tool-group-running">${spin(t("chat.tools_running").replace("{n}", running))}</span>` : ""}
+      ${failed ? `<span class="tool-group-failed">${esc(t("chat.tools_failed").replace("{n}", failed))}</span>` : ""}
+    </summary>
+    <div class="tool-group-list">${rows}</div>
+  </details>`;
+}
+
 /* Consecutive thinking blocks share one thin marker; the text is in the DOM only when shown. */
 function renderThinking(texts, id) {
   const shown = showThinking || shownThoughts.has(id);
@@ -186,9 +203,10 @@ function renderStep(task, st, isLastLive) {
     : (st.duration ? `<span class="dur">${esc(st.duration)}</span>` : "");
   let h = `<div class="step-sep" role="separator"><span>${esc(st.kind)}${st.ts ? " · " + esc(st.ts) : ""}</span>${dur}</div>`;
   if (st.prompt) h += renderPrompt(st, task);
-  let agent = "", thoughts = [], thoughtId = "";
+  const agent = [], tools = [];
+  let thoughts = [], thoughtId = "", toolGroupIndex = -1;
   const flush = () => {
-    if (thoughts.length) agent += renderThinking(thoughts, thoughtId);
+    if (thoughts.length) agent.push(renderThinking(thoughts, thoughtId));
     thoughts = [];
   };
   for (let j = 0; j < st.blocks.length; j++) {
@@ -203,16 +221,21 @@ function renderStep(task, st, isLastLive) {
       // a call that never reported back in a step that is over did not "keep running"
       const shown = b.status === "running" && !isLastLive ? Object.assign({}, b, {status: ""}) : b;
       dlgBlocks.set(id, shown);
-      agent += renderTool(shown, id);
+      if (!tools.length) {
+        toolGroupIndex = agent.length;
+        agent.push("");
+      }
+      tools.push([shown, id]);
     } else if (b.type === "system") {
-      agent += `<div class="sysnote" role="note">⚠ ${esc(b.text)}</div>`;
+      agent.push(`<div class="sysnote" role="note">⚠ ${esc(b.text)}</div>`);
     } else {
       const trunc = b.truncated ? `<button class="linkbtn" data-show-whole>… ${esc(t("chat.truncated"))}</button>` : "";
-      agent += `<div class="bubble">${md(b.text, id, b.truncated)}</div>${trunc}`;
+      agent.push(`<div class="bubble">${md(b.text, id, b.truncated)}</div>${trunc}`);
     }
   }
   flush();
-  if (agent) h += `<div class="msg agent"><div class="who">${esc(t("chat.assistant"))}</div>${agent}</div>`;
+  if (tools.length) agent[toolGroupIndex] = renderToolGroup(tools, `${task.name}:${st.i}`);
+  if (agent.length) h += `<div class="msg agent"><div class="who">${esc(t("chat.assistant"))}</div>${agent.join("")}</div>`;
   return h;
 }
 
@@ -242,6 +265,11 @@ function toggleTool(box) {
   box.querySelector(".tool-b").innerHTML = open && b ? toolBody(b, id) : "";
 }
 function setAllTools(open) {
+  document.querySelectorAll("#chat .tool-group").forEach(group => {
+    group.open = open;
+    if (open) expandedToolGroups.add(group.dataset.toolGroup);
+    else expandedToolGroups.delete(group.dataset.toolGroup);
+  });
   document.querySelectorAll("#chat .tool").forEach(box => {
     if (box.classList.contains("open") !== open) toggleTool(box);
   });
@@ -273,6 +301,11 @@ function loadEarlier() {
 }
 
 $("#chat").addEventListener("toggle", event => {
+  const group = event.target.dataset?.toolGroup;
+  if (group && event.target.isConnected) {
+    if (event.target.open) expandedToolGroups.add(group);
+    else expandedToolGroups.delete(group);
+  }
   const id = event.target.dataset?.diffHunk;
   if (!id) return;
   if (event.target.open) openDiffHunks.add(id);

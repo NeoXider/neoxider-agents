@@ -71,7 +71,9 @@ let html = run("renderStep(__task, __step, false)");
 assert.equal((html.match(/data-toggle-think/g) || []).length, 1, "consecutive thinking shares one marker");
 assert.ok(html.includes("chat.thinking_hidden"));
 assert.ok(!html.includes("SECRET-PLAN"), "thinking text must not be rendered while hidden");
-// tool calls collapsed: one line each with name + short argument + status, no body until opened
+// all tools share one closed group and their own input/output stays lazy
+assert.equal((html.match(/data-tool-group=/g) || []).length, 1);
+assert.match(html, /<details class="tool-group" data-tool-group="orch:0">/);
 assert.equal((html.match(/class="tool /g) || []).length, 3);
 assert.ok(!/class="tool open/.test(html), "tool calls start collapsed");
 assert.ok(html.includes("<b>exec</b>") && html.includes("pytest -q"));
@@ -82,6 +84,19 @@ assert.ok(run("renderStep(__task, __step, true)").includes("tstat run"), "live s
 assert.ok(!html.includes("1 failed") && !html.includes("print(1)"), "tool output only rendered when expanded");
 assert.ok(html.includes("One test fails; fixing.") && html.includes("sysnote") && html.includes("rate limit"));
 assert.ok(html.includes('class="msg user"') && html.includes("fix the tests"));
+
+// new calls join the same group across intervening assistant text and thinking
+context.__later = {...step, blocks: [...step.blocks, {type: "thinking", text: "Working"},
+  {type: "tool", name: "write", arg: "result.txt", status: "running"}]};
+run(`$("#chat").listeners.toggle({target: {dataset: {toolGroup: "orch:0"}, isConnected: true, open: true}})`);
+html = run("renderStep(__task, __later, true)");
+assert.match(html, /<details class="tool-group" data-tool-group="orch:0" open>/);
+assert.equal((html.match(/class="tool /g) || []).length, 4);
+assert.match(html, /tool-group-running/);
+assert.match(html, /tool-group-failed/);
+assert.ok(html.indexOf("result.txt") < html.indexOf("</details>"));
+run(`$("#chat").listeners.toggle({target: {dataset: {toolGroup: "orch:0"}, isConnected: true, open: false}})`);
+assert.match(run("renderStep(__task, __later, true)"), /<details class="tool-group" data-tool-group="orch:0">/);
 
 // per-message thinking toggle and global toggle reveal the text
 run(`shownThoughts.add("orch:0:0")`);

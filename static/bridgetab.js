@@ -6,7 +6,11 @@
    must load after them (see gui.html script order). */
 
 function switchTab(tab) {
-  document.querySelectorAll(".tabbtn").forEach(b => b.classList.toggle("on", b.dataset.tab === tab));
+  document.querySelectorAll(".tabbtn").forEach(b => {
+    const active = b.dataset.tab === tab;
+    b.classList.toggle("on", active);
+    b.setAttribute("aria-pressed", active);
+  });
   document.querySelectorAll(".tabview").forEach(v => v.classList.toggle("on", v.id === "tabview-" + tab));
   localStorage.setItem("agentgui_tab", tab);
   if (tab === "bridge") refreshBridgeTab();

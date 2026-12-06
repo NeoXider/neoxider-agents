@@ -12,19 +12,20 @@
 <body>
 <header>
   <h1><img src="/static/favicon.png" alt="" class="logo"> <a href="https://github.com/NeoXider/neoxider-agents" target="_blank" rel="noopener" title="neoxider-agents by NeoXider">Neoxider</a></h1>
+  <nav class="header-nav" aria-label="Views">
+    <button class="tabbtn on" type="button" aria-pressed="true" aria-controls="tabview-tasks" data-tab="tasks" data-i18n="tabs.tasks">Tasks</button>
+    <button class="tabbtn" type="button" aria-pressed="false" aria-controls="tabview-fleet" data-tab="fleet" data-i18n="tabs.fleet">Fleet</button>
+    <button class="tabbtn" type="button" aria-pressed="false" aria-controls="tabview-bridge" data-tab="bridge" data-i18n="tabs.bridge">API</button>
+  </nav>
   <span class="pill" id="cwd"></span>
-  <span class="sp"></span>
-  <select id="lang-picker" style="width:auto" aria-label="Language"></select>
-  <button class="icon" id="btn-theme" type="button" aria-label="Theme">◐</button>
-  <button id="btn-doctor">🩺 <span data-i18n="header.doctor">doctor · all limits</span></button>
-  <button class="icon" id="btn-history" data-i18n-title="header.history" title="notification history">🔔<span class="pill" id="hist-badge" style="display:none;position:absolute;top:-4px;right:-4px;background:var(--accent);color:#04101f;border:none"></span></button>
-  <button class="mini" id="btn-refresh" data-i18n-title="header.refresh" title="refresh" aria-label="refresh">⟳</button>
+  <div class="header-actions">
+    <select id="lang-picker" aria-label="Language"></select>
+    <button class="icon" id="btn-theme" type="button" aria-label="Theme">◐</button>
+    <button id="btn-doctor" data-i18n-title="header.doctor" title="doctor · all limits">🩺 <span data-i18n="header.doctor">doctor · all limits</span></button>
+    <button class="icon" id="btn-history" data-i18n-title="header.history" title="notification history">🔔<span class="pill" id="hist-badge" style="display:none;position:absolute;top:-4px;right:-4px;background:var(--accent);color:#04101f;border:none"></span></button>
+    <button class="mini" id="btn-refresh" data-i18n-title="header.refresh" title="refresh" aria-label="refresh">⟳</button>
+  </div>
 </header>
-<div class="tabbar">
-  <button class="tabbtn on" data-tab="tasks" data-i18n="tabs.tasks">Tasks</button>
-  <button class="tabbtn" data-tab="fleet" data-i18n="tabs.fleet">Fleet</button>
-  <button class="tabbtn" data-tab="bridge" data-i18n="tabs.bridge">API</button>
-</div>
 
 <div class="tabview on" id="tabview-tasks">
 <nav id="active-tasks" aria-labelledby="active-tasks-label" hidden>
