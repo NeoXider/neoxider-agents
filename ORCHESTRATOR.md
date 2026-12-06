@@ -132,7 +132,7 @@ all artifacts and ignored directories.
 | Action | Native task contract | neoxider contract |
 |---|---|---|
 | Start / resume | Tracked job completes with its answer | `run`, `reply` and `send` block; track the invocation in your harness |
-| Follow-up | Deliver to the same worker | `send NAME TEXT` queues ordered messages and drains before completion |
+| Follow-up | Deliver to the same worker | `send NAME --queue TEXT` drains after the current turn |
 | Interrupt | Completion reaches the launcher | `stop NAME` stops the tree and the owner prints `■ STOPPED`; owner and tracked `wait` exit 130 |
 | Change direction | Keep the worker identity | `send NAME --now TEXT` interrupts and resumes inside the existing wrapper |
 | Launcher cancelled | No abandoned worker | Job Object / process group kills descendants; recovery reports `launcher stopped` |
@@ -238,14 +238,14 @@ biggest lever is still model/effort — drop to `spark`/`haiku`/`-f low` for eas
 
 ## Watching a fan-out: what the states mean
 
-A delegated step can never hang silently forever — `AGENT_SILENCE_SEC` (default 10 min without output)
-kills the whole process tree and ends the task as `silent`/`exit=125`. `AGENT_TIMEOUT_SEC` (off by default;
+Set `AGENT_SILENCE_SEC` to a positive number of seconds to kill the process tree after that long
+without output and record `silent`/`exit=125`. The watchdog defaults to `0` (off). `AGENT_TIMEOUT_SEC` (off by default;
 set it to cap a turn) ends it as `error`/`exit=124` with a `!! TIMEOUT …` line in the log. So when you
 poll `agent.sh list` / `status <name>`:
 
 | State | What it means | What you do |
 |---|---|---|
-| `running` (`▶`) | alive and producing output | `peek -f NAME`; `send NAME "…"` to queue a follow-up |
+| `running` (`▶`) | alive and producing output | `peek -f NAME`, `send NAME --queue "…"` |
 | `running (no output for Nm)` (`▷`, meta state `idle`) | alive but quiet; silence does not prove a hang | inspect `peek`/processes; keep waits bounded |
 | `waiting` (`⏳`) | the agent asked a question | `agent.sh send NAME "…"` (`reply` also works) |
 | `stalled` (`⚠`) | the process is gone (reboot/kill) | inspect edits, then `restart NAME` or `send --flush NAME` |
@@ -258,20 +258,20 @@ The CLI and the web panel compute this identically, so the two never contradict 
 engine actually execute a shell command, which is the only way to catch an engine that answers happily
 while every command it runs hangs.
 
-`send` to a running task returns `queued (#N)`; its wrapper resumes the same session with
+`send --queue` to a running task returns `queued (#N)`. Its wrapper resumes the same session with
 ordered inbox messages after the turn and drains again before completing. Keep one tracked
 `wait NAME` for completion: it includes those follow-up turns. `list`/`status` show queued
 messages and last activity; `pending` also flags stopped tasks and undelivered inboxes.
 If the wrapper died, `send --flush NAME` or `restart NAME` recovers queued messages.
 
-Use `send NAME --now "…"` when the current approach must stop immediately. It interrupts the
-process tree and resumes with your message plus the queue; inspect partial edits first.
+`send NAME "…"` interrupts the current turn by default where supported and resumes the same
+session with your message and the queue. An interrupted tool can leave partial edits.
 `stop NAME...` is idempotent, retaining session/log/inbox/progress; process-tree termination
 cannot guarantee graceful native cancellation. `stop --all-mine` uses `AGENT_PARENT`, falling
 back to `AGENT_ORCHESTRATOR_ID`; missing ownership is refused. `restart NAME` defaults to an instruction to inspect
 `git status/diff` and continue unfinished work; `--fresh` starts the original prompt as a new
-session with the stored engine/model/effort/directory. For Gemini (`supports_resume=false`),
-running follow-ups are refused; use a fresh run after stopping. Full syntax is in
+session with the stored engine/model/effort/directory. Gemini resumes by its saved UUID,
+and Gemini and Junie deliver live follow-ups at the turn boundary. Full syntax is in
 [SKILL.md](SKILL.md#control-foreign-workers-like-native-subagents).
 
 ---

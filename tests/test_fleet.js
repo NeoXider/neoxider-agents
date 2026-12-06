@@ -63,6 +63,26 @@ function deferred() {
 async function run(name, test) { await test(); console.log("PASS: " + name); }
 
 (async () => {
+  await run("queue controls select one pending receipt or flush the original queue", async () => {
+    const calls = [];
+    const {ctl, fields} = setup({get: async () => ({}), post: async (url, body) => {
+      calls.push([url, JSON.parse(JSON.stringify(body))]);
+      return {ok: true, status: "resuming"};
+    }});
+    ctl.refresh = async () => {};
+    const row = ctl.tasks.get("one");
+    row.controls.flush = true;
+    row.receipts.pending = 1;
+    row.receipts.items[0].sequence = 2;
+    ctl.renderDetail();
+    const [, flush, receipt] = fields["fleet-receipts"].children;
+    await receipt.children[0].listeners.click();
+    await flush.listeners.click();
+    assert.deepEqual(calls, [
+      ["/api/task/flush", {task: "one", sequence: 2}],
+      ["/api/task/flush", {task: "one"}],
+    ]);
+  });
   await run("safe task, receipt and event rendering; ack follows DOM success", async () => {
     const calls = [];
     let ctl;

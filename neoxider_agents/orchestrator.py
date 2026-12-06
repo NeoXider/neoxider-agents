@@ -616,6 +616,8 @@ class AgentClient:
                     pinned = pinned_argv(meta, manifest)
                 provider = private_provider(provider, environment, pinned)
                 provider.command(meta.get("resolved_model", ""), meta.get("effort", ""), meta.get("dir", ""))
+                if now and not provider.supports_interrupt:
+                    raise ResumeError("%s requires the current turn to finish before sending" % provider.engine, task=name)
                 if now and (state not in ("running", "idle") or not meta.get("core_version") or not self.store.session(name, meta)):
                     raise ResumeError("send --now requires a running Python owner and saved session", task=name)
                 acceptance_started = True

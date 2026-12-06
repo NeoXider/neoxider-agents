@@ -78,10 +78,11 @@ $SK = './agent.ps1'
 & $SK run  -e kimi -t <name> -C <dir> "..."  # Kimi Code, Kimi K3 by default
 & $SK run  -e claude -t <name> -C <dir> "..." # -e: codex|claude|kimi|opencode|gemini|devin|junie|glm
 & $SK fan  -t <base> -C <dir> "p1" "p2" ...   # N parallel background tasks (<base>-01, -02, ...)
-& $SK send <name> "<message>"                 # queue while running; resume otherwise (reply is an alias)
+& $SK send <name> "<message>"                 # interrupt and resume where supported (reply is an alias)
+& $SK send <name> --queue "<message>"         # deliver after the current turn
 & $SK send <name> --prompt-file F             # options also work after the task name
 & $SK send <name> --now "<message>"           # interrupt the turn, then resume with the message + inbox
-& $SK send --flush <name>                     # recover an undelivered inbox
+& $SK send --flush <name> --now [--sequence N] # deliver pending messages or one by number
 & $SK stop <name>...                          # stop by name; --all-mine uses current ownership
 & $SK restart <name> ["<message>"]            # resume saved session; --fresh replays original prompt
 & $SK revive ['arb-*'] [--dry-run] [--json]  # resume settled error/stopped tasks in their saved session; --watch repeats
@@ -147,13 +148,13 @@ workspace; explicit stop/result/diff caches deltas. Dead-owner task/global locks
 lock errors name the holder PID. See [performance limits](docs/PERFORMANCE.md).
 
 **Control running workers.** Prefer `send`/`peek`/`stop`/`restart` over blind waiting.
-A running `send` returns `queued (#N)` and saves ordered messages atomically in
-`$AGENT_CLI_LOGS/NAME.inbox/`; the owner drains them in the same session after the turn,
-before finishing. A tracked `wait NAME` includes the drain. `reply` has identical behavior.
+A running `send` saves the message atomically. With a saved session, an interruptible
+Python owner immediately schedules a follow-up. `--queue` waits for the current turn.
+A tracked `wait NAME` includes the drain. `reply` has identical behavior.
 `send --if-running` queues only into a running or idle task and returns 3 without enqueueing for a
 settled one, so a scheduler never starts a new turn by accident.
-Use `--now` only when the current work must change immediately; interruption can leave
-partial edits, so inspect the working tree before continuing. The Python owner resumes
+Use `--queue` to let the current work finish. An interrupted tool can leave partial edits.
+The Python owner resumes
 with the pending inbox and any batch interrupted by this request. The CLI prints
 `resuming (#N)` after the owner schedules the follow-up, or returns an error identifying
 the saved message if confirmation times out. On a Python-owned task, queued `-m` and
@@ -168,17 +169,16 @@ Stop uses process-tree termination and cannot guarantee graceful native cancella
 `list`/`status` show last activity and queued count; `pending` flags stopped tasks and
 `N undelivered message(s)` if the wrapper died. Recover those with `send --flush NAME`
 or `restart NAME`. `clean` protects undelivered inboxes unless `--all`/`--purge` is explicit.
-Gemini (`supports_resume=false`) refuses running follow-ups and requires a fresh run
-after stopping. All commands accept `--help` without starting work, reject unknown flags,
+Junie and Gemini deliver follow-ups at the turn boundary. Gemini resumes by its saved
+session UUID. All commands accept `--help` without starting work, reject unknown flags,
 and accept options before/after positionals; `--` ends option parsing. Failed send/reply
 preflight preserves the previous state/exit/answer and records `last_send_error`.
 
-**Never a silent hang.** Every step runs under `AGENT_TIMEOUT_SEC` (default 1800s): on
-expiry the whole process tree is killed, the log gets a `!! TIMEOUT …` line and the task
-ends `state=error exit=124`. A SEPARATE no-output watchdog, `AGENT_SILENCE_SEC` (default
-600s), kills the tree and ends the task as the distinct `state=silent` if no NEW log
-activity appears for that long — "stuck", as opposed to `error exit=124`'s "took too long
-overall". Claude tasks stream by default (`--output-format stream-json` piped through
+**Optional watchdogs.** Native steps default to `AGENT_TIMEOUT_SEC=0`. Set a positive
+deadline to stop the whole process tree and record `state=error exit=124` on expiry.
+`AGENT_SILENCE_SEC` defaults to `0` for native and legacy launches. Set a positive
+threshold in seconds to stop the tree and record `state=silent exit=125` when no new log
+activity arrives within the threshold. Claude tasks stream by default (`--output-format stream-json` piped through
 `stream_text_filter.py`) so the log grows while the model works and a partial answer
 survives a killed turn: plain `claude -p` prints nothing until the turn ends, which made
 healthy workers look stuck. That filter also writes one `[agent-activity] tool <Name>`
@@ -186,9 +186,8 @@ line per tool call, so a long tool-only stretch counts as activity; those lines 
 `log` and are stripped from `last`/`status`. `AGENT_STREAM_TEXT=0` restores the buffered
 path.
 A task that is alive but quiet longer than `AGENT_STALE_SEC` (300s, reporting
-only) is reported as `running (no output for Nm)` — the same wording in the CLI and the
-GUI, which share one liveness rule (the CLI additionally checks for a live ENGINE
-descendant under the wrapper pid before calling a quiet task `idle`, not just `stalled`).
+only) is reported as `running (no output for Nm)` in the CLI. The GUI shows that label
+only when the task has a silence watchdog enabled.
 Authoritative provider quota/rate-limit evidence ends the task as `state=limited`
 (exit 126). Auth, unavailable-model, OOM, TLS and network failures remain distinct
 `error` categories, with the provider's message retained in meta `reason=`.

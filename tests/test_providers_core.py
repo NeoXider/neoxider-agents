@@ -38,7 +38,8 @@ class Aliases(unittest.TestCase):
         from neoxider_agents.providers import BaseProvider
         with patch.object(BaseProvider, "doctor", return_value=dict(engine="claude", available=True, version="fixture")), \
                 patch.object(module, "executable", return_value=["fixture.exe"]), \
-                patch.object(module, "capture", return_value=(1, "invalid")):
+                patch.object(module, "capture", return_value=(1, "invalid")), \
+                patch.object(provider, "_usage", return_value=(None, None, "")):
             info = provider.doctor()
         self.assertEqual(info["state"], "error")
         self.assertEqual(info["login"], "")
@@ -47,17 +48,46 @@ class Aliases(unittest.TestCase):
     def test_codex_preserves_the_unknown_version_failure_reason(self):
         provider = get_provider('codex')
         from neoxider_agents.providers import BaseProvider
-        with patch.object(BaseProvider, 'doctor', return_value=dict(engine='codex', available=None,
-                         version='?', state='error', note='CLI version probe did not succeed')):
+        snapshot = {"source": "latest_session", "primary": {"used_percent": 42}}
+        with patch.object(provider, "_limits", return_value=snapshot), \
+                patch.object(BaseProvider, 'doctor', return_value=dict(engine='codex', available=None,
+                             version='?', state='error', note='CLI version probe did not succeed')):
             info = provider.doctor()
         self.assertEqual(info['state'], 'error')
         self.assertEqual(info['note'], 'CLI version probe did not succeed')
+        self.assertEqual(info["limits"], snapshot)
 
     def test_codex_incomplete_inventory_does_not_advertise_stale_session_limits(self):
         provider = get_provider("codex")
         with patch("glob.iglob", return_value=iter(["fixture"] * 2100)), \
                 patch("os.path.getmtime", return_value=1):
             self.assertIsNone(provider._limits())
+
+    def test_codex_empty_snapshot_preserves_last_reported_windows(self):
+        provider = get_provider("codex")
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "sessions" / "fixture.jsonl"
+            path.parent.mkdir()
+            path.write_text('\n'.join(json.dumps({"payload": {"rate_limits": limits}}) for limits in (
+                {"primary": {"used_percent": 42}, "secondary": None},
+                {"primary": None, "secondary": None})), encoding="utf-8")
+            with patch.dict(os.environ, {"CODEX_HOME": folder}):
+                self.assertEqual(provider._limits()["primary"]["used_percent"], 42)
+
+    def test_claude_reads_reported_task_windows_without_oauth(self):
+        provider = get_provider("claude")
+        with tempfile.TemporaryDirectory() as folder, \
+                patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": folder, "AGENT_CLI_LOGS": folder}):
+            root = Path(folder)
+            (root / "claude-task.meta").write_text("engine=claude\n", encoding="utf-8")
+            (root / "claude-task.log").write_text(json.dumps({
+                "type": "rate_limit_event", "rate_limit_info": {
+                    "rateLimitType": "five_hour", "utilization": 0.37}
+            }), encoding="utf-8")
+            limits, usage, _ = provider._usage("fixture", {})
+        self.assertEqual(limits["source"], "task_logs")
+        self.assertEqual(limits["windows"][0]["used_percent"], 37)
+        self.assertIsNone(usage)
 
     def test_claude_transcript_inventory_is_bounded_and_marked_partial(self):
         provider = get_provider("claude")
@@ -368,7 +398,18 @@ class Commands(unittest.TestCase):
         self.assertNotIn("--yolo", args)
         self.assertEqual(env["GEMINI_CLI_NO_RELAUNCH"], "1")
 
-    def test_gemini_refuses_resume(self):
+    def test_gemini_resume_uses_the_exact_saved_uuid_and_streams_output(self):
+        session = "12345678-1234-4234-8234-123456789abc"
+        args, _ = self.command("gemini", session)
+        self.assertEqual(args[args.index("--resume") + 1], session)
+        self.assertIn("stream-json", args)
+        output = OutputFilter("gemini")
+        for event in ({"type": "init", "session_id": session},
+                      {"type": "message", "role": "user", "content": "prompt"},
+                      {"type": "message", "role": "assistant", "content": "answer", "delta": True}):
+            output.feed(json.dumps(event))
+        self.assertEqual(output.session, session)
+        self.assertEqual("".join(output.iter_answer()), "answer\n")
         with self.assertRaises(ValueError):
             self.command("gemini", "ses_old")
 

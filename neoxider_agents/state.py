@@ -484,12 +484,14 @@ class Store:
         from . import message_receipts
         return message_receipts.mark_applied_locked(self, name, ref, note=note)
 
-    def batch_locked(self, name, include_unknown=True, interrupted=()):
+    def batch_locked(self, name, include_unknown=True, interrupted=(), sequence=None):
         from . import message_receipts as mr
         mr.reconcile_locked(self, name)
         files = [path for path in self.inbox(name) if path.stem.isdigit()]
+        interrupted = set(interrupted)
+        if sequence is not None:
+            files = [path for path in files if int(path.stem) == sequence or path in interrupted]
         if not include_unknown:
-            interrupted = set(interrupted)
             files = [path for path in files if path in interrupted or
                      mr.receipt_locked(self, name, int(path.stem))["delivery_status"] not in (mr.UNKNOWN, mr.ATTEMPTING)]
         return files, "\n\n".join("Message #%s:\n%s" % (int(path.stem), path.read_text(encoding="utf-8")) for path in files)

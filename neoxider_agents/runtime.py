@@ -128,11 +128,13 @@ class Turn:
         self.verbose = enabled(store.read(name).get("verbose", "0"))
         self.action = None
         self.interrupt_serial = 0
+        self.interrupt_sequence = None
         self.reason = ""
         self.by = ""
         self.output = deque(maxlen=32)
         self.last_activity = ""
         self.last_output_time = time.monotonic()
+        self.silence_sec = number_env("AGENT_SILENCE_SEC", 0)
         self.tree = None
         self.failure = None
         self.wake = threading.Event()
@@ -159,6 +161,7 @@ class Turn:
             self.by = request.get("by", "orchestrator")
             if self.action == "interrupt":
                 self.interrupt_serial = request.get("serial", 0)
+                self.interrupt_sequence = request.get("sequence")
 
     def poll_control(self, meta):
         if self.action:
@@ -186,7 +189,7 @@ class Turn:
         if line.endswith("\r\n"):
             line = line[:-2] + "\n"
         from .diagnostics import classify_failure
-        if self.provider.engine in ("codex", "opencode", "kimi", "devin", "junie", "claude", "glm") and line.lstrip().startswith("{"):
+        if self.provider.engine in ("codex", "opencode", "kimi", "devin", "junie", "claude", "glm", "gemini") and line.lstrip().startswith("{"):
             log.write(line)
         fragments = output_filter.feed(line)
         # Codex's parser owns the retry/terminal distinction. In particular, a
@@ -261,7 +264,8 @@ class Turn:
             for sig in signals:
                 signal.signal(sig, self._signal)
             self.store.update(self.name, provider_pid=self.tree.pid, provider_start=self.tree.stamp,
-                              job_name=self.tree.job_name, control_event=getattr(control, "name", self.name))
+                              job_name=self.tree.job_name, control_event=getattr(control, "name", self.name),
+                              silence_sec=self.silence_sec)
             if profile_root:
                 self.store.update(self.name, runtime_lease=json.dumps(dict(task=self.name,
                     generation=meta.get("generation"), parent=meta.get("parent", ""),
@@ -288,13 +292,11 @@ class Turn:
                         log.write("[agent-activity] " + activity + "\n")
                         log.flush()
                         self.store.update(self.name, activity_epoch=time.time(), last_activity=activity)
-                    # No wall-clock cap by default (owner's rule, 2026-12-03): long hands-on turns (playing a
-                    # game, device work) were killed at 30 min while active. AGENT_SILENCE_SEC still ends a
-                    # hung step; set AGENT_TIMEOUT_SEC to cap a turn explicitly.
+                    # The wall-clock and no-output watchdogs are opt-in.
                     timeout = number_env("AGENT_TIMEOUT_SEC", 0)
                     if self.provider.engine == "opencode":
                         timeout = number_env("AGENT_OPENCODE_TIMEOUT_SEC", timeout)
-                    silence = number_env("AGENT_SILENCE_SEC", 600)
+                    silence = self.silence_sec
                     if timeout and elapsed >= timeout:
                         self.action, self.reason, self.by, code = "stop", "step watchdog timeout", "watchdog", 124
                         log.write("!! TIMEOUT: step exceeded AGENT_TIMEOUT_SEC=%ss and was killed\n" % timeout)

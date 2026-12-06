@@ -216,13 +216,14 @@ def stop(store, name, by="orchestrator", reason="stopped by orchestrator"):
     return 0
 
 
-def request_interrupt_locked(store, name, meta):
+def request_interrupt_locked(store, name, meta, sequence=None):
     """Publish a generation-bound interrupt under the inbox lock, then wake the owner."""
     from .process import signal_task
     serial = int(meta.get("interrupt_requested") or 0) + 1
     store.update(name, interrupt_requested=serial)
     atomic_write(store.path(name, ".control"), json.dumps(dict(action="interrupt",
-                 generation=meta.get("generation"), serial=serial, by="orchestrator", reason="send --now")))
+                 generation=meta.get("generation"), serial=serial, sequence=sequence,
+                 by="orchestrator", reason="send --now")))
     signal_task(meta)  # A missed wake is covered by the owner's control polling.
     return serial
 
@@ -267,6 +268,10 @@ def send(store, ref, text, opts):
     missing_meta = not store.read(name)
     reviewed_resume(store, name, opts)
     turn_options = {key: opts[key] for key in ("model", "effort") if key in opts}
+    flush = opts.get("--flush")
+    explicit_now = opts.get("--now")
+    selected = opts.get("sequence")
+    sequence = selected
     serial = 0
     with Lock(store.path(name, ".inbox")):
         state = effective(store, name)
@@ -276,37 +281,45 @@ def send(store, ref, text, opts):
             print("[agent.sh] %s is %s; --if-running sent nothing" % (name, state or "unknown"))
             return 3
         if state in ("running", "idle"):
-            if opts.get("--flush"):
+            if flush and not explicit_now:
                 print("[agent.sh] %s running; inbox will drain after turn" % name)
                 return 0
-            if opts.get("--now"):
-                if not store.session(name):
-                    raise ValueError("session id is not available yet; use send without --now to queue while the current turn starts")
-                if not store.read(name).get("core_version"):
-                    raise ValueError("send --now requires a Python owner; stop then send --flush for a legacy task")
-            preflight(store, name, opts, False)
-            receipt = store.enqueue_receipt_locked(name, text, opts.get("message_id"), turn_options)
-            sequence = receipt["sequence"]
-            queued_event(store, name, receipt)
-            from .ux_tracking import record_history
-            record_history(store, name, "send", sequence=sequence, now=bool(opts.get("--now")), queued=True)
-            if not opts.get("--now"):
-                print("[agent.sh] queued (#%s) task=%s" % (sequence, name))
-                return 0
-            if receipt["delivery_status"] == "delivered":
-                print("[agent.sh] already delivered (#%s) task=%s" % (sequence, name))
-                return 0
             meta = store.read(name)
+            can_interrupt = (provider.supports_interrupt and meta.get("core_version")
+                             and store.session(name, meta) and not store.path(name, ".control").exists())
+            if explicit_now and not can_interrupt:
+                if not provider.supports_interrupt:
+                    raise ValueError("%s requires the current turn to finish before sending" % provider.engine)
+                if not store.session(name, meta):
+                    raise ValueError("session id is not available yet; use send --queue while the current turn starts")
+                raise ValueError("send --now requires a Python owner with no other control request pending")
+            now = can_interrupt and (explicit_now or not (opts.get("--queue") or opts.get("--if-running")))
+            preflight(store, name, opts, False)
+            if flush:
+                pending, _ = store.batch_locked(name, include_unknown=False, sequence=selected)
+                if not pending:
+                    raise ValueError("no matching pending messages")
+            else:
+                receipt = store.enqueue_receipt_locked(name, text, opts.get("message_id"), turn_options)
+                sequence = receipt["sequence"]
+                queued_event(store, name, receipt)
+                from .ux_tracking import record_history
+                record_history(store, name, "send", sequence=sequence, now=bool(now), queued=True)
+                if not now:
+                    print("[agent.sh] queued (#%s) task=%s" % (sequence, name))
+                    return 0
+                if receipt["delivery_status"] != "pending":
+                    print("[agent.sh] message (#%s) task=%s status=%s" % (sequence, name, receipt["delivery_status"]))
+                    return 0
             try:
-                serial = request_interrupt_locked(store, name, meta)
+                serial = request_interrupt_locked(store, name, meta, sequence=selected)
             except OSError as error:
-                raise ValueError("could not request interruption for task '%s'; message #%s was saved in the inbox"
-                                 % (name, sequence)) from error
+                raise ValueError("could not request interruption for task '%s'; messages remain in the inbox"
+                                 % name) from error
     if serial:
         if not await_interrupt(store, name, meta.get("generation"), serial):
-            raise ValueError("could not confirm interruption for task '%s'; message #%s was saved in the inbox"
-                             % (name, sequence))
-        print("[agent.sh] resuming (#%s) task=%s" % (sequence, name))
+            raise ValueError("could not confirm interruption for task '%s'; check the inbox and receipts" % name)
+        print("[agent.sh] resuming%s task=%s" % (" (#%s)" % sequence if sequence else " inbox", name))
         return 0
     if missing_meta:
         resolved, provider, model, effort, session = preflight(store, name, opts, True, session_override=ref)
@@ -325,7 +338,8 @@ def send(store, ref, text, opts):
                     queued_event(store, name, receipt)
                     from .ux_tracking import record_history
                     record_history(store, name, "send", sequence=receipt["sequence"], now=False, queued=False)
-                files, prompt = store.batch_locked(name, include_unknown=not opts.get("--pending-only"))
+                files, prompt = store.batch_locked(name, include_unknown=not (opts.get("--pending-only") or (flush and explicit_now)),
+                                                   sequence=selected)
                 if not files:
                     print("[agent.sh] inbox empty: " + name)
                     return 0
@@ -473,7 +487,7 @@ def execute(store, name, opts, provider, model, effort, session, prompt, resume,
                  parent=checked_parent(store, name, opts.get("parent", os.environ.get("AGENT_PARENT", old.get("parent", ""))),
                                        old.get("parent", "")),
                  orchestrator=os.environ.get("AGENT_ORCHESTRATOR_ID", old.get("orchestrator", "")), last_send_error="", timeout="", silence="",
-                 provider_pid="", provider_start="", job_name="")
+                 provider_pid="", provider_start="", job_name="", silence_sec="")
     store.update(name, progress=int(bool(progress_on)), verbose=int(bool(verbose)), keep_logs=int(bool(keep_logs)),
                  notify=int(bool(notify)), activity_epoch=started_epoch, finished_epoch="",
                  task_started_epoch=old.get("task_started_epoch") or started_epoch)
@@ -552,7 +566,7 @@ def execute(store, name, opts, provider, model, effort, session, prompt, resume,
             if code == 124:
                 store.update(name, timeout=number_env("AGENT_TIMEOUT_SEC", 0))
             if code == 125:
-                store.update(name, silence=number_env("AGENT_SILENCE_SEC", 600))
+                store.update(name, silence=turn.silence_sec)
             if quiet_answer:
                 print_answer(store, name)
                 print("neoxider: task=%s state=%s exit=%s; %s" % (name, state, code, reason), file=sys.stderr)
@@ -686,9 +700,11 @@ def execute(store, name, opts, provider, model, effort, session, prompt, resume,
             from .runtime import consume_control_locked
             interrupted = []
             interrupt_serial = 0
+            interrupt_sequence = None
             if action == "interrupt":
                 code = 0
                 interrupt_serial = turn.interrupt_serial
+                interrupt_sequence = turn.interrupt_sequence
                 # Only a current send --now request authorizes replay of this batch.
                 interrupted = delivered if interrupt_serial else []
                 release_delivery_locked(store, name, delivered, generation, "interrupted; inbox retained")
@@ -698,6 +714,7 @@ def execute(store, name, opts, provider, model, effort, session, prompt, resume,
                 # Settle that attempt normally and start the requested follow-up.
                 request = consume_control_locked(store, name, generation, only_interrupt=True)
                 interrupt_serial = request.get("serial", 0)
+                interrupt_sequence = request.get("sequence")
             if code == 0 and action != "interrupt" and not answer.strip():
                 code = 3
                 reason = "provider returned an empty answer; inspect the working tree (changes may have landed)"
@@ -709,7 +726,8 @@ def execute(store, name, opts, provider, model, effort, session, prompt, resume,
                                           dict(receipt_id=receipt["id"], sequence=receipt["sequence"], revision=receipt["rev"]))
             from .message_receipts import cleanup_completed_locked
             cleanup_completed_locked(store, name)
-            files, batch = store.batch_locked(name, include_unknown=False, interrupted=interrupted)
+            files, batch = store.batch_locked(name, include_unknown=False, interrupted=interrupted,
+                                              sequence=interrupt_sequence)
             if files and code == 0 and turns < number_env("AGENT_INBOX_MAX_TURNS", 32) and session and provider.supports_resume:
                 delivered, prompt, resume = files, batch, True
                 model, effort = batch_model_effort(store, name, files, provider, model, effort)

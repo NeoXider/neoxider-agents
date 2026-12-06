@@ -40,7 +40,7 @@ for (const file of ["util.js", "i18n.js", "tasktree.js", "fleet.js", "tree.js", 
   vm.runInContext(fs.readFileSync(path.join(__dirname, "../static", file), "utf8"), context, {filename: file});
 }
 vm.runInContext(`
-  t = (key) => key;
+  t = (key) => key === "tree.active_activity" ? "{activity}" : key;
   stateClass = st => "s-" + st;
   refresh = () => {}; pollOutbox = () => {};
   toast = (kind, title, text) => { throw new Error("unexpected toast: " + title + " " + text); };
@@ -227,7 +227,7 @@ assert.deepEqual(JSON.parse(JSON.stringify(run(`receiptSteps({receipt: null})`))
   assert.equal(url, "/api/task/send");
   assert.equal(sent.message, "ship it");
   assert.match(sent.message_id, /^[0-9a-f]{32}$/);
-  assert.equal(sent.now, true);
+assert.ok(!("now" in sent));
   assert.equal(sent.model, "opus");
   const outbox = run(`taskOutbox.get("orch")`);
   assert.equal(outbox.length, 1);

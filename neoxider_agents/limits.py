@@ -265,12 +265,14 @@ def _last_claude_reading(path, modified, tail=CLAUDE_LOG_TAIL):
     return None
 
 
-def _task_logs(root):
+def _task_logs(root, deadline=None):
     """Raw task logs (``NAME.log``) in the agent logs directory, newest first."""
     logs = []
     try:
         with os.scandir(root) as entries:
             for entry in entries:
+                if deadline is not None and time.monotonic() >= deadline:
+                    return []
                 if entry.name.endswith(".log"):
                     try:
                         logs.append((entry.stat().st_mtime, entry.path, entry.name[:-len(".log")]))
@@ -306,7 +308,7 @@ def _public_refusal(refusal):
     return {key: value for key, value in refusal.items() if key != "epoch"}
 
 
-def read_claude(root=None, newest=200, recorded=None):
+def read_claude(root=None, newest=200, recorded=None, deadline=None):
     """The newest rate_limit_event across Claude task logs: each window's use and reset, its log and moment."""
     from .state import read_meta
     root = logs_dir(root)
@@ -314,7 +316,9 @@ def read_claude(root=None, newest=200, recorded=None):
     report = {"engine": "claude", "state": UNKNOWN, "windows": {}, "reset": None, "refused_at": None, "source": None,
               "task": None, "seen_at": None, "status": None, "stale": False}
     best, examined = None, 0
-    for modified, path, name in _task_logs(root):
+    for modified, path, name in _task_logs(root, deadline):
+        if deadline is not None and time.monotonic() >= deadline:
+            break
         if examined >= newest or (best is not None and modified < best["seen"]):
             break  # every event in an older log was written before the reading already found
         if read_meta(os.path.join(root, name + ".meta")).get("engine") != "claude":

@@ -7,5 +7,6 @@
   "limits": null,
   "resolved_label": "Junie default",
   "model_labels": {},
-  "supports_resume": true
+  "supports_resume": true,
+  "supports_interrupt": false
 }

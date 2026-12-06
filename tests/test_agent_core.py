@@ -144,7 +144,7 @@ class CoreTests(unittest.TestCase):
 
     def test_running_send_queued_and_drained_before_return(self):
         job = self.start()
-        self.assertIn("queued (#1)", self.okay("send", "task", "FOLLOW"))
+        self.assertIn("queued (#1)", self.okay("send", "task", "--queue", "FOLLOW"))
         self.assertIsNone(job.poll())
         self.assertEqual(self.store.inbox("task")[0].read_text(), "FOLLOW")
         self.release(1)
@@ -170,7 +170,7 @@ class CoreTests(unittest.TestCase):
         job = self.start()
         texts = ["FIRST\n" + "a" * 8192, "SECOND\n" + "b" * 8192]
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-            results = list(pool.map(lambda text: self.cli("send", "task", text), texts))
+            results = list(pool.map(lambda text: self.cli("send", "task", "--queue", text), texts))
         self.assertTrue(all(result.returncode == 0 for result in results))
         files = self.store.inbox("task")
         self.assertEqual([p.name for p in files], ["000000000001.msg", "000000000002.msg"])
@@ -180,10 +180,10 @@ class CoreTests(unittest.TestCase):
 
     def test_wait_includes_mid_drain_delivery(self):
         job = self.start(blocked="1 2")
-        self.okay("send", "task", "ONE")
+        self.okay("send", "task", "--queue", "ONE")
         self.release(1)
         self.until(lambda: (self.work / "turn.2.started").exists())
-        self.okay("send", "task", "TWO")
+        self.okay("send", "task", "--queue", "TWO")
         self.assertEqual(self.cli("wait", "task", "--timeout", "1", "--poll", "1").returncode, 2)
         self.release(2)
         self.assertIn("TWO", self.finish(job))
@@ -195,12 +195,25 @@ class CoreTests(unittest.TestCase):
         # The readiness and settlement deadlines use the CI timeout multiplier.
         job = self.start()
         sid = self.store.session("task")
-        self.okay("send", "task", "EARLIER")
-        self.okay("send", "task", "--now", "INTERRUPT")
+        self.okay("send", "task", "--queue", "EARLIER")
+        self.assertIn("resuming (#2)", self.okay("send", "task", "INTERRUPT"))
         self.assertIn("↻ INTERRUPTED+RESUMED", self.finish(job))
         self.assertFalse((self.work / "turn.1.finished").exists())
         self.assertEqual(self.store.session("task"), sid)
         self.assertEqual((self.work / "turn.2.prompt").read_text(), "Message #1:\nEARLIER\n\nMessage #2:\nINTERRUPT")
+
+    def test_flush_one_queued_message_preserves_identity_and_drains_others_after_it(self):
+        job = self.start(blocked="1 2")
+        self.okay("send", "task", "--queue", "FIRST")
+        self.okay("send", "task", "--queue", "SECOND")
+        ids = [row["id"] for row in self.store.receipts("task")]
+        self.assertIn("resuming (#2)", self.okay("send", "task", "--flush", "--now", "--sequence", "2"))
+        self.until(lambda: (self.work / "turn.2.started").exists())
+        self.assertEqual((self.work / "turn.2.prompt").read_text(), "Message #2:\nSECOND")
+        self.release(2)
+        self.finish(job)
+        self.assertEqual((self.work / "turn.3.prompt").read_text(), "Message #1:\nFIRST")
+        self.assertEqual([row["id"] for row in self.store.receipts("task")], ids)
 
     def start_codex(self, **kwargs):
         codex_bin = self.env["FIXTURE_SCRIPT"]
@@ -227,7 +240,7 @@ Path.unlink = deny_first_control_delete
         sid = self.store.session("task")
         previous = self.store.read("task")
         self.store.update("task", control_event="")
-        self.okay("send", "task", "EARLIER")
+        self.okay("send", "task", "--queue", "EARLIER")
         self.assertIn("resuming (#2)", self.okay("send", "task", "--now", "INTERRUPT"))
         self.assertFalse(pid_alive(previous["provider_pid"], previous["provider_start"]))
         self.until(lambda: (self.work / "turn.2.started").exists(), seconds=5)
@@ -253,7 +266,7 @@ Path.unlink = deny_first_control_delete
 
     def test_codex_queued_model_applies_on_the_next_turn(self):
         job = self.start_codex()
-        self.assertIn("queued (#1)", self.okay("send", "task", "-m", "gpt-6.2-sol", "QUEUED"))
+        self.assertIn("queued (#1)", self.okay("send", "task", "--queue", "-m", "gpt-6.2-sol", "QUEUED"))
         self.assertFalse((self.work / "turn.2.started").exists())
         self.release(1)
         self.finish(job)
@@ -262,7 +275,7 @@ Path.unlink = deny_first_control_delete
 
     def test_interrupt_redelivers_the_active_inbox_batch(self):
         job = self.start(blocked="1 2")
-        self.okay("send", "task", "FIRST")
+        self.okay("send", "task", "--queue", "FIRST")
         self.release(1)
         self.until(lambda: (self.work / "turn.2.started").exists())
         self.okay("send", "task", "--now", "SECOND")
@@ -300,7 +313,7 @@ Path.read_text = block_control
 
     def test_stop_reaches_launcher_and_preserves_inbox_progress(self):
         job = self.start()
-        self.okay("send", "task", "KEEP")
+        self.okay("send", "task", "--queue", "KEEP")
         (self.work / "PROGRESS.task.md").write_text("partial progress")
         self.assertIn("■ STOPPED task=task", self.okay("stop", "task"))
         block = self.finish(job, 130)
@@ -351,6 +364,13 @@ Path.read_text = block_control
         job.wait(timeout=8)
         self.assertEqual(self.store.read("task")["state"], "stopped")
 
+    def test_silence_watchdog_defaults_to_off(self):
+        job = self.start(owner_code="import os\nos.environ.pop('AGENT_SILENCE_SEC', None)")
+        self.assertEqual(float(self.store.read("task")["silence_sec"]), 0)
+        self.release(1)
+        self.finish(job)
+        self.assertEqual(self.store.read("task")["state"], "done")
+
     def test_timeout_and_silence_print_stop_block_with_original_codes(self):
         for field, code, state in (("AGENT_TIMEOUT_SEC", 124, "error"), ("AGENT_SILENCE_SEC", 125, "silent")):
             with self.subTest(field=field):
@@ -362,6 +382,8 @@ Path.read_text = block_control
                 job = self.start(name=name, wait_ready=False, **{field: str(TIMEOUT_MULTIPLIER)})
                 self.assertIn("■ STOPPED task=" + name, self.finish(job, code))
                 self.assertEqual(self.store.read(name)["state"], state)
+                if state == "silent":
+                    self.assertEqual(float(self.store.read(name)["silence"]), TIMEOUT_MULTIPLIER)
 
     def test_provider_failure_watchdog_block_and_prompt_false_positive(self):
         job = self.start(FIXTURE_PROVIDER_ERROR="1")
@@ -398,7 +420,7 @@ Path.read_text = block_control
     def test_failed_drain_retains_durable_batch(self):
         job = self.start()
         (self.work / "fail-turn-2").touch()
-        self.okay("send", "task", "RETAIN")
+        self.okay("send", "task", "--queue", "RETAIN")
         self.release(1)
         self.finish(job, 42)
         self.assertEqual(len(self.store.inbox("task")), 1, "failed delivery must retain its durable message")
@@ -412,10 +434,10 @@ Path.read_text = block_control
 
     def test_inbox_drain_bound_and_flush(self):
         job = self.start(blocked="1 2", AGENT_INBOX_MAX_TURNS="1")
-        self.okay("send", "task", "ONE")
+        self.okay("send", "task", "--queue", "ONE")
         self.release(1)
         self.until(lambda: (self.work / "turn.2.started").exists())
-        self.okay("send", "task", "TWO")
+        self.okay("send", "task", "--queue", "TWO")
         self.release(2)
         self.finish(job)
         self.assertEqual(self.store.read("task")["state"], "waiting")
@@ -539,7 +561,7 @@ Path.read_text = block_control
         # start() waits for provider_pid; the owner's own pid lands a moment later (race seen on CI Windows).
         self.until(lambda: self.store.read("task").get("pid"))
         owner = self.store.read("task")["pid"]
-        old = subprocess.run([bash, (ROOT / "legacy/agent.sh").as_posix(), "send", "task", "LEGACY QUEUE"],
+        old = subprocess.run([bash, (ROOT / "legacy/agent.sh").as_posix(), "send", "task", "--queue", "LEGACY QUEUE"],
                              env=self.env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8", errors="replace",
                              timeout=20, **hidden_kwargs())
         self.assertEqual(old.returncode, 0, old.stdout)

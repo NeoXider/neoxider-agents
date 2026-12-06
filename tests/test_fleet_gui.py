@@ -94,6 +94,18 @@ class FleetHTTPTests(unittest.TestCase):
         query = urlencode(dict(parent="/root/fleet", group="C:/fixture"))
         self.assertEqual([task["name"] for task in self.request("GET", "/api/fleet?" + query)[1]["tasks"]], ["one"])
 
+    def test_quiet_fleet_tasks_use_per_task_silence_watchdog_setting(self):
+        quiet_since = time.time() - gui.STALE_SEC - 1
+        self.store.update("watchdog-off", state="running", activity_epoch=quiet_since, silence_sec=0)
+        self.store.update("watchdog-on", state="running", activity_epoch=quiet_since, silence_sec=600)
+        with patch.object(gui, "pid_alive", return_value=True):
+            code, data, _, _ = self.request("GET", "/api/fleet")
+        self.assertEqual(code, 200)
+        states = {row["name"]: row["state"] for row in data["tasks"]}
+        self.assertEqual(states["watchdog-off"], "running")
+        self.assertEqual(states["watchdog-on"], "idle")
+        self.assertEqual(data["summary"]["active"], 2)
+
     def test_task_bound_paging_and_ack_are_persisted_independent_consumers(self):
         code, page, _, _ = self.get_events(limit=1)
         self.assertEqual(code, 200)
@@ -258,6 +270,18 @@ class FleetHTTPTests(unittest.TestCase):
         code, payload, _, _ = self.request("GET", "/api/dialog?task=one&limit=60")
         self.assertEqual(code, 200)
         self.assertIn("pending", payload)
+
+    def test_queue_flush_passes_only_the_original_inbox_sequence(self):
+        with patch.object(gui, "spawn") as spawn:
+            response = self.request("POST", "/api/task/flush", {"task": "one", "sequence": 3})
+            self.assertEqual(response[0], 200)
+            spawn.assert_called_once_with(["send", "one", "--flush", "--now", "--pending-only", "--sequence", "3"])
+            self.assertEqual(self.request("POST", "/api/task/flush", {"task": "one", "sequence": True})[0], 400)
+        with patch.object(gui, "task_state", return_value=("running", {})), \
+                patch.object(gui.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as run:
+            response = self.request("POST", "/api/task/flush", {"task": "one"})
+            self.assertEqual(response[:2], (200, {"ok": True, "status": "resuming"}))
+            self.assertEqual(run.call_args.args[0][-6:], ["send", "one", "--flush", "--now", "--pending-only", "--if-running"])
 
     def test_summary_and_event_json_are_byte_bounded_without_skipping_events(self):
         for index in range(6):

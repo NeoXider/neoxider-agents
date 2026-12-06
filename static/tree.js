@@ -106,15 +106,14 @@ function renderActiveTasks(tasks) {
       ? (task.last_activity.detail || task.last_activity.kind) + " · " + (fmtDur(task.last_activity.age_sec) || "0s")
       : t("tree.active_no_activity");
     const activityLabel = t("tree.active_activity").replace("{activity}", () => activity);
-    const model = task.engine + "/" + task.model;
+    const details = [task.name, task.engine + "/" + task.model, state, activityLabel,
+      ...taskPathRows(task.paths).map(([label, path]) => label + " " + path)];
     return `<button type="button" class="active-task" data-active-task="${esc(task.name)}"
-        aria-current="${task.name === SEL}" title="${esc(task.name)}">
-      <span class="sdot ${stateClass(task.state)}" role="img" aria-label="${esc(state)}" title="${esc(state)}"></span>
+        aria-current="${task.name === SEL}" title="${esc(details.join("\n"))}">
+      <span class="sdot ${stateClass(task.state)}" role="img" aria-label="${esc(state)}"></span>
       <b>${esc(task.name)}</b>
-      <span title="${esc(t("tree.active_age").replace("{age}", age))}">${esc(age)}</span>
-      <span class="active-meta" title="${esc(model)}">${esc(model)}</span>
-      <span class="active-meta active-activity" title="${esc(activityLabel)}">${esc(activity)}</span>
-      ${taskPathRows(task.paths).map(([label, path]) => `<span class="active-path"><span>${esc(label)}</span> <code>${esc(path)}</code></span>`).join("")}
+      <span class="active-engine">${esc(task.engine)}</span>
+      <span class="active-age" aria-label="${esc(t("tree.active_age").replace("{age}", age))}">${esc(age)}</span>
     </button>`;
   }).join("");
   if (html === renderActiveTasks.lastHtml) return;

@@ -206,16 +206,32 @@ class FleetController {
       receiptNodes.push(this.node("p", (receipt && receipt.error) || this.label("receipt_unknown")));
     } else {
       receiptNodes.push(this.node("p", `${this.label("accepted")}: ${receipt.counts.accepted} · ${this.label("delivered")}: ${receipt.counts.delivered} · ${this.label("acknowledged")}: ${receipt.counts.acknowledged}`));
-      for (const item of receipt.items || []) receiptNodes.push(this.node("p", `${item.id} · ${item.state} · ${this.label("accepted")}: ${item.accepted} · ${this.label("delivered")}: ${item.delivered} · ${this.label("acknowledged")}: ${item.acknowledged} · ${item.delivery_status}`, "mono"));
+      if (receipt.pending) {
+        const flush = this.node("button", this.label("flush_queue"));
+        flush.disabled = !this.current || this.controlling || !task.controls?.flush;
+        flush.addEventListener("click", () => this.control("flush"));
+        receiptNodes.push(flush);
+      }
+      for (const item of receipt.items || []) {
+        const row = this.node("p", `${item.id} · ${item.state} · ${this.label("accepted")}: ${item.accepted} · ${this.label("delivered")}: ${item.delivered} · ${this.label("acknowledged")}: ${item.acknowledged} · ${item.delivery_status}`, "mono");
+        if (item.accepted && item.delivery_status === "pending") {
+          const send = this.node("button", this.label("flush_message") + " #" + item.sequence);
+          send.disabled = !this.current || this.controlling || !task.controls?.flush;
+          send.addEventListener("click", () => this.control("flush", item.sequence));
+          row.appendChild(send);
+        }
+        receiptNodes.push(row);
+      }
       if (receipt.omitted) receiptNodes.push(this.node("p", "+" + receipt.omitted));
     }
     this.el("fleet-receipts").replaceChildren(...receiptNodes);
     this.el("fleet-events").replaceChildren(...(task ? [this.stream(task.name).host] : []));
   }
-  async control(action) {
+  async control(action, sequence) {
     const name = this.selected, task = this.tasks.get(name), epoch = this.epoch;
     if (!this.current || this.controlling || !task || !(task.controls || {})[action]) return;
     const body = {task: name};
+    if (action === "flush" && sequence !== undefined) body.sequence = sequence;
     let submission;
     if (action === "send") {
       body.message = this.el("fleet-message").value;
@@ -236,7 +252,7 @@ class FleetController {
       }
       if (this.selected === name && this.epoch === epoch) {
         this.el("fleet-control-status").textContent = action === "stop" ? this.label("stopped") :
-          submission ? messageSubmissionText(submission) : this.label("launcher_pending");
+          submission ? messageSubmissionText(submission) : this.label(result.status === "resuming" ? "queue_resuming" : "launcher_pending");
         if (action === "send") this.el("fleet-message").value = "";
       }
       await this.refresh();

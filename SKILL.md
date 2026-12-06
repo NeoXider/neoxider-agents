@@ -152,9 +152,8 @@ See [Swarm memory and routing](docs/SWARM.md) for the CLI and storage details.
       - So: **Devin first for text work that needs depth or performance** (audits, solvers, code, reviews);
         **Junie for bulk, frequent and simple work, including screenshot checks** (cost 0); neither for driving a
         game. Re-measure when either CLI or model changes.
-    - Junie: no `send --now` mid-turn. Interrupting Junie loses the unfinished turn (it re-reads its session index
-      to find the task); queue follow-ups with plain `send` (delivered after the turn, context kept) or put the
-      correction in the brief.
+    - Junie accepts follow-ups into its durable inbox during a turn and delivers them after that
+      turn finishes. Its headless CLI cannot accept a second prompt into the active turn.
     - Failures land in `status`/`result` as the provider's own message (no model, quota, wrong `-m`); read it before
       a retry, and move the task to the other of the two instead of repeating the same refusal.
   - **Ordinary engineering goes to Codex** (gpt-6.2-sol high): features, fixes, merges and conflicts, releases,
@@ -541,7 +540,8 @@ Get-Content -Raw prompt.txt | & $SK -            # stdin; Unicode and long text
 & $SK test-api --base-url http://127.0.0.1:8080 --goal "check /health, then POST+GET /item" --out r.json
                                                      # thin wrapper on `run`: agent exercises a local
                                                      # HTTP API via its own curl/shell, returns strict JSON
-& $SK send NAME [--now] [-C dir] (TEXT | --prompt-file F)  # queue while running; resume otherwise
+& $SK send NAME [--queue | --now] [-C dir] (TEXT | --prompt-file F) # resume immediately when supported
+& $SK send NAME --flush --now [--sequence N]            # send all pending messages or just #N
 & $SK reply NAME [--now] [-C dir] (TEXT | --prompt-file F) # identical alias; session/dir from meta
 & $SK send --flush NAME                          # deliver an undelivered inbox after wrapper failure
 & $SK stop NAME... | --all-mine                  # stop the process tree; preserve session and files
@@ -697,30 +697,30 @@ the wrapper a similar control surface: inspect work, steer a live task, interrup
 its saved context. Start resume commands and `wait` through your harness's tracked background
 mechanism when they can run for a long time; a running-task `send` returns immediately.
 
-`send NAME "message"` on a running task prints `queued (#N)` and atomically saves a message in
-`$AGENT_CLI_LOGS/NAME.inbox/`. The owning wrapper drains messages in sequence order after the
-current turn, combines them into one numbered follow-up, resumes the same session and checks
-again before marking the task finished. `AGENT_INBOX_MAX_TURNS` bounds drain rounds (default 32);
-reaching the limit leaves the task `waiting` with its inbox retained for `send --flush NAME`.
-Delivery is durable and at least once: a crash after provider execution but before inbox
-acknowledgement may replay the batch. Inspect partial edits before recovery.
-`wait NAME` includes the drain rather than returning between turns.
-On a settled task, `send` resumes immediately. `reply` is the identical compatibility alias;
-`reply NAME --prompt-file F` reads the file as the message.
+`send NAME "message"` persists the message in `$AGENT_CLI_LOGS/NAME.inbox/`. For a supported
+Python-owned task with a saved session, the default interrupts the active turn and schedules
+a follow-up in the same session. `send --queue` waits for the current turn to finish.
+`send --if-running` queues only into a live task and returns 3 for a settled task.
+Junie and Gemini drain after the active turn finishes to preserve it. Tasks still starting
+and legacy-owned tasks also queue. Gemini continuation uses its saved session UUID.
+`reply` is an alias, and `--prompt-file F` reads the file as the message.
+
+The owner groups pending messages in sequence order, resumes the same session and checks
+again before marking the task finished. `AGENT_INBOX_MAX_TURNS` bounds drain rounds (default 32).
+At the limit the task waits with its inbox. `send NAME --flush --now` schedules pending
+messages immediately where interruption is supported, or resumes a settled task.
+Add `--sequence N` to deliver an existing message first by inbox number while retaining its
+UUID and leaving the other messages queued. Fleet offers both controls in the task's receipts.
+`wait NAME` includes the drain.
 
 For Python-owned tasks, `send -m MODEL -f EFFORT` applies the supplied options to the
 turn that delivers the message. Within a batch, the latest explicit value for each
 option in inbox order wins. `status` shows the model and effort selected for that turn.
 
-Prefer a queued `send` when the current work can finish. Use `send NAME --now "message"` only
-when it must change immediately. The Python owner stops the current process tree, keeps the
-session and resumes with the new message, pending inbox messages and any batch interrupted
-by this request. The CLI reports `resuming (#N)` after the owner schedules that turn.
-If the owner cannot confirm within five seconds, the CLI returns an error and identifies
-the durable inbox message. Check its receipt for delivery.
-An interrupted tool may have applied partial
-edits; tell the agent to inspect them before continuing. Stop uses process-tree termination:
-it cannot undo writes, guarantee graceful native cancellation or guarantee a tool finished cleanly.
+Explicit `send NAME --now "message"` requires an interruptible Python owner with a saved
+session. The CLI reports `resuming (#N)` after the owner schedules the new turn. Check the
+receipt for delivery. The owner stops the current process tree and replays its interrupted
+inbox batch with the follow-up. An interrupted tool can leave partial edits.
 
 `stop NAME...` is idempotent and sets `⏹ stopped` with reason `stopped by orchestrator`, keeping
 the session ID, retained answer/digest, inbox and any opt-in `PROGRESS.<task>.md`. `stop --all-mine` uses the same ownership as
@@ -780,7 +780,7 @@ track one `wait` for the wave. `wait --timeout SECONDS` returns 2 when its deadl
 | Action | Native task contract | neoxider contract |
 |---|---|---|
 | Start / resume | Tracked job completes with its answer | `run`, `reply` and `send` block; track the invocation in your harness |
-| Follow-up | Deliver to the same worker | `send NAME TEXT` queues ordered messages and drains before completion |
+| Follow-up | Deliver to the same worker | `send NAME TEXT` resumes immediately where supported. `--queue` waits for the turn boundary. |
 | Interrupt | Completion reaches the launcher | `stop NAME` stops the tree and the owner prints `■ STOPPED`; owner and tracked `wait` exit 130 |
 | Change direction | Keep the worker identity | `send NAME --now TEXT` interrupts and resumes inside the existing wrapper |
 | Launcher cancelled | No abandoned worker | Job Object / process group kills descendants; recovery reports `launcher stopped` |
@@ -878,7 +878,7 @@ until restarted by the new core.
 
 | Variable | Default | What it does |
 |---|---|---|
-| `AGENT_TIMEOUT_SEC` | `0` (off) | Optional wall-clock deadline for ONE step (`run`/`reply`/`send` turn). Off by default since 2026-12-03 (owner's rule): active hands-on turns were killed at the old 30-min default; `AGENT_SILENCE_SEC` still ends a hung step. When set, expiry kills the whole process tree, appends `!! TIMEOUT: step exceeded AGENT_TIMEOUT_SEC=<N>s and was killed` and ends the task as `state=error exit=124` ("step watchdog timeout"). |
+| `AGENT_TIMEOUT_SEC` | `0` (off) | Optional wall-clock deadline for one step (`run`/`reply`/`send` turn). When set, expiry kills the whole process tree, appends `!! TIMEOUT: step exceeded AGENT_TIMEOUT_SEC=<N>s and was killed` and ends the task as `state=error exit=124`. |
 | `AGENT_RETRIES` | `2` | Additional provider attempts after a transient failure. Set `0` when an outer caller (such as the API bridge) owns retries. Attempts stop when retrying could repeat autonomous side effects. |
 | `AGENT_RETRY_DELAY` | `8` | Seconds between safe transient retries. |
 | `AGENT_TRANSPORT_RETRIES` | `5` (`0` when `AGENT_RETRIES=0`) | Automatic retries of a turn the provider ended on a NETWORK fault (`provider.transport`, DNS `ENOTFOUND`, `ECONNRESET`, `ETIMEDOUT`, `fetch failed`...), for every engine, also when the turn carried queued messages (a `restart` or `send`). Each retry continues the same session; backoff 15s/30s/60s/120s. A turn that worked longer than `AGENT_TRANSPORT_RESET_SEC` before the fault starts a fresh budget, so a long task survives many separate blips. Quota, auth, rate-limit and unknown-model errors are never retried this way. When the budget runs out the task ends `state=error` with `gave up after N automatic retries` in the reason, `RETRIES EXHAUSTED` in the log and a desktop notification. |
@@ -886,8 +886,8 @@ until restarted by the new core.
 | `AGENT_NOTIFY_RETRY_EXHAUSTED` | `1` | `0` = no desktop notification when automatic retries run out (the exit code, the `OUTCOME` line and `pending` still report it). |
 | `AGENT_FREE_LIMIT_RETRIES` / `AGENT_FREE_LIMIT_DELAY` | `4` / `300` | The OpenCode free tier's rolling limit (`429 provider.free-limit`, "Free usage limit reached", no reset time) is waited out: the same session is retried after 5, 10, 15 and 20 minutes (`DELAY` x attempt). Only after that the task ends `state=limited` and notifies. Paid quotas with a reset time stay terminal at once. `0` (or `AGENT_RETRIES=0`) switches the wait off. When the error carries the provider's own `retryAfterMs`, it wins: a hint up to `AGENT_FREE_LIMIT_MAX_WAIT` (default `1800` s) is waited exactly (+5 s); a longer one (observed 12.9 h) ends the task `limited` at once with `provider reports reset in N h (~HH:MM local)` in the reason and `limit_resets_at` in its meta - plan the wave around that time instead of relaunching. `probe` switches every lifecycle retry off, so it always ends within `--timeout`. |
 | `AGENT_INBOX_MAX_TURNS` | `32` | Maximum automatic follow-up drain turns; reaching it leaves `waiting` with the inbox intact for manual `send --flush NAME`. |
-| `AGENT_STALE_SEC` | `300` | Silence after which a still-alive task is reported as `running (no output for Nm)` instead of plain `running` — same wording in the CLI and in the GUI. Reporting only; does not end the task. |
-| `AGENT_SILENCE_SEC` | `600` | No-output **watchdog**: if a step produces no NEW log activity for this long, the process tree is killed and the task ends as `state=silent` — distinct from `state=error exit=124` (`AGENT_TIMEOUT_SEC`, "took too long overall"): these record different watchdog triggers, not proven causes. Measured from the last real stream activity (codex/kimi emit throttled heartbeats), not from step start. Healthy work without observable output can still be killed; inspect partial edits before retrying. `0` disables it. |
+| `AGENT_STALE_SEC` | `300` | Reporting threshold for quiet live tasks in the CLI. The GUI shows `running (no output for Nm)` only when the task has a silence watchdog enabled. |
+| `AGENT_SILENCE_SEC` | `0` (off) | Set a positive threshold in seconds, such as `600`, to enable the no-output watchdog. If no new stream activity arrives within that threshold, the watchdog kills the process tree and records `state=silent exit=125`. |
 | `AGENT_CODEX_USER_CONFIG` | unset | `1` = let codex load `~/.codex/config.toml` again. Off by default **on purpose** — see ["Codex: every shell command hangs"](#codex-every-shell-command-hangs-environment-issue) below. |
 | `AGENT_CODEX_MCP` | unset | Re-add specific MCP servers to the isolated codex config: `AGENT_CODEX_MCP="unityMCP=http://127.0.0.1:8040/mcp,other=http://…"` → repeated `-c mcp_servers.<name>.url="<url>"`. |
 | `AGENT_CODEX_SANDBOX` | `danger-full-access` | Sandbox for normal Codex `run`/`reply` tasks. Set `workspace-write` or `read-only` to opt down. `AGENT_CHAT_ONLY=1` always forces `read-only` and ignores this variable. |
@@ -911,7 +911,7 @@ until restarted by the new core.
 Normal provider runs are intentionally full-auto: Codex uses `--sandbox danger-full-access`, Claude
 uses `--dangerously-skip-permissions`, Gemini uses `--yolo`, opencode uses `--auto`, and Kimi uses its
 auto policy. Every task has stdin closed, so an approval question cannot be answered and would hang
-until the watchdog kills the process. Codex's full-access default is also an explicit repository-owner
+until the turn is stopped or an enabled watchdog fires. Codex's full-access default is also an explicit repository-owner
 decision for Windows, where its sandbox helper rejected every attempted write (including
 `patch rejected: writing is blocked by read-only sandbox; rejected by user approval settings`) and
 made agents report changes instead of applying them. Use the two opt-down variables above only where
@@ -1170,8 +1170,8 @@ tasks (paths are normalized, meta writes are locked).
   open one, or toggle all with 💭. Everything shown passes the secret redactor.
 - **Sending.** The box under the chat: Enter sends, Shift+Enter is a new line. Each message gets a
   stable UUID; the outbox shows accepted / delivered / acknowledged from persisted receipts
-  (unknown stays unknown — never resend automatically). "interrupt & send" = `send --now` for a
-  running task. Model / effort pickers (from the model catalog) apply to the next turn
+  (unknown stays unknown — never resend automatically). "Interrupt & send" is on for a
+  running task that supports interruption. Model / effort pickers (from the model catalog) apply to the next turn
   (`send|restart -m -f`); Stop and Resume (`restart`) sit next to them.
 - **Theme.** ◐/☀/☾ in the header: follow the system, light, dark. An **"API" tab** starts/stops
 `openai-server` bridges from the browser — pick provider+model+port (default opencode/big-pickle),
@@ -1201,12 +1201,12 @@ CLI is one new directory, zero edits to `agent.sh`/`gui.py`. Implementation deta
 **Task state.** After every step the wrapper sets in `.meta`:
 `state` (`running`/`done`/`waiting`/`error`/`limited`/`silent`/`stopped`), the `exit` code, `files` (how many
 files recorded by change tracking), process identity fields, `started`, `reason` (human-readable —
-see below), and `timeout`/`silence` (set only when the matching watchdog killed the task). Icons in
+see below), `silence_sec` (configured silence threshold), and `timeout`/`silence` (set only when the matching watchdog killed the task). Icons in
 `list`/`status`: `▶` running, `▷` running-but-silent, `✔` done, `⏳` waiting, `✖` error, `⚠` stalled,
 `⛔` limited (provider said no), `◌` silent (no-output watchdog fired), `⏹` stopped by orchestrator.
 
-**Working or stuck (liveness) — one truth for CLI and GUI.** Both `agent.sh status`/`list` and the web
-panel use the shared Python owner-liveness classification:
+**Task liveness.** The CLI reports quiet live tasks as `idle`. The GUI shows them as `running`
+when the task's silence watchdog is off.
 
 | Situation | State | Shown as |
 |---|---|---|
@@ -1215,7 +1215,7 @@ panel use the shared Python owner-liveness classification:
 | owner and provider dead, legacy meta still says running (or reconciliation disabled) | `stalled` | `⚠ stalled` |
 | owner alive, activity age within `AGENT_STALE_SEC` | `running` | `▶ running (alive, pid N)` |
 | owner alive, activity age > `AGENT_STALE_SEC` | `idle` | `▷ running (no output for Nm)` |
-| no output for > `AGENT_SILENCE_SEC` — watchdog killed the tree | `silent` | `◌ silent` → read the log, then `reply` or re-run |
+| enabled silence watchdog killed the tree | `silent` | `◌ silent` → read the log, then `reply` or re-run |
 | authoritative provider usage/rate limit or quota evidence | `limited` | `⛔ limited` → `reason=` shows the provider's own message verbatim |
 | process exited after the provider dropped the turn for another reason | `error` | `✖ error` → read the log tail, then resume with `reply` (see below) |
 | explicitly stopped by the orchestrator | `stopped` | `⏹ stopped` → `restart NAME` to continue the saved session |
@@ -1233,9 +1233,9 @@ its STOPPED report. Process snapshots are shared within an invocation;
 native Windows enumeration and POSIX process inspection run in Python without `ps`, `kill -0`
 or sleep subprocess polling. Per-task threads handle log output, control files and watchdogs.
 
-**No silent forever-hangs — two watchdogs, two observed triggers.** Every step runs under `AGENT_TIMEOUT_SEC`
-(off by default; set it to cap a turn, "took too long overall") AND `AGENT_SILENCE_SEC` (default 10 min, "produced nothing
-for too long"). Either expiring kills the whole process tree — including the native Windows grandchild
+**Optional watchdogs.** Both `AGENT_TIMEOUT_SEC` and `AGENT_SILENCE_SEC` default to `0`. Set
+`AGENT_TIMEOUT_SEC` to cap a turn or `AGENT_SILENCE_SEC` to cap the time between output events.
+Either expiring kills the whole process tree — including the native Windows grandchild
 (`codex.exe` and whatever it spawned), which plain `timeout`/`kill` leaves orphaned. `AGENT_TIMEOUT_SEC`
 ends the task as `state=error exit=124` with a `!! TIMEOUT` log line; `AGENT_SILENCE_SEC` ends it as the
 **distinct** `state=silent exit=125` with a `!! SILENT` log line — `agent.sh status` names which one
@@ -1410,7 +1410,7 @@ session survived (Claude stream-json; for any engine, `status NAME` shows the sa
   `AGENT_ORCHESTRATOR_ID` (the ownership of `stop --all-mine`); `--dry-run` works without it.
 - An `auth`/`model_unavailable` failure needs a human, and an engine whose recorded usage limit has
   not reset is skipped: a turn resumed into an exhausted 5h/7d window only fails again. `--force`
-  overrides these once the cause is fixed. No session id, or Gemini (no resume): use `restart --fresh`.
+  overrides these once the cause is fixed. Use `restart --fresh` when the session ID is unavailable.
 - `--dry-run` writes nothing (no meta, history or prompt file). A failed launch is reported per task
   (`action=failed` with `error`, exit 3) and the sweep continues.
 
@@ -1588,7 +1588,7 @@ in ~3.5 h (one root-cause class per worker, each with paired before/after measur
   announces an attempt through `N = M`, regardless of the cause. A terminal error or a nonzero process exit
   ends the attempt. If an older install stops a worker this way: `restart NAME "<cause>. Continue
   from NOTES.md; do not redo finished steps; budget: <time>"` resumes the same session.
-- **`send` to a running Codex worker is queued and picked up at its next turn boundary** (minutes, not
+- **`send --queue` to a running Codex worker is picked up at its next turn boundary** (minutes, not
   hours). Use it for "PR X merged - do not push more to that branch", "base moved - merge it before your
   PR", and the go-signal after a shared rebuild.
 - **Give every restart and follow-up an explicit remaining time budget**; workers then close with an

@@ -4156,7 +4156,7 @@ class H(BaseHTTPRequestHandler):
         retry_ok = can_retry or (lambda: True)
         session = _session()
         with _session_lock():
-            supports_resume = bool((PROVIDERS.get(engine) or {}).get("supports_resume"))
+            supports_resume = engine != "gemini" and bool((PROVIDERS.get(engine) or {}).get("supports_resume"))
             prev_name = session["task_name"]
             # Healthy means POSITIVELY finished ("done"/"waiting"), not merely "not errored":
             # after a subprocess timeout the wrapper's meta can stay "running" while an orphaned

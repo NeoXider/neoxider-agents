@@ -140,7 +140,12 @@ def which_native(engine):
         if sibling.is_file():
             return str(sibling)
     unreadable = None
-    for directory in os.environ.get("PATH", "").split(os.pathsep):
+    directories = os.environ.get("PATH", "").split(os.pathsep)
+    # Desktop launches can inherit PATH before per-user CLI installers update it.
+    directories.append(str(Path.home() / ".local" / "bin"))
+    if os.environ.get("APPDATA"):
+        directories.append(str(Path(os.environ["APPDATA"]) / "npm"))
+    for directory in directories:
         if not directory:
             continue
         for suffix in NATIVE_SUFFIXES:
@@ -425,6 +430,7 @@ def _diagnostic_capture(argv, timeout):
 class BaseProvider:
     engine = ""
     supports_resume = True
+    supports_interrupt = True
     retry_limit = 0
 
     def resolve(self, model="", effort=""):

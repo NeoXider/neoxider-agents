@@ -1,6 +1,7 @@
 """CLI parsing and lazy command routing; Python 3.8, stdlib only."""
 import json
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -11,8 +12,8 @@ COMMANDS = {
     "run": "[-e ENGINE] [-m MODEL] [-f EFFORT] [-C DIR] [-t NAME] [--progress] [-v] [--log] [--owns GLOBS] [--strict-owns] [--notify] (TEXT | -p FILE | -)",
     "ask": "[-e ENGINE] [-m MODEL] [-f EFFORT] [-C DIR] [-t NAME] (TEXT | -p FILE | -); prints only the final answer",
     "fan": "[-e ENGINE] [-m MODEL] [-f EFFORT] [-C DIR] [-t BASE] TEXT...",
-    "reply": "NAME [--now | --if-running] [-e ENGINE] [-m MODEL] [-f EFFORT] [-C DIR] (TEXT | --prompt-file F) | --flush NAME",
-    "send": "NAME [--now | --if-running] [-e ENGINE] [-m MODEL] [-f EFFORT] [-C DIR] (TEXT | --prompt-file F) | --flush NAME",
+    "reply": "NAME [--now | --queue | --if-running] [-e ENGINE] [-m MODEL] [-f EFFORT] [-C DIR] (TEXT | --prompt-file F) | --flush NAME [--now [--sequence N]]",
+    "send": "NAME [--now | --queue | --if-running] [-e ENGINE] [-m MODEL] [-f EFFORT] [-C DIR] (TEXT | --prompt-file F) | --flush NAME [--now [--sequence N]]",
     "stop": "NAME|GLOB... | --all-mine", "restart": "NAME [TEXT | --prompt-file F] [--fresh] [-C DIR]",
     "peek": "NAME [-n N] [-f] [--raw]", "watch": "NAME [-n N] [--raw] (follow activity with status)", "log": "[NAME] [-f] [-n N] [-l]",
     "last": "[NAME]", "result": "[NAME] [--json]",
@@ -101,8 +102,9 @@ def parse(command, argv):
         operands.update(COMMON)
         switches.update(SWITCHES)
     if command in ("reply", "send"):
-        switches.update(("--now", "--flush", "--pending-only", "--if-running"))
+        switches.update(("--now", "--queue", "--flush", "--pending-only", "--if-running"))
         operands["--message-id"] = "message_id"
+        operands["--sequence"] = "sequence"
     if command in ("reply", "send", "restart"):
         operands["--reviewed-report-sha"] = "reviewed_report_sha"
         switches.add("--reviewed")
@@ -404,6 +406,14 @@ def dispatch(command, opts, args, store):
                 raise ValueError("--flush needs only NAME")
         elif not text:
             raise ValueError("needs a message text")
+        if (opts.get("--now") and opts.get("--if-running") and not opts.get("--flush")) or (
+                opts.get("--queue") and (opts.get("--now") or opts.get("--if-running"))):
+            raise ValueError("--now, --queue and --if-running are mutually exclusive")
+        if "sequence" in opts:
+            value = opts["sequence"]
+            if not opts.get("--flush") or not opts.get("--now") or not re.fullmatch(r"[1-9][0-9]{0,15}", value):
+                raise ValueError("--sequence needs a positive inbox number and --flush --now")
+            opts["sequence"] = int(value)
         return lifecycle.send(store, ref, text, opts)
     if command in ("run", "ask", "test-api", "fan"):
         from .config import launch_options

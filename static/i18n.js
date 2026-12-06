@@ -18,6 +18,8 @@ const FLEET_I18N = {
   "fleet.owns": "Declared scope", "fleet.overlap": "Possible declaration overlap",
   "fleet.conflict": "Shared cached delta", "fleet.empty": "No tasks in this view",
   "fleet.stop": "Stop", "fleet.resume": "Resume", "fleet.send": "Send message",
+  "fleet.flush_queue": "Send entire queue now", "fleet.flush_message": "Send now",
+  "fleet.queue_resuming": "Follow-up scheduled. Track delivery in the receipts.",
   "fleet.message": "Message", "fleet.receipts": "Persisted message receipts",
   "fleet.accepted": "Accepted", "fleet.delivered": "Delivered",
   "fleet.acknowledged": "Recorded acknowledgment evidence",

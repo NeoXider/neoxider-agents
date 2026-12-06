@@ -67,10 +67,11 @@
 #                               task ends as state=error exit=124 — never a silent forever-hang.
 #                               0 disables the watchdog (use for genuinely long jobs).
 #   AGENT_STALE_SEC=300         after this much silence a still-alive task is REPORTED as
-#                               "running (no output for Nm)" instead of plain running (CLI + GUI).
+#                               "running (no output for Nm)" in the CLI. The GUI shows it only
+#                               when the task has a silence watchdog enabled.
 #                               Reporting only — does not end the task; see AGENT_SILENCE_SEC below
 #                               for the watchdog that does.
-#   AGENT_SILENCE_SEC=600       no-output watchdog: if a step produces no NEW log activity for this
+#   AGENT_SILENCE_SEC=0         opt-in no-output watchdog: if a step produces no NEW log activity for this
 #                               long, the process tree is KILLED, the log gets a "!! SILENT" line and
 #                               the task ends as state=silent (distinct from state=error/exit=124,
 #                               which means "hit AGENT_TIMEOUT_SEC" — "stuck" and "took too long" are
@@ -114,22 +115,15 @@ unset _agent_state_file _agent_chmod_batch
 _secure_state_file() { ( umask 077; : >> "$1" ) && chmod 600 "$1" 2>/dev/null; }
 _secure_state_truncate() { ( umask 077; : > "$1" ) && chmod 600 "$1" 2>/dev/null; }
 
-# Wall-clock deadline for ONE provider step, and the silence threshold after which a still-alive
-# task is reported as "no output for Nm". Both are shared with gui.py (same names, same defaults),
-# so the CLI and the web panel never disagree about what a task is doing.
+# Wall-clock deadline for ONE provider step, and the reporting threshold for quiet live tasks.
 AGENT_TIMEOUT_SEC="${AGENT_TIMEOUT_SEC:-1800}"
 AGENT_STALE_SEC="${AGENT_STALE_SEC:-300}"
 case "$AGENT_TIMEOUT_SEC" in ''|*[!0-9]*) AGENT_TIMEOUT_SEC=1800 ;; esac
 case "$AGENT_STALE_SEC"   in ''|*[!0-9]*) AGENT_STALE_SEC=300   ;; esac
 
-# No-output watchdog (see the header comment above): a step that produces no NEW log activity for
-# this long is KILLED and ends as state=silent, distinct from state=error/exit=124 (AGENT_TIMEOUT_SEC
-# — "took too long overall"). 600s is deliberately well under the 1800s default AGENT_TIMEOUT_SEC, so
-# a truly stuck engine (session id then nothing, ever -- observed live after a codex CLI upgrade)
-# does not sit at state=running for the full half hour, while staying generous enough not to fire on
-# a single long-thinking turn. 0 disables it.
-AGENT_SILENCE_SEC="${AGENT_SILENCE_SEC:-600}"
-case "$AGENT_SILENCE_SEC" in ''|*[!0-9]*) AGENT_SILENCE_SEC=600 ;; esac
+# A positive threshold enables termination as state=silent after that many seconds without output.
+AGENT_SILENCE_SEC="${AGENT_SILENCE_SEC:-0}"
+case "$AGENT_SILENCE_SEC" in ''|*[!0-9]*) AGENT_SILENCE_SEC=0 ;; esac
 
 die() {
     case "${cmd:-}" in send|reply|restart)
@@ -830,7 +824,7 @@ log_idle_sec() {
     echo $(( $(date +%s) - m ))
 }
 
-# eff_state NAME -> the ONE state machine, mirrored verbatim in gui.py's eff_state():
+# eff_state NAME -> CLI liveness classification:
 #   not running        -> whatever meta says (done/waiting/error/…)
 #   running, pid dead  -> stalled   (machine rebooted, process killed)
 #   running, pid alive, silent for > AGENT_STALE_SEC -> idle
@@ -1262,6 +1256,7 @@ provider_dispatch_resume() {
             meta_set_many "$n" model "$P_MODEL${P_EFFORT:+-$P_EFFORT}" resolved_model "$P_MODEL" effort "$P_EFFORT"
         fi
     fi
+    meta_set "$n" silence_sec "$AGENT_SILENCE_SEC"
     _guarded_run_watched "$AGENT_TIMEOUT_SEC" "$log" "$AGENT_SILENCE_SEC" "$fn" "$d" "$session" "$answer" 2>&1 | tee -a "$log" | tail -40
     rc=${PIPESTATUS[0]}   # 124=timeout 125=silent 126=provider failure (see _guarded_run_watched / finish_step)
 }
@@ -1294,7 +1289,7 @@ _do_run_dispatch() {
     local -a initial_meta=(engine "$engine" model "${model:-default}" resolved_model "" effort "" session "" session_log_offset 0
         core_version "" provider_pid "" provider_start "" job_name "" control_event "" generation "" started_epoch ""
         dir "$dir" state running reason "" exit "" pid "$step_pid" pid_start "$(_pid_stamp "$step_pid")" winpid "$(_winpid "$step_pid")"
-        started "$(now)" timeout "" original_prompt "$LOGDIR/$name.original.txt"
+        started "$(now)" timeout "" silence_sec "$AGENT_SILENCE_SEC" original_prompt "$LOGDIR/$name.original.txt"
         original_engine "$engine" original_model "$model" original_effort "$effort_override" original_dir "$dir"
         orchestrator "${AGENT_ORCHESTRATOR_ID:-}" parent "$parent")
     _secure_state_truncate "$LOGDIR/$name.original.txt" || die "cannot store original prompt"
@@ -1474,7 +1469,7 @@ except Exception:
             _claim_task "$name"
             step_pid="$BASHPID"
             session_log_offset="$(wc -c < "$log")"; session_log_offset="${session_log_offset//[[:space:]]/}"
-            meta_set_many "$name" previous_session "$previous_session" session "" session_log_offset "$session_log_offset" engine "$engine" dir "$dir" state running reason "" exit "" pid "$step_pid" pid_start "$(_pid_stamp "$step_pid")" winpid "$(_winpid "$step_pid")"
+            meta_set_many "$name" previous_session "$previous_session" session "" session_log_offset "$session_log_offset" engine "$engine" dir "$dir" state running reason "" exit "" pid "$step_pid" pid_start "$(_pid_stamp "$step_pid")" winpid "$(_winpid "$step_pid")" silence_sec "$AGENT_SILENCE_SEC"
             log="$LOGDIR/$name.log"; export AGENT_ACTIVITY_FILE="$LOGDIR/$name.activity.jsonl"
             hdr run "restart --fresh engine=$engine" PROMPT "$prompt" "$log"
             provider_dispatch_run "$engine" "$model" "$dir" "$prompt" "$name"

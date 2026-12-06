@@ -81,8 +81,8 @@ by default and forwards `--progress`, requesting `PROGRESS.<task>.md` only when 
   contradicted the CLI's ("pid alive = running") on every long task: a codex step buffers its output
   and flushes the log only when it ends, so an honest 10-minute task read as *stalled* in the panel
   while `agent.sh status` called it *running*. The shared machine is: pid dead → `stalled`; pid alive
-  + quiet longer than `AGENT_STALE_SEC` → `idle`, rendered as `running (no output for Nm)` (the exact
-  CLI wording, via `stateLabel()` in `static/util.js`); otherwise `running`. `idle` counts as live
+  + quiet longer than `AGENT_STALE_SEC` → `idle` only when the launcher's recorded
+  `AGENT_SILENCE_SEC` is positive. Other live tasks show `running`. `idle` counts as live
   everywhere (`LIVE_STATES`) — `/api/wait` keeps waiting, the SSE log stream stays open, and
   `agent.sh clean` (including `--purge`) skips it exactly like `running` so a live process's
   `.log`/`.meta` cannot be deleted while it is still writing.

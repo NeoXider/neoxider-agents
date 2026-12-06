@@ -86,8 +86,10 @@ class Provider(BaseProvider):
 
     def prepare_resume(self, session, cwd):
         # The writer wait keeps its own 30-min ceiling: AGENT_TIMEOUT_SEC is unset/0 (no step cap) by default.
-        value = os.environ.get("AGENT_CODEX_WRITER_WAIT_SEC") or os.environ.get("AGENT_TIMEOUT_SEC", "")
-        seconds = int(value) if value.isdigit() and int(value) > 0 else 1800
+        writer_wait = os.environ.get("AGENT_CODEX_WRITER_WAIT_SEC", "")
+        step_timeout = os.environ.get("AGENT_TIMEOUT_SEC", "")
+        step_seconds = int(step_timeout) if step_timeout.isdigit() else 0
+        seconds = int(writer_wait) if writer_wait.isdigit() else (step_seconds or 1800)
         start = time.monotonic()
         sleeper = Event()
         pause = 0.1
@@ -113,15 +115,15 @@ class Provider(BaseProvider):
 
     def doctor(self):
         info = super().doctor()
+        info["limits"] = self._limits()
         if info["available"]:
             info["note"] = ""
             code, login = capture(executable(self.engine) + ["login", "status"])
             if code and not re.search(r"not logged in|logged out|login required", login, re.I):
-                info.update(state="timeout" if code == 124 else "error", login="", limits=None,
+                info.update(state="timeout" if code == 124 else "error", login="",
                             note="Authentication status unknown: CLI probe failed")
                 return info
             info["login"] = login.splitlines()[0] if login else ""
-            info["limits"] = self._limits()
         return info
 
     @staticmethod
@@ -147,7 +149,7 @@ class Provider(BaseProvider):
                 heapq.heappush(recent, row)
             elif row > recent[0]:
                 heapq.heapreplace(recent, row)
-        files = [path for unused, path in sorted(recent)]
+        files = [path for unused, path in sorted(recent, reverse=True)]
 
         def find(value):
             if isinstance(value, dict):
@@ -158,14 +160,17 @@ class Provider(BaseProvider):
                     if found:
                         return found
             return None
-        limits = None
         for path in files:
             if time.monotonic() >= deadline:
                 return None
-            for line in tail(path, 1048576).splitlines():
+            for line in reversed(tail(path, 1048576).splitlines()):
                 if '"rate_limits"' in line:
                     try:
-                        limits = find(json.loads(line)) or limits
+                        limits = find(json.loads(line))
                     except ValueError:
                         continue
-        return limits
+                    if isinstance(limits, dict) and any(
+                            isinstance(limits.get(key), dict) and limits[key].get("used_percent") is not None
+                            for key in ("primary", "secondary")):
+                        return dict(limits, source="latest_session")
+        return None

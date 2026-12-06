@@ -33,6 +33,7 @@ class Provider(BaseProvider):
 
     def doctor(self):
         info = super().doctor()
+        auth = {}
         if info["available"]:
             code, raw = capture(executable(self.engine) + ["auth", "status", "--json"])
             try:
@@ -41,26 +42,69 @@ class Provider(BaseProvider):
             except ValueError:
                 auth = None
             if not isinstance(auth, dict) or not isinstance(auth.get("loggedIn"), bool):
-                info.update(state="timeout" if code == 124 else "error", login="", limits=None,
+                auth = {}
+                info.update(state="timeout" if code == 124 else "error", login="",
                             note="Authentication status unknown: CLI probe did not return valid status")
-                return info
-            info["login"] = "CLI ok" if auth.get("loggedIn") else "not logged in"
-            info["limits"], info["usage"], info["note"] = self._usage(info["version"], auth)
+            else:
+                info["login"] = "CLI ok" if auth["loggedIn"] else "not logged in"
+                info["note"] = ""
+        limits, usage, note = self._usage(info["version"], auth)
+        info.update(limits=limits, usage=usage, note=" ".join(filter(None, (info.get("note"), note))))
         return info
 
     @staticmethod
     def _usage(version, auth):
+        import json
+        import time
+        import urllib.request
+        from neoxider_agents.limits import read_claude
+        from neoxider_agents.transcript import claude_home
+
+        home = claude_home()
+        now = time.time()
+        deadline = float(os.environ.get("AGENT_DIAGNOSTIC_DEADLINE", "inf"))
+        try:
+            creds = json.loads((home / ".credentials.json").read_text(encoding="utf-8"))
+            oauth = creds.get("claudeAiOauth") or {}
+            remaining = deadline - time.monotonic()
+            if auth.get("loggedIn") and oauth.get("accessToken") and (oauth.get("expiresAt") or 0) / 1000 > now + 30 and remaining > 0:
+                request = urllib.request.Request("https://api.anthropic.com/api/oauth/usage", headers={
+                    "Authorization": "Bearer " + oauth["accessToken"], "anthropic-beta": "oauth-2025-04-20",
+                    "User-Agent": "claude-code/" + version.split()[0]})
+                with urllib.request.urlopen(request, timeout=min(5, remaining / 2)) as response:
+                    live = json.load(response)
+                windows = []
+                for key, label, minutes in (("five_hour", "5h", 300), ("seven_day", "7d", 10080)):
+                    data = live.get(key) or {}
+                    percent = data.get("utilization", data.get("used_percentage"))
+                    if percent is not None:
+                        windows.append({"label": label, "used_percent": float(percent), "window_minutes": minutes,
+                                        "resets_at": data.get("resets_at")})
+                if windows:
+                    return {"source": "provider", "plan_type": oauth.get("subscriptionType") or auth.get("subscriptionType") or "?",
+                            "windows": windows}, None, "Current utilization from the provider."
+        except (OSError, ValueError, TypeError, AttributeError):
+            pass
+
+        recorded = read_claude(deadline=min(time.monotonic() + 1.5, deadline))
+        windows = [dict(window, label=key) for key, window in recorded["windows"].items()]
+        if windows:
+            return {"source": "task_logs", "windows": windows}, None, "Last recorded Claude rate-limit event."
+        usage, note = Provider._transcript_usage(home, now)
+        return None, usage, note
+
+    @staticmethod
+    def _transcript_usage(home, now):
         import datetime
         import glob
         import json
-        from pathlib import Path
         import time
-        now = time.time()
+
         deadline = min(time.monotonic() + 1.5, float(os.environ.get("AGENT_DIAGNOSTIC_DEADLINE", "inf")))
         scanned_files = scanned_bytes = 0
         partial = False
         totals = {"5h": [0, 0], "7d": [0, 0]}
-        for name in glob.iglob(str(Path.home() / ".claude/projects/**/*.jsonl"), recursive=True):
+        for name in glob.iglob(str(home / "projects/**/*.jsonl"), recursive=True):
             if time.monotonic() >= deadline or scanned_files >= 1024 or scanned_bytes >= 16 * 1024 * 1024:
                 partial = True
                 break
@@ -105,29 +149,4 @@ class Provider(BaseProvider):
         note = "Local transcript estimate (usage so far, not a provider limit)."
         if partial:
             note += " Partial scan: observed counts only; complete usage unknown."
-        try:
-            import urllib.request
-            creds = json.loads((Path.home() / ".claude/.credentials.json").read_text(encoding="utf-8"))
-            oauth = creds.get("claudeAiOauth") or {}
-            if oauth.get("accessToken") and (oauth.get("expiresAt") or 0) / 1000 > now + 30:
-                request = urllib.request.Request("https://api.anthropic.com/api/oauth/usage", headers={
-                    "Authorization": "Bearer " + oauth["accessToken"], "anthropic-beta": "oauth-2025-04-20",
-                    "User-Agent": "claude-code/" + version.split()[0]})
-                remaining = float(os.environ.get("AGENT_DIAGNOSTIC_DEADLINE", "inf")) - time.monotonic()
-                if remaining <= 0:
-                    return None, usage, note + " Provider usage deadline exceeded."
-                with urllib.request.urlopen(request, timeout=min(5, remaining)) as response:
-                    live = json.load(response)
-                windows = []
-                for key, label, minutes in (("five_hour", "5h", 300), ("seven_day", "7d", 10080)):
-                    data = live.get(key) or {}
-                    percent = data.get("utilization", data.get("used_percentage"))
-                    if percent is not None:
-                        windows.append({"label": label, "used_percent": float(percent), "window_minutes": minutes,
-                                        "resets_at": data.get("resets_at")})
-                if windows:
-                    return {"source": "provider", "plan_type": oauth.get("subscriptionType") or auth.get("subscriptionType") or "?",
-                            "windows": windows}, usage, "Live utilization from Claude's authenticated /api/oauth/usage endpoint."
-        except (OSError, ValueError, TimeoutError):
-            pass
-        return None, usage, note
+        return usage, note

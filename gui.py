@@ -302,13 +302,7 @@ def pid_alive(meta):
         return None
 
 def eff_state(meta, log_mtime, nowt):
-    """THE state machine — mirrored verbatim in agent.sh's eff_state(), so the CLI and this panel
-    can never contradict each other (they used to: the CLI looked only at the pid and said
-    "running", this looked only at the log's mtime and said "stalled", for the same task).
-      running + pid dead            -> stalled
-      running + pid alive + quiet   -> idle  ("running (no output for Nm)") — an honest third state
-      running + pid unknown + quiet -> stalled (the old mtime-only rule, for pre-winpid .meta files)
-    A codex/claude step flushes its log only when it ENDS, so silence alone never means dead."""
+    """Show quiet live tasks as idle only when their launcher enabled the silence watchdog."""
     st = meta.get("state", "?")
     if st != "running":
         return st
@@ -316,7 +310,13 @@ def eff_state(meta, log_mtime, nowt):
     if alive is False:
         return "stalled"
     if log_mtime and (nowt - log_mtime) > STALE_SEC:
-        return "idle" if alive else "stalled"
+        if alive is None:
+            return "stalled"
+        try:
+            if float(meta.get("silence_sec") or 0) > 0:
+                return "idle"
+        except ValueError:
+            pass
     return "running"
 
 # states that mean "this task has not finished yet" (used by /api/wait and the SSE log stream)
@@ -1382,6 +1382,27 @@ def control_task(data, action):
         return 400, {"error": "invalid task name"}
     if not task_exists(task):
         return 404, {"error": "task no longer exists"}
+    if action == "flush":
+        args = ["send", task, "--flush", "--now", "--pending-only"]
+        sequence = data.get("sequence")
+        if sequence is not None:
+            if type(sequence) is not int or not 1 <= sequence <= 2**53 - 1:
+                return 400, {"error": "sequence must be a positive inbox number"}
+            args += ["--sequence", str(sequence)]
+        state, _ = task_state(task)
+        try:
+            if state not in LIVE_STATES:
+                spawn(args)
+                return 200, {"ok": True, "launcher_started": True, "status": "pending"}
+            result = subprocess.run([PYTHON, SK] + args + ["--if-running"], capture_output=True, text=True, cwd=HERE,
+                                    encoding="utf-8", errors="replace", timeout=10,
+                                    **_hidden_windows_kwargs())
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            return 500, {"error": "could not confirm queue flush"}
+        if result.returncode:
+            message = _activity.redact((result.stderr or result.stdout).strip())[:500]
+            return 409, {"error": message or "could not flush the queue"}
+        return 200, {"ok": True, "status": "resuming"}
     if action in ("send", "resume"):
         try:
             choice = continuation_options(data)
@@ -1404,10 +1425,11 @@ def control_task(data, action):
                 raise ValueError("message_id must be a 32-character UUID hex string")
         except (ValueError, UnicodeError):
             return 400, {"error": "invalid message/UUID or message exceeds the 1 MiB UTF-8 body limit"}
-        now, terminal = data.get("now", False), data.get("terminal", False)
-        if not isinstance(now, bool) or not isinstance(terminal, bool) or not isinstance(data.get("progress", False), bool):
+        now, terminal = data.get("now"), data.get("terminal", False)
+        if ("now" in data and not isinstance(now, bool)) or not isinstance(terminal, bool) or not isinstance(data.get("progress", False), bool):
             return 400, {"error": "now and terminal must be booleans"}
-        args = ["send", task] + (["--now"] if now else []) + ["--message-id", identifier] + choice
+        args = ["send", task] + (["--now"] if now is True else ["--queue"] if now is False else [])
+        args += ["--message-id", identifier] + choice
         if data.get("progress"):
             args.append("--progress")
         try:
@@ -1502,7 +1524,10 @@ def _receipt_view(store, name, reference=None):
             items.append({"id": identifier, "sequence": record.get("sequence"), "state": state,
                           "accepted": accepted, "delivered": delivered, "acknowledged": acknowledged,
                           "delivery_status": delivery, "ack_source": source if acknowledged else None})
-        return {"status": "ok", "items": items[-24:], "counts": counts,
+        pending = [item for item in items if item["accepted"] and item["delivery_status"] == "pending"]
+        other = [item for item in items if not item["accepted"] or item["delivery_status"] != "pending"]
+        latest = (list(reversed(pending)) + list(reversed(other)))[:24]
+        return {"status": "ok", "items": list(reversed(latest)), "counts": counts, "pending": len(pending),
                 "omitted": max(0, len(items) - 24)}
     except Exception:
         # Deliberately omit journal contents/errors: those can include messages or secrets.
@@ -1582,6 +1607,9 @@ def fleet_payload(parent=None, group=None, limit=100, engine=None):
                      "conflicts": [], "receipts": _receipt_view(store, name),
                      "reason": _activity.redact(meta.get("reason", ""))[:240],
                      "controls": {"send": True, "stop": state in LIVE_STATES,
+                                  "flush": state not in LIVE_STATES or bool(
+                                      meta.get("core_version") and meta.get("session") and
+                                      PROVIDERS.get(provider, {}).get("supports_interrupt", True)),
                                   "resume": state not in LIVE_STATES},
                      "_paths": set(paths), "_meta": meta})
     comparisons = 0
@@ -2865,7 +2893,7 @@ class H(BaseHTTPRequestHandler):
             if rdir:  # remember the project
                 register_project(rdir)
             self._send(200, json.dumps({"ok": True, "launcher_started": True, "accepted": False, "status": "pending"}))
-        elif u.path in ("/api/task/send", "/api/task/stop", "/api/task/resume"):
+        elif u.path in ("/api/task/send", "/api/task/stop", "/api/task/resume", "/api/task/flush"):
             code, result = control_task(data, u.path.rsplit("/", 1)[1])
             self._send(code, json.dumps(result))
         elif u.path == "/api/reply":

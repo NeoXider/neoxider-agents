@@ -12,8 +12,8 @@ const taskOutbox = new Map(); // task -> [{id, task, preview, at, phase, receipt
 /* Pure: the exact /api/task/send body for one message. `choice` = {now, terminal, model,
    effort}; empty model/effort mean "keep the task's current one". */
 function buildSendRequest(task, text, choice, submission) {
-  const body = {task, message: text, message_id: submission.id,
-    terminal: !!(choice && choice.terminal), now: !!(choice && choice.now)};
+  const body = {task, message: text, message_id: submission.id, terminal: !!(choice && choice.terminal)};
+  if (typeof choice?.now === "boolean") body.now = choice.now;
   if (choice && choice.model) body.model = choice.model;
   if (choice && choice.effort) body.effort = choice.effort;
   return body;
@@ -130,7 +130,7 @@ function syncComposerEffort() {
 /* Called by chat.js when another task is selected, and on every refresh of the selected one. */
 function onComposerTask(task) {
   $("#r-model").value = "";
-  $("#r-now").checked = false;
+  $("#r-now").checked = isLive(task.state) && PROVIDERS[task.engine]?.supports_interrupt !== false;
   fillComposerModels(task);
   renderOutbox(task.name);
 }
@@ -138,9 +138,10 @@ function updateComposer(task) {
   const live = isLive(task.state);
   $("#btn-stop-task").hidden = !live;
   $("#btn-resume-task").hidden = live;
-  $("#r-now-wrap").classList.toggle("disabled", !live);
-  $("#r-now").disabled = !live;
-  if (!live) $("#r-now").checked = false;
+  const interruptible = live && PROVIDERS[task.engine]?.supports_interrupt !== false;
+  $("#r-now-wrap").classList.toggle("disabled", !interruptible);
+  $("#r-now").disabled = !interruptible;
+  if (!interruptible) $("#r-now").checked = false;
   $("#answer").placeholder = t(live ? (($("#r-now").checked) ? "composer.ph_now" : "composer.ph_queue") : "composer.ph_resume");
   $("#btn-reply").textContent = t($("#r-now").checked && live ? "composer.send_now" : "chat.send_message");
 }
@@ -156,7 +157,7 @@ async function sendReply() {
   const task = SEL, liveTask = isLive((CURRENT_TASKS.get(task) || {}).state);
   const submission = beginMessageSubmission(task);
   const entry = recordOutbox(task, submission, text);
-  const choice = {now: liveTask && $("#r-now").checked, terminal: $("#r-term").checked,
+  const choice = {now: liveTask && !$("#r-now").checked ? false : undefined, terminal: $("#r-term").checked,
     model: $("#r-model").value, effort: $("#r-effort").value};
   renderOutbox(task);
   try {

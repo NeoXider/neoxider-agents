@@ -332,7 +332,7 @@ AIprovider за пределами прежнего diagnostic workflow.
 | Action | Native task contract | neoxider contract |
 |---|---|---|
 | Start / resume | Tracked job completes with its answer | `run`, `reply` and `send` block; track the invocation in your harness |
-| Follow-up | Deliver to the same worker | `send NAME TEXT` queues ordered messages and drains before completion |
+| Follow-up | Deliver to the same worker | `send NAME TEXT` resumes immediately where supported. `--queue` waits for the turn boundary. |
 | Interrupt | Completion reaches the launcher | `stop NAME` stops the tree and the owner prints `■ STOPPED`; owner and tracked `wait` exit 130 |
 | Change direction | Keep the worker identity | `send NAME --now TEXT` interrupts and resumes inside the existing wrapper |
 | Launcher cancelled | No abandoned worker | Job Object / process group kills descendants; recovery reports `launcher stopped` |
@@ -433,7 +433,7 @@ Both servers refuse to be careless about it:
 
 ## Features
 
-- **Control a running agent.** `send` queues durable follow-ups, `peek` shows readable activity,
+- **Control a running agent.** `send` persists follow-ups and interrupts the turn where supported. `peek` shows readable activity,
   `stop` interrupts a task by name, and `restart` continues its saved session. `reply` is an
   alias for `send`.
 - **One identity per task.** Metadata, final answers, redacted activity and durable messages
@@ -443,8 +443,9 @@ Both servers refuse to be careless about it:
   machine was turned off) / `stopped` (`⏹`, stopped by the orchestrator) / `limited` (provider
   limit/auth/model failure) / `silent` (no-output watchdog). The GUI shares the owner-liveness
   rule; the CLI additionally checks engine descendants for legacy quiet tasks (see [GUI notes](docs/GUI.md)).
-- **No silent forever-hangs.** A step that produces nothing for `AGENT_SILENCE_SEC` (default 10 min)
-  is killed and ends as `silent` exit 125. A wall-clock deadline per step (`AGENT_TIMEOUT_SEC`) is
+- **Optional watchdogs.** Set `AGENT_SILENCE_SEC=600` to stop a step after 10 minutes without output
+  and record `silent` exit 125. The default is `0` (off), so the GUI shows quiet live tasks as
+  `running`. A wall-clock deadline per step (`AGENT_TIMEOUT_SEC`) is
   off by default so long, active turns run to the end; when set, expiry kills the whole process tree
   — including the native Windows grandchildren a plain `timeout` leaves orphaned — the log gets an
   explicit `!! TIMEOUT …` line and the task ends as `error` exit 124.
@@ -548,12 +549,10 @@ agent.sh restart NAME [TEXT | --prompt-file F] [--fresh]
 agent.sh peek NAME [-n N] [-f] [--raw]
 ```
 
-`send` to a running task returns immediately with `queued (#N)`. Messages are written
-atomically to `AGENT_CLI_LOGS/NAME.inbox/` in sequence order. The owning wrapper combines the
-queued messages into a numbered follow-up turn in the same session after the current turn ends,
-then checks for more messages before finishing. A tracked `wait NAME` returns after that drain
-and prints the final answer. A send to a settled task resumes immediately; `reply` behaves
-identically, including `reply NAME --prompt-file F`.
+`send` writes messages atomically to `AGENT_CLI_LOGS/NAME.inbox/`. By default, an interruptible
+Python-owned task with a saved session starts its follow-up immediately. `send --queue` waits
+for the current turn to finish. Junie and Gemini deliver follow-ups at the turn boundary.
+A tracked `wait NAME` includes the drain. `reply` is an alias and accepts `--prompt-file F`.
 
 Delivery is durable and at least once: a crash after provider execution but before inbox
 acknowledgement can replay the batch. Inspect partial edits before recovery. The drain is bounded
@@ -562,14 +561,14 @@ inbox and requires `send --flush NAME` to continue delivery.
 
 ```bash
 bash agent.sh peek fix-readme -n 25 -f
-bash agent.sh send fix-readme "Add a regression test for the reported case"
+bash agent.sh send fix-readme --queue "Add a regression test for the reported case"
 bash agent.sh send fix-readme --now "Stop the current approach; inspect partial edits and use option B"
 bash agent.sh stop fix-readme
 bash agent.sh restart fix-readme "Keep the existing edits and finish the tests"
 bash agent.sh wait fix-readme
 ```
 
-Use `--now` when the current work must change immediately. The Python owner stops the current
+Explicit `--now` requires an interruptible Python owner with a saved session. The owner stops the current
 process tree and resumes the same session with the pending inbox and any batch interrupted by
 this request. The CLI reports `resuming (#N)` after the owner schedules the follow-up. If
 confirmation times out, the CLI returns an error identifying the saved message. Queued
@@ -592,9 +591,7 @@ they and `pending` report `N undelivered message(s)`; use `send --flush NAME` or
 recover them. `pending` also flags stopped tasks, and `wait` treats `stopped` as settled with
 exit 130 and `WAIT_DONE rc=130`. `clean` protects an undelivered inbox unless `--all` or `--purge` explicitly overrides it.
 
-Resume-capable engines are Claude, Codex, Kimi, OpenCode, Devin, Junie and GLM. Gemini's provider has
-`supports_resume=false`: a running follow-up is refused; after a stop, start fresh with
-`restart --fresh` or `run`. Resume preflight failures preserve the task's previous state, exit
+Gemini resumes by the full UUID stored from its headless stream. Resume preflight failures preserve the task's previous state, exit
 and answer and record `last_send_error` in meta. Options work before or after positionals;
 `--` ends option parsing, unknown flags fail, and `<command> --help` starts no task.
 

@@ -156,14 +156,14 @@ def normalize(info, engine):
     if info.get("state") in ("timeout", "error"):
         return info
     if info.get("available") is None:
-        info.update(state="error", available=None, limits=None, note="diagnostic availability unknown")
+        info.update(state="error", available=None, note="diagnostic availability unknown")
         return info
     info["state"] = ("not_installed" if not info.get("available") else "not_logged_in"
                      if any(word in login for word in ("required", "not logged", "logged out")) else "ok")
     return info
 
 
-def render(results, deep_engines, deep, generated):
+def render(results, deep_engines, deep, generated, refusals):
     lines = ["=== engines (CLI) ==="]
     for row in results:
         engine = row["engine"]
@@ -175,8 +175,7 @@ def render(results, deep_engines, deep, generated):
             lines.append("  %-9s ok   %s" % (engine, row.get("version") or "?"))
             if row.get("login"):
                 lines.append("  %-9s auth %s" % (engine, row["login"]))
-    from .providers import known_limits
-    for engine, row in sorted(known_limits(now=generated).items()):
+    for engine, row in sorted(refusals.items()):
         left = int(row["until"] - generated)
         remaining = "resets in %dd%02dh" % (left // 86400, left % 86400 // 3600) if left >= 86400 else "resets in %dh%02dm" % (left // 3600, left % 3600 // 60)
         lines += ["=== %s usage limit (last reported by a task) ===" % engine,
@@ -184,10 +183,9 @@ def render(results, deep_engines, deep, generated):
                                                    "" if isinstance(row.get("resets_epoch"), (int, float)) else "; reset time not exact"),
                   "  revive    BLOCKED until the reset: resumed %s turns fail again; neoxider revive skips them" % engine]
     for row in results:
-        if row["engine"] not in ("codex", "claude"):
-            continue
         live = windows(row)
-        source = "latest session" if row["engine"] == "codex" else "provider API"
+        source = {"latest_session": "latest session", "task_logs": "recorded task event"}.get(
+            (row.get("limits") or {}).get("source"), "provider API")
         if live:
             lines += ["=== %s rate limits (%s) ===" % (row["engine"], source),
                       "  plan: " + str((row.get("limits") or {}).get("plan_type") or "?")]
@@ -297,7 +295,14 @@ def doctor(store, opts, args, single=False):
                     if row.pop("_doctor_deep", engine == "codex")]
     results = [normalize(row, engine) for row, engine in zip(results, engines)]
     generated = time.time()
-    raw = render(results, deep_engines, opts.get("--deep"), generated)
+    from .providers import known_limits
+    refusals = known_limits(store.root, now=generated)
+    for row in results:
+        refusal = refusals.get(row["engine"])
+        if refusal:
+            row["limit_refusal"] = dict(resets_at=epoch(refusal.get("resets_epoch")),
+                                        reset=refusal.get("resets") or None)
+    raw = render(results, deep_engines, opts.get("--deep"), generated, refusals)
     raw += failed_tasks(store)
     raw += "=== diagnostic budgets: whole %.3fs / provider %.3fs / cleanup <=0.4s per helper ===\n" % (
         _seconds("AGENT_DOCTOR_TIMEOUT_SEC", DOCTOR_SECONDS),

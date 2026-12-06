@@ -381,6 +381,14 @@ class OutputFilter:
                 self._error(event.get("error") or event.get("message"), output)
         elif self.engine in CLAUDE_ENGINES:
             self._claude(event, tag, output)
+        elif self.engine == "gemini":
+            if tag == "init":
+                self._session(event.get("session_id"), output)
+            elif tag == "message" and event.get("role") == "assistant" and isinstance(event.get("content"), str):
+                self._append_answer(event["content"])
+                output.append(event["content"].rstrip("\n") + "\n")
+            elif tag == "result" and event.get("status") == "error":
+                self._error(event.get("error"), output)
         else:
             output.append(line if line.endswith("\n") else line + "\n")
         return output

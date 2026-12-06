@@ -73,8 +73,7 @@ class ToGitBashPathTests(unittest.TestCase):
 
 
 class EffStateTests(unittest.TestCase):
-    """eff_state is the ONE liveness truth, mirrored in agent.sh's eff_state(); these tests pin
-    the contract that used to differ between the two (CLI said running, GUI said stalled)."""
+    """The GUI uses task liveness and the launcher's recorded watchdog setting."""
 
     def setUp(self):
         # default: no pid recorded -> liveness unknown, i.e. the historical mtime-only behaviour
@@ -98,7 +97,10 @@ class EffStateTests(unittest.TestCase):
         gui.pid_alive = lambda meta: True
         nowt = 1_000_000.0
         log_mtime = nowt - (gui.STALE_SEC + 1)
-        self.assertEqual(gui.eff_state({"state": "running"}, log_mtime, nowt), "idle")
+        for silence_sec, expected in (("", "running"), ("0", "running"), ("600", "idle")):
+            with self.subTest(silence_sec=silence_sec):
+                meta = {"state": "running", "silence_sec": silence_sec}
+                self.assertEqual(gui.eff_state(meta, log_mtime, nowt), expected)
 
     def test_running_with_live_pid_and_fresh_log_is_running(self):
         gui.pid_alive = lambda meta: True
@@ -1920,7 +1922,7 @@ class RetainedTaskTests(unittest.TestCase):
     def test_retained_activity_is_the_liveness_clock(self):
         gui.pid_alive = lambda _meta: True
         epoch = gui.time.time() - gui.STALE_SEC - 10
-        self.write(".meta", "state=running\nactivity_epoch=%s\n" % epoch)
+        self.write(".meta", "state=running\nsilence_sec=600\nactivity_epoch=%s\n" % epoch)
         self.assertEqual(gui.task_state("retained")[0], "idle")
         self.assertEqual(gui.list_tasks()[0]["state"], "idle")
 
