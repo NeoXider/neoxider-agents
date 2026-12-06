@@ -255,6 +255,16 @@ def batch_model_effort(store, name, files, provider, model, effort, overrides=No
     return model, effort
 
 
+def immediate_send_blocker(store, name, meta, provider):
+    if not provider.supports_interrupt:
+        return "%s requires the current turn to finish before sending" % provider.engine
+    if not store.session(name, meta):
+        return "session id is not available yet; use send --queue while the current turn starts"
+    if not meta.get("core_version") or store.path(name, ".control").exists():
+        return "send --now requires a Python owner with no other control request pending"
+    return ""
+
+
 def send(store, ref, text, opts):
     name = store.resolve(ref)
     resolved = select_options(store, name, opts)
@@ -285,15 +295,10 @@ def send(store, ref, text, opts):
                 print("[agent.sh] %s running; inbox will drain after turn" % name)
                 return 0
             meta = store.read(name)
-            can_interrupt = (provider.supports_interrupt and meta.get("core_version")
-                             and store.session(name, meta) and not store.path(name, ".control").exists())
-            if explicit_now and not can_interrupt:
-                if not provider.supports_interrupt:
-                    raise ValueError("%s requires the current turn to finish before sending" % provider.engine)
-                if not store.session(name, meta):
-                    raise ValueError("session id is not available yet; use send --queue while the current turn starts")
-                raise ValueError("send --now requires a Python owner with no other control request pending")
-            now = can_interrupt and (explicit_now or not (opts.get("--queue") or opts.get("--if-running")))
+            blocker = immediate_send_blocker(store, name, meta, provider)
+            if explicit_now and blocker:
+                raise ValueError(blocker)
+            now = not blocker and (explicit_now or not (opts.get("--queue") or opts.get("--if-running")))
             preflight(store, name, opts, False)
             if flush:
                 pending, _ = store.batch_locked(name, include_unknown=False, sequence=selected)

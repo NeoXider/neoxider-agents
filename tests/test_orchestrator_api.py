@@ -173,7 +173,7 @@ class OrchestratorApiTests(unittest.TestCase):
         handle = client.spawn("ORIGINAL", engine="fixture", cwd=self.work, name="sdk-queue-1",
                               env=self.blocked_env(self.work))
         self.until(lambda: (self.work / "turn.1.started").exists(), message="first turn")
-        receipt = handle.send("FOLLOW UP TEXT")
+        receipt = handle.send("FOLLOW UP TEXT", now=False)
         self.assertIsInstance(receipt, sdk.SendReceipt)
         self.assertEqual(receipt.task, "sdk-queue-1")
         self.assertTrue(receipt.accepted)
@@ -200,6 +200,19 @@ class OrchestratorApiTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             client.spawn("X", engine="fixture", cwd=self.other, name="sdk-empty-1", env={}).send("   ")
 
+    def test_send_defaults_to_interrupting_a_resumable_live_turn(self):
+        client = self.client()
+        handle = client.spawn("ORIGINAL", engine="fixture", cwd=self.work, name="sdk-send-now-1",
+                              env=self.blocked_env(self.work))
+        self.until(lambda: (self.work / "turn.1.started").exists() and self.store().session(handle.task),
+                   message="saved session")
+        receipt = handle.send("FOLLOW UP NOW")
+        self.assertIn("interrupt requested", receipt.detail)
+        self.assertEqual(handle.wait(timeout=40).state, "done")
+        self.assertFalse((self.work / "turn.1.finished").exists())
+        self.assertIn("FOLLOW UP NOW", (self.work / "turn.2.prompt").read_text(encoding="utf-8"))
+        self.assertTrue(client.receipt(handle, receipt.receipt_id).delivered)
+
     def test_concurrent_sends_and_status_are_thread_safe(self):
         client = self.client()
         handle = client.spawn("ORIGINAL", engine="fixture", cwd=self.work, name="sdk-thread-1",
@@ -209,7 +222,7 @@ class OrchestratorApiTests(unittest.TestCase):
 
         def send(index):
             try:
-                client.send(handle, "MESSAGE %s" % index)
+                client.send(handle, "MESSAGE %s" % index, now=False)
             except BaseException as error:  # pragma: no cover - failure detail only
                 errors.append(repr(error))
 
@@ -1303,7 +1316,7 @@ class OrchestratorApiTests(unittest.TestCase):
         def send(text):
             try:
                 barrier.wait(10)
-                receipts.append(client.send(handle, text))
+                receipts.append(client.send(handle, text, now=False))
             except BaseException as error:  # pragma: no cover - failure detail only
                 errors.append(repr(error))
 

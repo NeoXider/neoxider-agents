@@ -292,7 +292,7 @@ class TaskHandle:
     def stop(self, reason=None):
         return self._client().stop(self, reason=reason)
 
-    def send(self, message, now=False, **kwargs):
+    def send(self, message, now=None, **kwargs):
         return self._client().send(self, message, now=now, **kwargs)
 
     def resume(self, message=None, fresh=False, **kwargs):
@@ -581,11 +581,13 @@ class AgentClient:
         self._emit(TaskEvent(task, "spawned", handle.state, "owner pid %s generation %s" % (child.process.pid, handle.generation), time.time()))
         return handle
 
-    def send(self, ref, message, now=False, timeout=None, message_id=None,
+    def send(self, ref, message, now=None, timeout=None, message_id=None,
              reviewed=False, reviewed_report_sha=None):
         """Accept under the inbox lock before optional transport; never retry with a new ID."""
         if not isinstance(message, str) or not message.strip():
             raise ValueError("send: needs a non-empty message string")
+        if now is not None and type(now) is not bool:
+            raise ValueError("send: now must be a boolean or None")
         self._check_open()
         self._deadline(timeout)
         from .message_receipts import valid_id
@@ -596,7 +598,7 @@ class AgentClient:
         try:
             from .state import Lock
             from .runtime import private_provider, pinned_argv
-            from .lifecycle import reviewed_resume, queued_event, request_interrupt_locked
+            from .lifecycle import immediate_send_blocker, reviewed_resume, queued_event, request_interrupt_locked
             options = {"--reviewed": reviewed, "reviewed_report_sha": reviewed_report_sha}
             reviewed_resume(self.store, name, options)
             with Lock(self.store.path(name, ".inbox")):
@@ -616,15 +618,18 @@ class AgentClient:
                     pinned = pinned_argv(meta, manifest)
                 provider = private_provider(provider, environment, pinned)
                 provider.command(meta.get("resolved_model", ""), meta.get("effort", ""), meta.get("dir", ""))
-                if now and not provider.supports_interrupt:
-                    raise ResumeError("%s requires the current turn to finish before sending" % provider.engine, task=name)
-                if now and (state not in ("running", "idle") or not meta.get("core_version") or not self.store.session(name, meta)):
-                    raise ResumeError("send --now requires a running Python owner and saved session", task=name)
+                live = state in ("running", "idle")
+                blocker = (immediate_send_blocker(self.store, name, meta, provider) if live else
+                           "send now requires a running task")
+                if now is True and blocker:
+                    raise ResumeError(blocker, task=name)
                 acceptance_started = True
                 record = self.store.enqueue_receipt_locked(name, message, identifier)
                 queued_event(self.store, name, record)
-                if now and record["delivery_status"] != "delivered":
+                auto_interrupt = now is None and not (reviewed or reviewed_report_sha)
+                if (now is True or auto_interrupt) and not blocker and record["delivery_status"] == "pending":
                     request_interrupt_locked(self.store, name, meta)
+                    detail = "accepted, interrupt requested"
             # The owner's terminal transition also holds .inbox. If enqueue lost that
             # race, launch a tracked safe drain after durability, never replay unknown attempts.
             current = self._read_owned(name, handle)

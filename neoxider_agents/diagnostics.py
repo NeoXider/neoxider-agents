@@ -187,7 +187,7 @@ def render(results, deep_engines, deep, generated, refusals=None):
                   "  revive    BLOCKED until the reset: resumed %s turns fail again; neoxider revive skips them" % engine]
     for row in results:
         live = windows(row)
-        source = {"latest_session": "latest session", "task_logs": "recorded task event"}.get(
+        source = {"latest_session": "latest session", "task_logs": "recorded task event", "claude_cache": "Claude Code usage cache"}.get(
             (row.get("limits") or {}).get("source"), "provider API")
         if live:
             lines += ["=== %s rate limits (%s) ===" % (row["engine"], source),

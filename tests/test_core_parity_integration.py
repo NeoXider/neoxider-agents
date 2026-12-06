@@ -190,8 +190,8 @@ class CoreIntegrationTests(CoreHarness):
         client, handle = self.spawn('BLOCK')
         self.ready(client, handle)
         identifier = uuid.uuid4().hex
-        receipt = handle.send('UNICODE Привет', message_id=identifier)
-        duplicate = handle.send('UNICODE Привет', message_id=identifier)
+        receipt = handle.send('UNICODE Привет', message_id=identifier, now=False)
+        duplicate = handle.send('UNICODE Привет', message_id=identifier, now=False)
         self.assertEqual((receipt.receipt_id, receipt.sequence), (identifier, duplicate.sequence))
         self.assertTrue(receipt.accepted)
         self.assertFalse(receipt.delivered)
@@ -231,7 +231,7 @@ class CoreIntegrationTests(CoreHarness):
     def test_corrupt_receipt_journal_never_becomes_exit_zero_completion(self):
         client, handle = self.spawn('BLOCK')
         self.ready(client, handle)
-        receipt = handle.send('queued before corruption')
+        receipt = handle.send('queued before corruption', now=False)
         path = client.store.path(handle.task, '.receipts.jsonl')
         with Lock(client.store.path(handle.task, '.inbox')):
             with path.open('ab') as out:

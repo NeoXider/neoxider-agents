@@ -53,6 +53,11 @@
         <option value="errors" data-i18n="tree.state_errors">errors</option>
         <option value="done" data-i18n="tree.state_done">done</option>
       </select>
+      <select id="tree-sort" data-i18n-title="tree.sort_tasks" aria-label="Sort projects and subagents">
+        <option value="activity" data-i18n="tree.sort_activity">Last activity</option>
+        <option value="name" data-i18n="tree.sort_name">Alphabetical</option>
+        <option value="start" data-i18n="tree.sort_start">Start time</option>
+      </select>
     </div>
     <div id="tree" role="tree" aria-label="subagent tree"></div>
   </div>
@@ -70,15 +75,15 @@
       <div class="composer">
         <textarea id="answer" rows="1" data-i18n-placeholder="chat.answer_placeholder" placeholder="message the agent… (Enter to send, Shift+Enter for a new line)" aria-label="message"></textarea>
         <button class="primary" id="btn-reply"><span data-i18n="chat.send_message">Send message</span></button>
+        <button class="danger icon" id="btn-stop-task" type="button" aria-label="Stop" data-i18n-title="chat.stop" hidden><span aria-hidden="true">■</span></button>
       </div>
       <div class="ctools">
-        <label class="chk" id="r-now-wrap" data-i18n-title="composer.now_hint" title="interrupt the current turn and deliver now (send --now)"><input type="checkbox" id="r-now"> <span data-i18n="composer.now">interrupt &amp; send</span></label>
+        <label class="chk" id="r-queue-wrap" data-i18n-title="composer.queue_hint"><input type="checkbox" id="r-queue"> <span data-i18n="composer.queue">Queue</span></label>
         <select id="r-model" aria-label="model for the next turn" data-i18n-title="composer.model_hint" title="model for the next turn"></select>
         <select id="r-effort" aria-label="effort for the next turn" data-i18n-title="composer.effort_hint" title="thinking effort for the next turn"></select>
         <label class="chk"><input type="checkbox" id="r-term"> <span data-i18n="chat.terminal">terminal</span></label>
         <span class="sp"></span>
         <span id="chat-submission" role="status"></span>
-        <button class="danger mini" id="btn-stop-task" hidden data-i18n="chat.stop">Stop</button>
         <button class="mini" id="btn-resume-task" hidden data-i18n="composer.resume">Resume</button>
       </div>
     </div>

@@ -235,7 +235,7 @@ assert.deepEqual(JSON.parse(JSON.stringify(run(`receiptSteps({receipt: null})`))
 
 // end-to-end through sendReply: posts once with the UUID that the outbox shows
 (async () => {
-  run(`SEL = "orch"; CURRENT_TASKS = new Map([["orch", __task]]); $("#answer").value = "ship it"; $("#r-now").checked = true; $("#r-model").value = "opus"; $("#r-effort").value = "";`);
+  run(`SEL = "orch"; CURRENT_TASKS = new Map([["orch", __task]]); $("#answer").value = "ship it"; $("#r-queue").checked = false; $("#r-model").value = "opus"; $("#r-effort").value = "";`);
   await run("sendReply()");
   assert.equal(posted.length, 1);
   const [url, sent] = posted[0];

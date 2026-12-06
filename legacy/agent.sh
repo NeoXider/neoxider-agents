@@ -21,7 +21,7 @@
 #                      exercise a local HTTP API via its own shell/curl and report a
 #                      structured JSON result (thin wrapper on `run`, tagged kind=api-test)
 #   agent.sh reply  [-e engine] [-C dir] [name|session_id] "answer"      — continue a task/session
-#   agent.sh send NAME [--now] [-C dir] (TEXT | --prompt-file F)       — queue/resume a follow-up (reply is an alias)
+#   agent.sh send NAME [--now | --queue] [-C dir] (TEXT | --prompt-file F) — send a follow-up (reply is an alias)
 #   agent.sh send --flush NAME                                       — deliver an orphaned durable inbox
 #   agent.sh stop NAME... | --all-mine                               — stop owned trees; keep sessions and inboxes
 #   agent.sh restart NAME [TEXT | --prompt-file F] [--fresh]          — resume interrupted work; --fresh replays original prompt
@@ -400,7 +400,7 @@ parent="${AGENT_PARENT:-}"   # parent task name (for the tree); can be set via e
 task_kind=""; base_url=""; test_goal=""; out_file=""   # test-api only (see that subcommand)
 
 parse_opts() {
-    REST=(); send_now=0; send_flush=0; restart_fresh=0
+    REST=(); send_now=auto; send_flush=0; restart_fresh=0
     while [ $# -gt 0 ]; do
         case "$1" in
             -e|-m|-f|-C|-t|-P|--base-url|--goal|--out|--prompt-file)
@@ -423,6 +423,7 @@ parse_opts() {
             --no-progress) progress=0; shift ;;      # opt out of the PROGRESS.md checkpoint
             --no-terse|--verbose) terse=0; shift ;;  # opt out of the concision directive
             --now) case "$cmd" in send|reply) send_now=1 ;; *) command_help "$cmd" >&2; die "$cmd: unknown option '$1'" ;; esac; shift ;;
+            --queue) case "$cmd" in send|reply) send_now=0 ;; *) command_help "$cmd" >&2; die "$cmd: unknown option '$1'" ;; esac; shift ;;
             --flush) case "$cmd" in send|reply) send_flush=1 ;; *) command_help "$cmd" >&2; die "$cmd: unknown option '$1'" ;; esac; shift ;;
             --fresh) [ "$cmd" = restart ] || die "$cmd: unknown option '$1'"; restart_fresh=1; shift ;;
             --) shift; REST+=("$@"); break ;;

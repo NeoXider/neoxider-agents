@@ -198,7 +198,10 @@ class FleetController {
       }
     }
     this.el("fleet-controls").replaceChildren(...controls);
-    this.el("fleet-send").disabled = !task || !this.current || this.controlling || !(task.controls || {}).send;
+    const sendButton = this.el("fleet-send");
+    const live = task?.state === "running" || task?.state === "idle";
+    sendButton.textContent = this.label(live && !task.controls?.flush ? "send_after_turn" : "send_now");
+    sendButton.disabled = !task || !this.current || this.controlling || !task.controls?.send;
     this.el("fleet-message").disabled = !task || !this.current;
     const receipt = task && task.receipts;
     const receiptNodes = [];
@@ -213,9 +216,23 @@ class FleetController {
         receiptNodes.push(flush);
       }
       for (const item of receipt.items || []) {
-        const row = this.node("p", `${item.id} · ${item.state} · ${this.label("accepted")}: ${item.accepted} · ${this.label("delivered")}: ${item.delivered} · ${this.label("acknowledged")}: ${item.acknowledged} · ${item.delivery_status}`, "mono");
+        const row = this.node("div", undefined, "fleetreceipt");
+        const id = this.node("span", item.id.slice(0, 8), "fleetreceipt-id mono");
+        id.title = item.id;
+        row.appendChild(id);
+        const statuses = this.node("div", undefined, "fleetreceipt-statuses");
+        for (const state of ["accepted", "delivered", "acknowledged"]) {
+          const label = this.label("receipt_" + state);
+          const status = this.node("span", label, item[state] ? "is-confirmed" : "");
+          status.title = label + " · " + this.label(item[state] ? "receipt_yes" : "receipt_no");
+          status.setAttribute("role", "img");
+          status.setAttribute("aria-label", status.title);
+          statuses.appendChild(status);
+        }
+        row.appendChild(statuses);
         if (item.accepted && item.delivery_status === "pending") {
-          const send = this.node("button", this.label("flush_message") + " #" + item.sequence);
+          const send = this.node("button", this.label("flush_message"), "mini");
+          send.title = this.label(task.controls?.flush ? "flush_message" : "send_after_turn") + " #" + item.sequence;
           send.disabled = !this.current || this.controlling || !task.controls?.flush;
           send.addEventListener("click", () => this.control("flush", item.sequence));
           row.appendChild(send);

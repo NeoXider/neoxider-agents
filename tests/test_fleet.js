@@ -20,6 +20,7 @@ class Node {
   appendChild(node) { node.parent = this; this.children.push(node); return node; }
   replaceChildren(...nodes) { this.children = []; this._text = ""; nodes.forEach(node => this.appendChild(node)); }
   remove() { this.parent.children = this.parent.children.filter(node => node !== this); }
+  setAttribute(name, value) { this[name] = value; }
   addEventListener(name, callback) { this.listeners[name] = callback; }
 }
 
@@ -76,7 +77,7 @@ async function run(name, test) { await test(); console.log("PASS: " + name); }
     row.receipts.items[0].sequence = 2;
     ctl.renderDetail();
     const [, flush, receipt] = fields["fleet-receipts"].children;
-    await receipt.children[0].listeners.click();
+    await receipt.children.at(-1).listeners.click();
     await flush.listeners.click();
     assert.deepEqual(calls, [
       ["/api/task/flush", {task: "one", sequence: 2}],
@@ -103,7 +104,11 @@ async function run(name, test) { await test(); console.log("PASS: " + name); }
     assert.equal(calls[0].body.task, "one");
     assert.match(ctl.stream("one").host.textContent, /<img src=x onerror=evil\(\)>/);
     assert.equal(ctl.stream("one").cursor.seq, 2);
-    assert.match(ctl.el("fleet-receipts").textContent, /acknowledged: false/);
+    const receipt = ctl.el("fleet-receipts").children[1];
+    assert.equal(receipt.children[0].textContent, "aaaaaaaa");
+    const [, statuses] = receipt.children;
+    assert.equal(statuses.children[0].className, "is-confirmed");
+    assert.match(statuses.children[2].title, /receipt_acknowledged.*receipt_no/);
   });
   await run("failed ack retries persisted cursor without duplicate rows; reconnect uses confirmed cursor", async () => {
     let reads = 0, acks = 0;

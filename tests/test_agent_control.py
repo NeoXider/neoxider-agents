@@ -146,7 +146,7 @@ class ControlRegressions(unittest.TestCase):
     def test_running_send_is_queued(self):
         job = self.start()
         started = time.monotonic()
-        output = self.ok("send", "task", "FOLLOW UP")
+        output = self.ok("send", "task", "--queue", "FOLLOW UP")
         self.assertIn("queued (#1)", output)
         self.assertLess(time.monotonic() - started, 30)
         self.assertIsNone(job.poll())
@@ -163,7 +163,7 @@ class ControlRegressions(unittest.TestCase):
         prompt_files = [self.base / f"sender-{index}.txt" for index in range(2)]
         for path, text in zip(prompt_files, texts):
             path.write_text(text, encoding="utf-8")
-        senders = [subprocess.Popen([BASH, (ROOT / "legacy/agent.sh").as_posix(), "send", "task", "--prompt-file", path.as_posix()],
+        senders = [subprocess.Popen([BASH, (ROOT / "legacy/agent.sh").as_posix(), "send", "task", "--queue", "--prompt-file", path.as_posix()],
                                   env=sender_env, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                   text=True, encoding="utf-8", errors="replace", **hidden_kwargs()) for path in prompt_files]
         for sender in senders:
@@ -197,11 +197,11 @@ class ControlRegressions(unittest.TestCase):
 
     def test_mid_drain_message_and_wait_finish_only_after_final_delivery(self):
         job = self.start(blocked="1 2")
-        self.ok("send", "task", "FIRST FOLLOWUP")
+        self.ok("send", "task", "--queue", "FIRST FOLLOWUP")
         self.release(1)
         self.until(lambda: (self.work / "turn.2.started").exists(), job)
         self.assertEqual(self.meta()["state"], "running")
-        self.assertIn("queued (#2)", self.ok("send", "task", "DURING DRAIN"))
+        self.assertIn("queued (#2)", self.ok("send", "task", "--queue", "DURING DRAIN"))
         waiter = subprocess.Popen([BASH, (ROOT / "legacy/agent.sh").as_posix(), "wait", "task", "--poll", "1"],
                                   env=self.env, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                   text=True, encoding="utf-8", errors="replace", **hidden_kwargs())
@@ -217,11 +217,11 @@ class ControlRegressions(unittest.TestCase):
         self.assertEqual((self.work / "turn.3.prompt").read_text(), "Message #2:\nDURING DRAIN")
         self.assertEqual(self.meta()["state"], "done")
 
-    def test_send_now_interrupts_and_preserves_session_and_queued_messages(self):
+    def test_send_defaults_to_interrupting_and_preserves_session_and_queued_messages(self):
         job = self.start()
-        self.ok("send", "task", "EARLIER QUEUE")
+        self.ok("send", "task", "--queue", "EARLIER QUEUE")
         sid = (self.work / "turn.1.session").read_text()
-        output = self.interrupt_and_reap(job, "send", "task", "--now", "INTERRUPT")
+        output = self.interrupt_and_reap(job, "send", "task", "INTERRUPT")
         self.assertIn("queued (#2)", output)
         self.assertFalse((self.work / "turn.1.finished").exists())
         self.assertEqual(self.meta()["session"], sid)
@@ -231,7 +231,7 @@ class ControlRegressions(unittest.TestCase):
 
     def test_stop_is_idempotent_and_preserves_session_logs_inbox_and_progress(self):
         job = self.start()
-        self.ok("send", "task", "KEEP QUEUE")
+        self.ok("send", "task", "--queue", "KEEP QUEUE")
         sid = (self.work / "turn.1.session").read_text()
         progress = self.work / "PROGRESS.task.md"
         progress.write_text("partial progress")
@@ -350,7 +350,7 @@ class ControlRegressions(unittest.TestCase):
         self.ok("run", "-e", "fixture", "-m", "model-original", "-f", "low", "-C", self.work.as_posix(),
                 "-t", "task", "--no-progress", "--no-terse", "ORIGINAL PROMPT")
         old = self.meta()["session"]
-        self.ok("send", "task", "LATER INSTRUCTION")
+        self.ok("send", "task", "--queue", "LATER INSTRUCTION")
         self.ok("restart", "task", "--fresh")
         self.assertEqual((self.work / "turn.3.prompt").read_text(), "ORIGINAL PROMPT")
         current = self.meta()
@@ -416,7 +416,7 @@ class ControlRegressions(unittest.TestCase):
 
     def test_failed_drain_keeps_durable_inbox_for_retry(self):
         job = self.start()
-        self.ok("send", "task", "RECOVERABLE")
+        self.ok("send", "task", "--queue", "RECOVERABLE")
         (self.work / "fail-turn-2").touch()
         self.release(1)
         output = job.communicate(timeout=120)[0]
@@ -448,10 +448,10 @@ class ControlRegressions(unittest.TestCase):
     def test_bounded_drain_retains_remaining_messages_for_flush(self):
         self.env["AGENT_INBOX_MAX_TURNS"] = "1"
         job = self.start(blocked="1 2")
-        self.ok("send", "task", "FIRST")
+        self.ok("send", "task", "--queue", "FIRST")
         self.release(1)
         self.until(lambda: (self.work / "turn.2.started").exists(), job)
-        self.ok("send", "task", "SECOND")
+        self.ok("send", "task", "--queue", "SECOND")
         self.release(2)
         self.finish(job)
         self.assertEqual(self.meta()["state"], "waiting")

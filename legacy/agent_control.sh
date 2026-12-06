@@ -5,7 +5,7 @@ command_help() {
     case "$1" in
         run) usage='run [-e ENGINE] [-m MODEL] [-f EFFORT] [-C DIR] [-t NAME] [--no-progress] [--no-terse] (TEXT | --prompt-file F)' ;;
         fan) usage='fan [-e ENGINE] [-m MODEL] [-f EFFORT] [-C DIR] [-t BASE] TEXT...' ;;
-        send|reply) usage="$1 NAME [--now] [-e ENGINE] [-m MODEL] [-f EFFORT] [-C DIR] (TEXT | --prompt-file F)\n       agent.sh $1 --flush NAME" ;;
+        send|reply) usage="$1 NAME [--now | --queue] [-e ENGINE] [-m MODEL] [-f EFFORT] [-C DIR] (TEXT | --prompt-file F)\n       agent.sh $1 --flush NAME" ;;
         stop) usage='stop NAME... | --all-mine' ;;
         restart) usage='restart NAME [TEXT | --prompt-file F] [--fresh] [-C DIR]' ;;
         peek) usage='peek NAME [-n N] [-f] [--raw]' ;;
@@ -37,7 +37,7 @@ _validate_cli_args() {
             operands=' -e -m -f -C -t -P --prompt-file '
             case "$cmd" in
                 test-api) allowed+=' --base-url --goal --out '; operands+=' --base-url --goal --out ' ;;
-                send|reply) allowed+=' --now --flush ' ;;
+                send|reply) allowed+=' --now --queue --flush ' ;;
                 restart) allowed+=' --fresh ' ;;
             esac ;;
         log) allowed=' -f -n -l '; operands=' -n ' ;;
@@ -259,10 +259,16 @@ _finish_with_inbox() {
 
 _stop_task() {
     local n="$1" lock="$LOGDIR/$1.inbox" st pid sid expected actual cmdline
+    local send_owner="${2:-}" send_stamp="${3:-}"
     require_task_name "$n"
     [ -f "$(meta_file "$n")" ] || die "stop: no such task '$n'"
     _meta_lock "$lock"
     st="$(eff_state "$n")"; pid="$(meta_get "$n" pid)"
+    if [ -n "$send_owner" ] && { [ "$pid" != "$send_owner" ] ||
+        [ "$(meta_get "$n" pid_start)" != "$send_stamp" ] || { [ "$st" != running ] && [ "$st" != idle ]; }; }; then
+        _meta_unlock "$lock"
+        return 3
+    fi
     case "$st" in
         running|idle|stalled)
             if [ -n "$pid" ] && is_alive "$pid"; then
@@ -293,7 +299,7 @@ _task_is_mine() {
 _control_send() {
     _resolve_control_task "$ref"
     _can_resume "$engine" || _send_error "engine '$engine' cannot resume (supports_resume=false); start fresh"
-    local lock="$LOGDIR/$tname.inbox" st
+    local lock="$LOGDIR/$tname.inbox" st sid send_owner send_stamp
     [ -d "$dir" ] || _send_error "working directory does not exist: $dir"
     prompt_fits_engine "$engine" "$answer" || _send_error "prompt cannot be carried by engine '$engine'"
     _meta_lock "$lock"
@@ -303,15 +309,18 @@ _control_send() {
             if [ "$send_flush" = 1 ]; then
                 _meta_unlock "$lock"; echo "[agent.sh] $tname running; inbox will drain after turn"; return 0
             fi
-            if [ "$send_now" = 1 ] && [ -z "$(resolve_session "$tname")" ]; then
+            sid="$(resolve_session "$tname")"
+            if [ "$send_now" = 1 ] && [ -z "$sid" ]; then
                 _meta_unlock "$lock"
-                _send_error "session id is not available yet; use send without --now to queue while the current turn starts"
+                _send_error "session id is not available yet; use send --queue while the current turn starts"
             fi
+            send_owner="$(meta_get "$tname" pid)"
+            send_stamp="$(meta_get "$tname" pid_start)"
             _inbox_append_locked "$tname" "$answer" || { _meta_unlock "$lock"; _send_error "cannot publish inbox message"; }
             _meta_unlock "$lock"
             echo "[agent.sh] queued (#$QUEUED_SEQUENCE) task=$tname"
-            [ "$send_now" = 1 ] || return 0
-            _stop_task "$tname"
+            [ -n "$sid" ] && [ -n "$send_owner" ] && [ "$send_now" != 0 ] || return 0
+            _stop_task "$tname" "$send_owner" "$send_stamp" || return 0
             send_flush=1 ;;
         *) _meta_unlock "$lock" ;;
     esac

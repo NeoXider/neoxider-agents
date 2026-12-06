@@ -1,8 +1,43 @@
 """Claude Code command policy and alias resolution."""
+import json
+import math
 import os
 import re
 import shlex
 from neoxider_agents.providers import BaseProvider, capture, executable
+
+
+def _usage_windows(usage):
+    windows = []
+    for key, label, minutes in (("five_hour", "5h", 300), ("seven_day", "7d", 10080)):
+        window = usage.get(key)
+        if not isinstance(window, dict):
+            continue
+        percent = window.get("utilization")
+        if percent is None:
+            percent = window.get("used_percentage")
+        if type(percent) in (float, int) and 0 <= percent <= 100:
+            windows.append({"label": label, "used_percent": percent, "window_minutes": minutes,
+                            "resets_at": window.get("resets_at")})
+    return windows
+
+
+def _cached_usage(home):
+    config = (home if os.environ.get("CLAUDE_CONFIG_DIR") else home.parent) / ".claude.json"
+    try:
+        with config.open(encoding="utf-8-sig") as file:
+            data = json.loads(file.read(4 * 1024 * 1024 + 1))
+        account = (data.get("oauthAccount") or {}).get("accountUuid")
+        cache = data.get("cachedUsageUtilization") or {}
+        if not account or account != cache.get("accountUuid"):
+            return None
+        fetched = cache.get("fetchedAtMs")
+        if type(fetched) not in (int, float) or not math.isfinite(fetched) or fetched <= 0:
+            return None
+        windows = _usage_windows(cache.get("utilization") or {})
+        return {"source": "claude_cache", "fetched_at": fetched / 1000, "windows": windows} if windows else None
+    except (OSError, ValueError, TypeError, AttributeError, OverflowError):
+        return None
 
 
 class Provider(BaseProvider):
@@ -37,7 +72,6 @@ class Provider(BaseProvider):
         if info["available"]:
             code, raw = capture(executable(self.engine) + ["auth", "status", "--json"])
             try:
-                import json
                 auth = json.loads(raw)
             except ValueError:
                 auth = None
@@ -54,7 +88,6 @@ class Provider(BaseProvider):
 
     @staticmethod
     def _usage(version, auth):
-        import json
         import time
         import urllib.request
         from neoxider_agents.limits import read_claude
@@ -73,23 +106,22 @@ class Provider(BaseProvider):
                     "User-Agent": "claude-code/" + version.split()[0]})
                 with urllib.request.urlopen(request, timeout=min(5, remaining / 2)) as response:
                     live = json.load(response)
-                windows = []
-                for key, label, minutes in (("five_hour", "5h", 300), ("seven_day", "7d", 10080)):
-                    data = live.get(key) or {}
-                    percent = data.get("utilization", data.get("used_percentage"))
-                    if percent is not None:
-                        windows.append({"label": label, "used_percent": float(percent), "window_minutes": minutes,
-                                        "resets_at": data.get("resets_at")})
+                windows = _usage_windows(live)
                 if windows:
                     return {"source": "provider", "plan_type": oauth.get("subscriptionType") or auth.get("subscriptionType") or "?",
                             "windows": windows}, None, "Current utilization from the provider."
         except (OSError, ValueError, TypeError, AttributeError):
             pass
 
+        cached = _cached_usage(home)
+        if cached and 0 <= now - cached["fetched_at"] < 300:
+            return cached, None, "Cached utilization from Claude Code."
         recorded = read_claude(deadline=min(time.monotonic() + 1.5, deadline))
         windows = [dict(window, label=key) for key, window in recorded["windows"].items()]
         if windows:
             return {"source": "task_logs", "windows": windows}, None, "Last recorded Claude rate-limit event."
+        if cached:
+            return cached, None, "Cached utilization from Claude Code."
         usage, note = Provider._transcript_usage(home, now)
         return None, usage, note
 

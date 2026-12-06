@@ -27,12 +27,16 @@ function renderDoctor(d) {
       const percent = w.used_percent ?? w.utilization;
       const used = typeof percent === "number" && Number.isFinite(percent) ? Math.max(0, Math.min(100, percent)) : null;
       const cls = used >= 80 ? "hi" : used >= 55 ? "mid" : "";
-      const text = used === null ? t("doctor.no_limit_data") : Math.round(used) + "% " + t("doctor.used");
+      const remaining = used === null ? null : 100 - used;
+      const text = remaining === null ? t("doctor.no_limit_data") : Math.round(remaining) + "% " + t("doctor.remaining");
       const expired = w.stale || (w.resets_at && w.resets_at <= Date.now() / 1000);
-      const details = [limits.source === "provider" ? "" : t("doctor.recorded"),
+      const observed = Number.isFinite(limits.fetched_at) && limits.fetched_at > 0
+        ? new Date(limits.fetched_at * 1000).toLocaleString() : "";
+      const details = [used === null || limits.source === "provider" ? "" : t("doctor.recorded"),
+        used === null ? "" : observed,
         expired ? t("doctor.window_expired") : doctorReset(w)].filter(Boolean).join(" · ");
       h += `<div class="doctor-limit"><div class="doctor-limit-head"><span>${doctorEsc(title + " · " + doctorWindowName(w))}</span><span>${doctorEsc(text)}</span></div>
-        ${used === null ? "" : '<div class="bar"><i class="' + cls + '" style="width:' + used + '%"></i></div>'}
+        ${remaining === null ? "" : '<div class="bar"><i class="' + cls + '" style="width:' + remaining + '%"></i></div>'}
         <div class="doctor-limit-meta">${doctorEsc(details)}</div></div>`;
     }
     if (e.limit_refusal) {

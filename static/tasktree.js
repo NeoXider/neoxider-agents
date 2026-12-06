@@ -12,7 +12,7 @@
 const TREE_LIVE = ["running", "idle"];
 const TREE_ERROR = ["error", "limited", "silent", "stalled"];
 
-function buildTaskTree(tasks) {
+function buildTaskTree(tasks, compareTasks) {
   const byName = new Map();
   for (const task of tasks || []) {
     if (task && typeof task.name === "string" && task.name && !byName.has(task.name)) {
@@ -53,15 +53,15 @@ function buildTaskTree(tasks) {
       roots.push(node);
     }
   }
-  const newestFirst = list => list.sort((a, b) =>
+  const sortNodes = list => list.sort((a, b) => compareTasks ? compareTasks(a.task, b.task) :
     ((b.task.updated || 0) - (a.task.updated || 0)) || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
-  newestFirst(roots);
+  sortNodes(roots);
   const order = [], stack = roots.slice().reverse().map(node => [node, 0]);
   while (stack.length) {
     const [node, depth] = stack.pop();
     node.depth = depth;
     order.push(node);
-    newestFirst(node.children);
+    sortNodes(node.children);
     for (let i = node.children.length - 1; i >= 0; i--) stack.push([node.children[i], depth + 1]);
   }
   for (let i = order.length - 1; i >= 0; i--) {

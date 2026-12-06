@@ -87,16 +87,26 @@ activeSort.addEventListener("change", () => {
   if (latestTaskList) renderActiveTasks(latestTaskList.tasks);
 });
 
-function compareActiveTasks(a, b) {
-  const newest = activeSort.value === "start" ? (b.started_at || 0) - (a.started_at || 0)
-    : activeSort.value === "name" ? 0
-    : (b.last_activity?.epoch || b.updated || 0) - (a.last_activity?.epoch || a.updated || 0);
-  return newest || a.name.localeCompare(b.name);
+const treeSort = $("#tree-sort");
+try { treeSort.value = localStorage.getItem("agentgui_tree_sort") || "activity"; } catch (_) { /* storage unavailable */ }
+if (!treeSort.value) treeSort.value = "activity";
+treeSort.addEventListener("change", () => {
+  try { localStorage.setItem("agentgui_tree_sort", treeSort.value); } catch (_) { /* storage unavailable */ }
+  rerenderTree();
+});
+
+function taskSortValue(task, mode) {
+  if (mode === "name") return 0;
+  return mode === "start" ? task.started_at || 0 : task.last_activity?.epoch || task.updated || 0;
+}
+
+function compareTaskOrder(a, b, mode) {
+  return (taskSortValue(b, mode) - taskSortValue(a, mode)) || a.name.localeCompare(b.name);
 }
 
 function renderActiveTasks(tasks) {
   const panel = $("#active-tasks"), list = $("#active-task-list");
-  const live = tasks.filter(task => isLive(task.state)).sort(compareActiveTasks);
+  const live = tasks.filter(task => isLive(task.state)).sort((a, b) => compareTaskOrder(a, b, activeSort.value));
   panel.hidden = !live.length;
   $("#active-tasks-label").textContent = t("tree.active_tasks").replace("{n}", live.length);
   const html = live.map(task => {
@@ -182,7 +192,8 @@ async function refresh() {
 }
 
 function renderTree(d) {
-  treeModel = buildTaskTree(d.tasks || []);
+  const mode = treeSort.value;
+  treeModel = buildTaskTree(d.tasks || [], (a, b) => compareTaskOrder(a, b, mode));
   const visible = filterTaskTree(treeModel, treeFilter, treeStateFilter);
   // group ROOTS by project; children always nest under their parent, whatever their dir
   const groups = Object.create(null);
@@ -205,11 +216,12 @@ function renderTree(d) {
     saveNameSet(PROJ_KEY + "_known", projStateKnown);
     saveNameSet(PROJ_KEY, collapsed);
   }
-  const newest = dir => groups[dir].length ? Math.max(...groups[dir].map(n => n.task.updated || 0)) : 0;
+  const projectTimes = new Map(projects.map(dir => [dir,
+    groups[dir].reduce((max, node) => Math.max(max, taskSortValue(node.task, mode)), 0)]));
   const dirs = projects.sort((a, b) => {
     if (a === activeDir) return -1;
     if (b === activeDir) return 1; // active project always on top
-    return newest(b) - newest(a);
+    return projectTimes.get(b) - projectTimes.get(a) || base(a).localeCompare(base(b)) || a.localeCompare(b);
   });
   let html = "", shown = 0;
   for (const dir of dirs) {

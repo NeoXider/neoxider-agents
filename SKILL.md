@@ -702,8 +702,10 @@ Python-owned task with a saved session, the default interrupts the active turn a
 a follow-up in the same session. `send --queue` waits for the current turn to finish.
 `send --if-running` queues only into a live task and returns 3 for a settled task.
 Junie and Gemini drain after the active turn finishes to preserve it. Tasks still starting
-and legacy-owned tasks also queue. Gemini continuation uses its saved session UUID.
+queue until the session is ready. The legacy Bash launcher interrupts by default and starts
+a new owner for its saved session. Gemini continuation uses its saved session UUID.
 `reply` is an alias, and `--prompt-file F` reads the file as the message.
+The Python SDK uses the same automatic interruption by default. Pass `now=False` to queue.
 
 The owner groups pending messages in sequence order, resumes the same session and checks
 again before marking the task finished. `AGENT_INBOX_MAX_TURNS` bounds drain rounds (default 32).
@@ -1170,8 +1172,9 @@ tasks (paths are normalized, meta writes are locked).
   open one, or toggle all with 💭. Everything shown passes the secret redactor.
 - **Sending.** The box under the chat: Enter sends, Shift+Enter is a new line. Each message gets a
   stable UUID; the outbox shows accepted / delivered / acknowledged from persisted receipts
-  (unknown stays unknown — never resend automatically). "Interrupt & send" is on for a
-  running task that supports interruption. Model / effort pickers (from the model catalog) apply to the next turn
+  (unknown stays unknown — never resend automatically). "Send now" is the default for a
+  running task that supports interruption. Check "Queue" to deliver after that turn.
+  Model / effort pickers (from the model catalog) apply to the next turn
   (`send|restart -m -f`); Stop and Resume (`restart`) sit next to them.
 - **Theme.** ◐/☀/☾ in the header: follow the system, light, dark. An **"API" tab** starts/stops
 `openai-server` bridges from the browser — pick provider+model+port (default opencode/big-pickle),

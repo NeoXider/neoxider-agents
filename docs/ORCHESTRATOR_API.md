@@ -132,13 +132,13 @@ and the final Russian [release verification](RELEASE_VERIFICATION_20261015.md).
 
 ## send / resume / stop semantics
 
-* `send(handle, text)` on a **running** task enqueues and returns quickly:
-  `accepted=True`, `queued=True`, `sequence=<legacy inbox sequence>`.
+* `send(handle, text)` on a **running** task saves the message and requests an immediate
+  follow-up when the owner can interrupt and resume the saved session. Pass `now=False`
+  to deliver at the turn boundary. The receipt reports durable acceptance before delivery.
 * `send(handle, text)` on a **settled** task starts a new owner (tracked child), so the
   receipt is `resumed=True` with `sequence` read from `inbox/sequence` at publication and
   the note *"delivery is pending and unknown"*.
-* `send(..., now=True)` is the interrupt-and-resume variant; it needs a session id and the
-  CLI refuses otherwise.
+* `send(..., now=True)` requires an interruptible running owner with a saved session.
 * `resume(handle, message=None, fresh=False, model=None, effort=None)` — `fresh=False` resumes the saved session in a
   new owner (new generation, same session, original files kept); `fresh=True` replays the
   original prompt as a new session. Both return the **same handle**, refreshed.

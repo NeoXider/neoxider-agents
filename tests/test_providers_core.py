@@ -89,6 +89,24 @@ class Aliases(unittest.TestCase):
         self.assertEqual(limits["windows"][0]["used_percent"], 37)
         self.assertIsNone(usage)
 
+    def test_claude_uses_the_matching_cli_usage_cache_and_preserves_zero(self):
+        provider = get_provider("claude")
+        with tempfile.TemporaryDirectory() as folder, \
+                patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": folder, "AGENT_CLI_LOGS": folder}):
+            cache = {
+                "oauthAccount": {"accountUuid": "fixture-account"},
+                "cachedUsageUtilization": {"accountUuid": "fixture-account", "fetchedAtMs": 1,
+                                           "utilization": {"five_hour": None, "seven_day": {"utilization": 0}}}
+            }
+            config = Path(folder) / ".claude.json"
+            config.write_text(json.dumps(cache), encoding="utf-8")
+            limits, _, _ = provider._usage("fixture", {})
+            self.assertEqual(limits["source"], "claude_cache")
+            self.assertEqual([(w["label"], w["used_percent"]) for w in limits["windows"]], [("7d", 0)])
+            cache["oauthAccount"]["accountUuid"] = "another-account"
+            config.write_text(json.dumps(cache), encoding="utf-8")
+            self.assertIsNone(provider._usage("fixture", {})[0])
+
     def test_claude_transcript_inventory_is_bounded_and_marked_partial(self):
         provider = get_provider("claude")
         with tempfile.TemporaryDirectory() as folder:

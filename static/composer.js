@@ -130,20 +130,23 @@ function syncComposerEffort() {
 /* Called by chat.js when another task is selected, and on every refresh of the selected one. */
 function onComposerTask(task) {
   $("#r-model").value = "";
-  $("#r-now").checked = isLive(task.state) && PROVIDERS[task.engine]?.supports_interrupt !== false;
+  $("#r-queue").checked = false;
   fillComposerModels(task);
   renderOutbox(task.name);
 }
 function updateComposer(task) {
   const live = isLive(task.state);
   $("#btn-stop-task").hidden = !live;
+  $("#btn-stop-task").setAttribute("aria-label", t("chat.stop"));
   $("#btn-resume-task").hidden = live;
   const interruptible = live && PROVIDERS[task.engine]?.supports_interrupt !== false;
-  $("#r-now-wrap").classList.toggle("disabled", !interruptible);
-  $("#r-now").disabled = !interruptible;
-  if (!interruptible) $("#r-now").checked = false;
-  $("#answer").placeholder = t(live ? (($("#r-now").checked) ? "composer.ph_now" : "composer.ph_queue") : "composer.ph_resume");
-  $("#btn-reply").textContent = t($("#r-now").checked && live ? "composer.send_now" : "chat.send_message");
+  const queue = $("#r-queue");
+  $("#r-queue-wrap").hidden = !interruptible;
+  queue.disabled = !interruptible;
+  if (!interruptible) queue.checked = false;
+  const sendNow = interruptible && !queue.checked;
+  $("#answer").placeholder = t(live ? (sendNow ? "composer.ph_now" : "composer.ph_queue") : "composer.ph_resume");
+  $("#btn-reply").textContent = t(sendNow ? "composer.send_now" : live ? "composer.send_after_turn" : "chat.send_message");
 }
 
 async function sendReply() {
@@ -157,7 +160,7 @@ async function sendReply() {
   const task = SEL, liveTask = isLive((CURRENT_TASKS.get(task) || {}).state);
   const submission = beginMessageSubmission(task);
   const entry = recordOutbox(task, submission, text);
-  const choice = {now: liveTask && !$("#r-now").checked ? false : undefined, terminal: $("#r-term").checked,
+  const choice = {now: liveTask && $("#r-queue").checked ? false : undefined, terminal: $("#r-term").checked,
     model: $("#r-model").value, effort: $("#r-effort").value};
   renderOutbox(task);
   try {
@@ -231,7 +234,7 @@ $("#answer").addEventListener("keydown", e => {
 $("#answer").addEventListener("input", autosizeComposer);
 $("#btn-reply").addEventListener("click", sendReply);
 $("#r-model").addEventListener("change", syncComposerEffort);
-$("#r-now").addEventListener("change", () => { const task = CURRENT_TASKS.get(SEL); if (task) updateComposer(task); });
+$("#r-queue").addEventListener("change", () => { const task = CURRENT_TASKS.get(SEL); if (task) updateComposer(task); });
 $("#btn-stop-task").addEventListener("click", () => SEL && stopTask(SEL, $("#btn-stop-task")));
 $("#btn-resume-task").addEventListener("click", () => SEL && resumeTask(SEL, $("#btn-resume-task")));
 
