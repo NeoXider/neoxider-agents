@@ -14,6 +14,47 @@ const PROMPT_PREVIEW = 700;  // chars of a long prompt shown before "show all"
 let dlgLimit = DLG_PAGE, dlgHasMore = false, dlgLoadingEarlier = false;
 let dlgData = null, dlgBlocks = new Map();
 let shownThoughts = new Set(), fullTools = new Set(), fullPrompts = new Set();
+let dlgPreviewTask = null, dlgComposerTask = "", dialogQuery = "", lastChatHeader = "";
+const DLG_STORAGE_KEY = "agentgui_dialog_v1";
+const DLG_STORAGE_BUDGET = 512 * 1024; // UTF-16 code units, shared across the tab's snapshots
+const dlgScope = document.documentElement.dataset.dialogScope;
+
+function dialogSnapshots() {
+  try {
+    const stored = JSON.parse(sessionStorage.getItem(DLG_STORAGE_KEY));
+    if (dlgScope && stored?.scope === dlgScope && Array.isArray(stored.entries)) return stored.entries;
+  } catch (_) { /* storage unavailable */ }
+  return [];
+}
+
+function dialogSnapshot(name) {
+  return dialogSnapshots().find(entry => entry.task?.name === name && entry.data?.name === name &&
+    Array.isArray(entry.data.steps) && typeof entry.data.revision === "string" &&
+    Number.isInteger(entry.limit) && entry.limit >= DLG_PAGE && entry.limit <= 1000);
+}
+
+function rememberDialog(task, data, limit) {
+  if (!dlgScope || !data.revision) return;
+  try {
+    const entry = {task, data, limit, full: dlgFull};
+    const entries = [entry, ...dialogSnapshots().filter(item => item.task?.name !== task.name)].slice(0, 6);
+    while (entries.length) {
+      const snapshot = JSON.stringify({scope: dlgScope, entries});
+      if (snapshot.length <= DLG_STORAGE_BUDGET) {
+        sessionStorage.setItem(DLG_STORAGE_KEY, snapshot);
+        return;
+      }
+      entries.pop();
+    }
+  } catch (_) { /* quota/private mode */ }
+}
+
+function forgetDialog(name) {
+  try {
+    const entries = dialogSnapshots().filter(entry => entry.task?.name !== name);
+    sessionStorage.setItem(DLG_STORAGE_KEY, JSON.stringify({scope: dlgScope, entries}));
+  } catch (_) { /* storage unavailable */ }
+}
 
 function md(src, diffId, partial = false) {
   src = src || "";
@@ -220,11 +261,11 @@ function showWholeDialog() {
   else if (SEL) clearDeletedSelection();
 }
 function loadEarlier() {
-  if (!dlgHasMore || dlgLoadingEarlier || dlgFull) return;
+  if (!dlgHasMore || dlgLoadingEarlier || dlgFull || dlgLimit >= 1000) return;
   const task = SEL ? CURRENT_TASKS.get(SEL) : null;
   if (!task) return;
   dlgLoadingEarlier = true;
-  dlgLimit += DLG_PAGE;
+  dlgLimit = Math.min(dlgLimit + DLG_PAGE, 1000);
   lastLog = "";
   const btn = $("#chat [data-load-earlier]");
   if (btn) btn.innerHTML = spin(t("chat.loading"));
@@ -289,12 +330,24 @@ function chatHtml(task, d) {
   const live = isLive(d.state);
   let html = "";
   if (d.has_more && !dlgFull) {
-    html += `<div class="earlier"><button class="mini" data-load-earlier>${esc(t("chat.load_earlier").replace("{n}", d.offset))}</button>
+    html += `<div class="earlier">${dlgLimit < 1000 ? `<button class="mini" data-load-earlier>${esc(t("chat.load_earlier").replace("{n}", d.offset))}</button>` : ""}
       <button class="mini ghost" data-show-whole>${esc(t("chat.show_whole").replace("{n}", d.total_steps))}</button></div>`;
   }
   html += d.steps.length
     ? d.steps.map(st => renderStep(task, st, live && st.i === d.steps[d.steps.length - 1].i)).join("")
-    : `<div class="empty">${esc(t(live ? "chat.waiting_first" : "chat.empty_thread"))}</div>`;
+    : "";
+  if (d.partial_reply) html += `<div class="msg agent"><div class="who">${esc(t("chat.saved_reply_fragment"))}</div>
+    <div class="bubble">${md(d.partial_reply)}</div></div>`;
+  if (d.activity?.length) {
+    html += `<section class="chat-activity"><h3>${esc(t("chat.activity_log"))}</h3><ul>${d.activity.slice().reverse().map(row => {
+      const when = new Date(row.epoch * 1000);
+      const time = Number.isFinite(when.getTime()) ? `<time datetime="${esc(when.toISOString())}">${esc(when.toLocaleString())}</time>` : "";
+      return `<li>${time} ${esc(row.detail)}</li>`;
+    }).join("")}</ul></section>`;
+  }
+  if (!d.steps.length && !d.partial_reply && !d.activity?.length) {
+    html += `<div class="empty">${esc(t(live ? "chat.waiting_first" : "chat.empty_thread"))}</div>`;
+  }
   if (live && d.steps.length) html += `<div class="typing" aria-live="polite">${spin(t("chat.agent_working"))}</div>`;
   html += renderPending(d.pending);
   if (!live) html += renderOutcome(d.outcome);
@@ -302,7 +355,7 @@ function chatHtml(task, d) {
 }
 
 function rebuildChat(opts) {
-  const task = SEL ? CURRENT_TASKS.get(SEL) : null;
+  const task = CURRENT_TASKS.get(SEL) || dlgPreviewTask;
   if (!task || !dlgData || dlgData.name !== task.name) return;
   const box = $("#chat");
   const near = chatNearBottom(box);
@@ -315,13 +368,13 @@ function rebuildChat(opts) {
   else $("#chat-jump").hidden = false;
 }
 
-function renderChatHeader(task, d) {
+function renderChatHeader(task) {
   const parent = task.parent && CURRENT_TASKS.has(task.parent)
     ? `<button class="crumb" data-goto="${esc(task.parent)}" title="${esc(t("chat.parent"))}">↑ ${esc(task.parent)}</button>`
     : task.parent ? `<span class="pill" title="${esc(t("tree.parent_missing").replace("{parent}", task.parent))}">↑ ${esc(task.parent)}</span>` : "";
   const kids = treeModel && treeModel.byName.has(task.name) ? treeModel.byName.get(task.name).counts.total - 1 : 0;
   const stateBadge = `<span class="badge ${stateClass(task.state)}">${isLive(task.state) ? spin() + " " : ""}${esc(stateLabel(task.state, task.idle_sec))}</span>`;
-  $("#chead").innerHTML = `<div class="ctitle">${parent}<b title="${esc(task.name)}">${esc(task.title || task.name)}</b>${stateBadge}
+  const html = `<div class="ctitle">${parent}<b title="${esc(task.name)}">${esc(task.title || task.name)}</b>${stateBadge}
       <span class="sp"></span>
       <button class="mini ghost" data-tools="expand">${esc(t("chat.expand_all"))}</button>
       <button class="mini ghost" data-tools="collapse">${esc(t("chat.collapse_all"))}</button>
@@ -337,6 +390,10 @@ function renderChatHeader(task, d) {
       ${task.reason ? `<span class="pill err" title="${esc(task.reason)}">${esc(task.reason)}</span>` : ""}
       <span class="pill" title="${esc(task.dir)}">${esc(base(task.dir))}</span>
     </div>`;
+  const paths = taskPathRows(task.paths);
+  const header = html + (paths.length ? `<dl class="task-paths">${paths.map(([label, path]) =>
+    `<dt>${esc(label)}</dt><dd><code>${esc(path)}</code></dd>`).join("")}</dl>` : "");
+  if (header !== lastChatHeader) $("#chead").innerHTML = lastChatHeader = header;
 }
 
 $("#chead").addEventListener("click", event => {
@@ -348,44 +405,69 @@ $("#chead").addEventListener("click", event => {
 });
 
 async function loadThread(task, opts) {
+  const name = task.name;
   if (dlgTask !== task.name) {
-    dlgTask = task.name; dlgFull = false; dlgLimit = DLG_PAGE; dlgData = null;
+    const cached = dialogSnapshot(name);
+    dlgTask = name; dlgFull = cached?.full === true; dlgLimit = cached?.limit || DLG_PAGE; dlgData = cached?.data || null;
+    dlgPreviewTask = task;
+    lastLog = cached?.data.revision || "";
+    dlgHasMore = !!dlgData?.has_more;
     $("#chat").dataset.userScrolled = "0";
     $("#chat-jump").hidden = true;
-    if (typeof onComposerTask === "function") onComposerTask(task);
+    $("#replybar").hidden = true;
+    if (dlgData) rebuildChat({forceBottom: true});
+    else $("#chat").innerHTML = `<div class="empty">${spin(t("chat.loading"))}</div>`;
+  }
+  renderChatHeader(task);
+  if (CURRENT_TASKS.has(name)) {
+    if (dlgComposerTask !== name && typeof onComposerTask === "function") {
+      dlgComposerTask = name;
+      onComposerTask(task);
+    }
+    if (typeof updateComposer === "function") updateComposer(task);
+    $("#replybar").hidden = false;
+    $("#btn-reply").disabled = false;
   }
   const fullForRequest = dlgFull, limitForRequest = dlgLimit;
+  const query = "/api/dialog?task=" + encodeURIComponent(name) +
+    (fullForRequest ? "&full=1" : "&limit=" + limitForRequest);
+  if (dialogController && dialogQuery === query) return;
+  const revision = dlgData?.revision && dlgData.requestQuery === query ? dlgData.revision : "";
   const requestId = ++dialogRequestId;
   if (dialogController) dialogController.abort();
   const controller = new AbortController();
   dialogController = controller;
+  dialogQuery = query;
   let d;
   try {
-    d = await jget("/api/dialog?task=" + encodeURIComponent(task.name) +
-                   (fullForRequest ? "&full=1" : "&limit=" + limitForRequest),
-                   { signal: controller.signal });
+    d = await jget(query + (revision ? "&since=" + encodeURIComponent(revision) : ""), {signal: controller.signal});
   } catch (err) {
-    if (err.name === "AbortError") return;
-    if (err.status === 404 && task.name === SEL) clearDeletedSelection();
-    else surfaceApiError(err);
+    if (err.name === "AbortError" || requestId !== dialogRequestId || name !== SEL) return;
+    if (err.status === 404) clearDeletedSelection();
+    else {
+      if (!dlgData) $("#chat").innerHTML = `<div class="empty">${esc(apiErrorMessage(err))}</div>`;
+      surfaceApiError(err);
+    }
     return;
+  } finally {
+    if (dialogController === controller) dialogController = null;
   }
-  if (requestId !== dialogRequestId || controller.signal.aborted || task.name !== SEL ||
+  if (requestId !== dialogRequestId || controller.signal.aborted || name !== SEL ||
       fullForRequest !== dlgFull || limitForRequest !== dlgLimit) return;
   clockSkew = (d.now || Date.now() / 1000) - Date.now() / 1000;
+  if (d.unchanged) return;
   dlgHasMore = !!d.has_more;
-  renderChatHeader(task, d);
-  $("#replybar").hidden = false;
-  if (typeof updateComposer === "function") updateComposer(task);
-  $("#btn-reply").disabled = false;
-  /* Rebuild #chat only when the log actually changed (mtime+size) or the view mode did —
-     otherwise the DOM, the scroll position and every expansion stay exactly as they are. */
   const pendingKey = (d.pending || []).map(p => p.sequence + "/" + (p.receipt_state || "") + (p.inflight ? "i" : "")).join(",");
-  const key = [d.mtime, d.log_size, d.state, d.offset, d.total_steps, dlgFull, dlgLimit, pendingKey].join(":");
+  const key = d.revision || [d.mtime, d.log_size, d.state, d.offset, d.total_steps, dlgFull, dlgLimit, pendingKey].join(":");
   if (key === lastLog) return;
   const first = !dlgData;
   lastLog = key;
-  dlgData = d;
+  dlgData = {...d, requestQuery: query};
+  const currentTask = CURRENT_TASKS.get(name) || task;
+  const updatedTask = {...currentTask, paths: d.paths || currentTask.paths};
+  dlgPreviewTask = updatedTask;
+  renderChatHeader(updatedTask);
+  rememberDialog(updatedTask, dlgData, dlgLimit);
   rebuildChat(first ? {forceBottom: true} : opts);
 }
 

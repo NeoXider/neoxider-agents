@@ -325,16 +325,17 @@ def summary(log_path):
     """Cheap import API for the GUI: {'kind': str, 'age_sec': int}, or {}."""
     path = source_path(Path(log_path))
     lines, fallback = read_tail(path)
-    recent = deque(entries(lines, fallback), maxlen=1)
-    if not recent:
-        try:
-            if path.stat().st_size:
-                return {"kind": "activity", "age_sec": max(0, int(time.time() - fallback))}
-        except OSError:
-            pass
-        return {}
-    stamp, kind, _detail, _structured = recent[0]
-    return {"kind": kind, "age_sec": max(0, int(time.time() - stamp))}
+    for line in reversed(lines):
+        recent = list(entries((line,), fallback))
+        if recent:
+            stamp, kind, _detail, _structured = recent[-1]
+            return {"kind": kind, "age_sec": max(0, int(time.time() - stamp))}
+    try:
+        if path.stat().st_size:
+            return {"kind": "activity", "age_sec": max(0, int(time.time() - fallback))}
+    except OSError:
+        pass
+    return {}
 
 
 def render(entry):

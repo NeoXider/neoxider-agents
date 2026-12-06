@@ -40,6 +40,7 @@ for (const dir of projStateKnown) seenProjects.add(dir);
 let treeFilter = "", treeStateFilter = "", lastTreeHtml = "", treeModel = null;
 /* the selected task survives a reload (restored once, only if it still exists) */
 let savedSelection = (() => { try { return localStorage.getItem("agentgui_sel") || ""; } catch (_) { return ""; } })();
+let latestTaskList = null;
 function rememberSelection(name) {
   try { if (name) localStorage.setItem("agentgui_sel", name); else localStorage.removeItem("agentgui_sel"); } catch (_) { /* ignore */ }
 }
@@ -78,17 +79,31 @@ function renderNodeRow(node, level) {
 function treeFilterActive() { return !!(treeFilter.trim() || treeStateFilter); }
 
 let revealActiveTask = "";
+const activeSort = $("#active-sort");
+try { activeSort.value = localStorage.getItem("agentgui_active_sort") || "activity"; } catch (_) { /* storage unavailable */ }
+if (!activeSort.value) activeSort.value = "activity";
+activeSort.addEventListener("change", () => {
+  try { localStorage.setItem("agentgui_active_sort", activeSort.value); } catch (_) { /* storage unavailable */ }
+  if (latestTaskList) renderActiveTasks(latestTaskList.tasks);
+});
+
+function compareActiveTasks(a, b) {
+  const newest = activeSort.value === "start" ? (b.started_at || 0) - (a.started_at || 0)
+    : activeSort.value === "name" ? 0
+    : (b.last_activity?.epoch || b.updated || 0) - (a.last_activity?.epoch || a.updated || 0);
+  return newest || a.name.localeCompare(b.name);
+}
 
 function renderActiveTasks(tasks) {
   const panel = $("#active-tasks"), list = $("#active-task-list");
-  const live = tasks.filter(task => isLive(task.state)).sort((a, b) => a.name.localeCompare(b.name));
+  const live = tasks.filter(task => isLive(task.state)).sort(compareActiveTasks);
   panel.hidden = !live.length;
   $("#active-tasks-label").textContent = t("tree.active_tasks").replace("{n}", live.length);
   const html = live.map(task => {
     const state = task.state === "idle" ? stateLabel(task.state, task.idle_sec) : t("chat.running");
     const age = fmtDur(task.age_sec) || "—";
     const activity = task.last_activity?.kind
-      ? task.last_activity.kind + " · " + fmtDur(task.last_activity.age_sec)
+      ? (task.last_activity.detail || task.last_activity.kind) + " · " + (fmtDur(task.last_activity.age_sec) || "0s")
       : t("tree.active_no_activity");
     const activityLabel = t("tree.active_activity").replace("{activity}", () => activity);
     const model = task.engine + "/" + task.model;
@@ -98,7 +113,8 @@ function renderActiveTasks(tasks) {
       <b>${esc(task.name)}</b>
       <span title="${esc(t("tree.active_age").replace("{age}", age))}">${esc(age)}</span>
       <span class="active-meta" title="${esc(model)}">${esc(model)}</span>
-      <span class="active-meta" title="${esc(activityLabel)}">${esc(activity)}</span>
+      <span class="active-meta active-activity" title="${esc(activityLabel)}">${esc(activity)}</span>
+      ${taskPathRows(task.paths).map(([label, path]) => `<span class="active-path"><span>${esc(label)}</span> <code>${esc(path)}</code></span>`).join("")}
     </button>`;
   }).join("");
   if (html === renderActiveTasks.lastHtml) return;
@@ -134,12 +150,13 @@ async function refresh() {
   _refreshing = true;
   try {
   const d = await jget("/api/tasks");
+  latestTaskList = d;
   ENGINES = d.engines;
   CWD = d.cwd;
   PROVIDERS = d.providers || {};
   CURRENT_TASKS = new Map((d.tasks || []).map(task => [task.name, task]));
   if (savedSelection) {
-    if (!SEL && CURRENT_TASKS.has(savedSelection)) { SEL = savedSelection; $("#btn-reply").disabled = false; }
+    if (!SEL && CURRENT_TASKS.has(savedSelection)) SEL = savedSelection;
     savedSelection = "";
   }
   $("#cwd").textContent = d.cwd;
@@ -152,17 +169,10 @@ async function refresh() {
   notifyTransitions(d.tasks);
   renderActiveTasks(d.tasks);
   renderTree(d);
-  if (revealActiveTask) {
-    if (revealActiveTask === SEL) {
-      const row = [...$("#tree").querySelectorAll("[data-task]")].find(el => el.dataset.task === SEL);
-      row?.scrollIntoView({block: "nearest", inline: "nearest"});
-    }
-    revealActiveTask = "";
-  }
   if (SEL) {
-    const task = d.tasks.find(x => x.name === SEL);
-    if (task) await loadThread(task);
-    else clearDeletedSelection();
+    const task = CURRENT_TASKS.get(SEL);
+    if (task && document.querySelector("#tabview-tasks.on")) loadThread(task);
+    else if (!task) clearDeletedSelection();
   }
   } catch (err) {
     if (err.name !== "AbortError") surfaceApiError(err);
@@ -176,36 +186,41 @@ function renderTree(d) {
   treeModel = buildTaskTree(d.tasks || []);
   const visible = filterTaskTree(treeModel, treeFilter, treeStateFilter);
   // group ROOTS by project; children always nest under their parent, whatever their dir
-  const groups = {};
+  const groups = Object.create(null);
   for (const node of treeModel.roots) (groups[node.task.dir] = groups[node.task.dir] || []).push(node);
   for (const p of d.projects || []) groups[p] = groups[p] || [];
   if (!Object.keys(groups).length) groups[d.cwd] = [];
   // a new/empty project defaults to collapsed, EXCEPT the active one -- otherwise one project
   // with fifty tasks covers the rest, and a newly added folder is invisible without scrolling.
-  for (const dir of Object.keys(groups)) {
+  let newProjects = false;
+  const projects = Object.keys(groups);
+  for (const dir of projects) {
     if (!seenProjects.has(dir)) {
+      newProjects = true;
       seenProjects.add(dir);
       projStateKnown.add(dir);
-      if (dir !== activeDir && Object.keys(groups).length > 1) collapsed.add(dir);
+      if (dir !== activeDir && projects.length > 1) collapsed.add(dir);
     }
   }
-  saveNameSet(PROJ_KEY + "_known", projStateKnown);
-  saveNameSet(PROJ_KEY, collapsed);
+  if (newProjects) {
+    saveNameSet(PROJ_KEY + "_known", projStateKnown);
+    saveNameSet(PROJ_KEY, collapsed);
+  }
   const newest = dir => groups[dir].length ? Math.max(...groups[dir].map(n => n.task.updated || 0)) : 0;
-  const dirs = Object.keys(groups).sort((a, b) => {
+  const dirs = projects.sort((a, b) => {
     if (a === activeDir) return -1;
     if (b === activeDir) return 1; // active project always on top
     return newest(b) - newest(a);
   });
   let html = "", shown = 0;
   for (const dir of dirs) {
-    const rows = flattenTaskTree(groups[dir], collapsedNodes, visible);
+    const open = visible ? true : !collapsed.has(dir);
+    const rows = open ? flattenTaskTree(groups[dir], collapsedNodes, visible) : [];
     if (visible && !rows.length) continue;
     shown += rows.length;
     const total = groups[dir].reduce((n, r) => n + r.counts.total, 0);
     const running = groups[dir].reduce((n, r) => n + r.counts.running, 0);
     const errors = groups[dir].reduce((n, r) => n + r.counts.errors, 0);
-    const open = visible ? true : !collapsed.has(dir);
     html += `<div class="proj ${open ? "" : "col"} ${dir === activeDir ? "active" : ""}" data-dir="${esc(dir)}" role="none">
       <div class="ph trow" role="treeitem" aria-level="1" aria-expanded="${open}" tabindex="-1" data-project="${esc(dir)}" data-key="p:${esc(dir)}">
         <span class="caret" data-collapse aria-hidden="true">▾</span>
@@ -236,8 +251,7 @@ function renderTree(d) {
 }
 
 function rerenderTree() {
-  lastTreeHtml = "";
-  refresh();
+  if (latestTaskList) renderTree(latestTaskList);
 }
 
 function focusRow(el) {
@@ -326,14 +340,20 @@ $("#tree").addEventListener("keydown", event => {
 
 function clearDeletedSelection() {
   if (dialogController) dialogController.abort();
+  dialogController = null;
+  if (SEL) forgetDialog(SEL);
   SEL = null;
   rememberSelection("");
-  dlgTask = "";
+  dlgTask = dlgComposerTask = lastChatHeader = "";
+  dlgData = dlgPreviewTask = null;
+  dlgHasMore = false;
   lastLog = "";
   $("#replybar").hidden = true;
   $("#btn-reply").disabled = true;
   $("#chead").textContent = t("chat.select_prompt");
   $("#chat").innerHTML = `<div class="empty">${esc(t("chat.empty_thread"))}</div>`;
+  $("#chat-jump").hidden = true;
+  rerenderTree();
 }
 
 // clicking a project row: makes it active (default dir for a new task) and GUARANTEES it's
@@ -365,21 +385,30 @@ function newHere(dir, e) {
 }
 function select(n, e) {
   e && e.stopPropagation();
-  if (!n) return;
+  const task = CURRENT_TASKS.get(n);
+  if (!task) return;
+  savedSelection = "";
   SEL = n;
   rememberSelection(n);
   // make sure the selected node is reachable: expand its ancestors
-  if (treeModel && treeModel.byName.has(n)) {
+  let root = treeModel?.byName.get(n);
+  if (root) {
     let changed = false;
-    for (let cur = treeModel.byName.get(n).parent; cur; cur = cur.parent) {
-      if (collapsedNodes.delete(cur.name)) changed = true;
+    while (root.parent) {
+      root = root.parent;
+      if (collapsedNodes.delete(root.name)) changed = true;
     }
     if (changed) saveNameSet(TREE_KEY, collapsedNodes);
+    if (collapsed.delete(root.task.dir)) saveNameSet(PROJ_KEY, collapsed);
   }
-  $("#btn-reply").disabled = false;
-  lastLog = "";
-  lastTreeHtml = "";
-  refresh();
+  loadThread(task);
+  rerenderTree();
+  if (latestTaskList) renderActiveTasks(latestTaskList.tasks);
+  if (revealActiveTask === n) {
+    const row = [...$("#tree").querySelectorAll("[data-task]")].find(el => el.dataset.task === n);
+    row?.scrollIntoView({block: "nearest", inline: "nearest"});
+    revealActiveTask = "";
+  }
 }
 
 $("#tree-filter").addEventListener("input", event => {

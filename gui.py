@@ -23,14 +23,16 @@ per-provider info (version/login/rate limits) is fetched by shelling out to
 `agent.sh provider-info <engine>` — the plugin's own provider.py owns that logic, gui.py
 does not hardcode any per-engine behavior.
 """
-import json, math, logging, os, re, sys, time, subprocess, socket, urllib.parse, urllib.request, glob, threading, tempfile, shutil, uuid
+import hashlib, json, math, logging, os, re, sys, time, subprocess, socket, urllib.parse, urllib.request, glob, threading, tempfile, shutil, uuid
+from collections import OrderedDict
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
 import openai_server as _bridge_runtime
 import activity as _activity
 from neoxider_agents.logs import prune_task as _prune_task
-from neoxider_agents.state import Store as _StateStore
+from neoxider_agents.state import Store as _StateStore, native_path
 from neoxider_agents import events as _events
 
 # Opt-in diagnostics, same convention as openai_server.py: quiet (WARNING) unless AGENT_LOG_LEVEL
@@ -70,6 +72,7 @@ LOGDIR = os.environ.get("AGENT_CLI_LOGS") or os.path.expanduser("~/.claude/agent
 PROJECTS_FILE = os.path.join(LOGDIR, "projects.json")
 BRIDGES_DIR = os.path.join(LOGDIR, "bridges")
 DOCTOR_CACHE_FILE = os.path.join(LOGDIR, "gui-doctor-cache.json")
+GUI_DIALOG_SCOPE = uuid.uuid4().hex
 STALE_SEC = int(os.environ.get("AGENT_STALE_SEC") or 300)
 MAX_BODY_BYTES = 10 * 1024 * 1024
 DEFAULT_WAIT_TIMEOUT = 60.0
@@ -180,7 +183,7 @@ def safe_task_name(value):
 def safe_task_path(value, suffix, must_exist=False):
     """Resolve one task artifact under LOGDIR; never return a path outside that directory."""
     name = safe_task_name(value)
-    if name is None or suffix not in (".log", ".meta", ".answer", ".original.prompt", ".activity.jsonl"):
+    if name is None or suffix not in (".log", ".meta", ".answer", ".original.prompt", ".activity.jsonl", ".md"):
         return None
     root = os.path.abspath(LOGDIR)
     path = os.path.abspath(os.path.join(root, name + suffix))
@@ -224,7 +227,7 @@ def activity_mtime(name, meta):
             pass
     return max(stamps)
 
-def read_meta(name):
+def read_meta(name, store=None):
     d = {}
     name = safe_task_name(name)
     if name is None:
@@ -242,7 +245,7 @@ def read_meta(name):
         pass
     if d:
         try:
-            _prune_task(_StateStore(LOGDIR), name, d)
+            _prune_task(store or _StateStore(LOGDIR), name, d)
         except OSError:
             # A read-only/busy state directory must not break the panel's read path.
             pass
@@ -274,6 +277,9 @@ def pid_alive(meta):
     """True / False / None (= unknown, e.g. a .meta written by an older version with no winpid).
     agent.sh records BOTH pid= (its own msys/unix pid) and winpid= (the Windows pid of the very
     same process) precisely so this side can check the same process the CLI checks."""
+    if meta.get("core_version") and meta.get("pid_start"):
+        from neoxider_agents.lifecycle import owner_alive
+        return owner_alive(meta)
     if os.name == "nt":
         wp = str(meta.get("winpid") or "").strip()
         if not wp.isdigit():
@@ -334,9 +340,9 @@ def first_prompt(name):
     try:
         if path:
             with open(path, encoding="utf-8", errors="replace") as handle:
-                title = " ".join(handle.read(512).split())[:90]
+                title = " ".join(handle.read(512).split())
                 if title:
-                    return title
+                    return _activity.redact(title)[:90]
     except OSError:
         pass
     lines = read_log(name).splitlines()
@@ -348,7 +354,7 @@ def first_prompt(name):
                 if lines[j].strip():
                     buf.append(lines[j].strip())
                 j += 1
-            return (" ".join(buf))[:90]
+            return _activity.redact(" ".join(buf))[:90]
     return ""
 
 ACT_BY_STATE = {"done": "✅", "waiting": "⏳", "error": "❌", "stalled": "⚠️", "stopped": "⏹",
@@ -375,11 +381,13 @@ TOPIC_RULES = [
     (("add", "create", "implement", "feature", "добав", "созда", "реализ"), "✨"),
 ]
 
-def activity_emoji(name, state):
+def activity_emoji(name, state, activity=None):
     if state in ACT_BY_STATE:
         return ACT_BY_STATE[state]
     if state in LIVE_STATES:   # idle is still a live task, just a quiet one
-        kind = _activity.summary(os.path.join(LOGDIR, name + ".log")).get("kind")
+        if activity is None:
+            activity = _activity.summary(os.path.join(LOGDIR, name + ".log"))
+        kind = activity.get("kind")
         known = {"read": "📖", "edited": "✏️", "created": "✏️", "command": "🔧", "thinking": "💭"}
         if kind in known:
             return known[kind]
@@ -410,37 +418,134 @@ def queued_messages(name):
         return 0
 
 
-def task_age(meta, now):
+def task_started_at(meta):
     for key in ("task_started_epoch", "started_epoch"):
         try:
             stamp = float(meta.get(key, ""))
         except (TypeError, ValueError):
             continue
         if math.isfinite(stamp) and stamp > 0:
-            return max(0, int(now - stamp))
-    stamp = _ts_epoch(meta.get("started", ""))
+            return stamp
+    return _ts_epoch(meta.get("started", ""))
+
+
+def task_age(meta, now):
+    stamp = task_started_at(meta)
     return max(0, int(now - stamp)) if stamp is not None else None
 
 
-def list_tasks():
-    nowt = time.time()
-    out = []
+def task_paths(name, meta, files=None):
+    def exists(suffix):
+        return suffix in files if files is not None else safe_task_path(name, suffix, True) is not None
+
+    directory = meta.get("dir", "")
+    journal = next((suffix for suffix in (".md", ".activity.jsonl", ".answer", ".meta") if exists(suffix)), None)
+    return {"workdir": os.path.abspath(native_path(directory)) if directory else "",
+            "log": safe_task_path(name, ".log"), "log_available": exists(".log"),
+            "journal": safe_task_path(name, journal) if journal else ""}
+
+
+def recent_task_activity(name, meta, count=1):
+    """Use retained events, wrapper activity metadata and the live log tail as evidence."""
+    log = Path(safe_task_path(name, ".log"))
+    digest, digest_mtime, digest_size = _activity.read_tail_snapshot(log.with_suffix(".activity.jsonl"), 8192)
+    records = []
+
+    def add(stamp, kind, detail):
+        if detail:
+            records.append({"epoch": stamp, "kind": kind, "detail": detail[:240]})
+
+    def tail_events(lines, mtime, limit):
+        found = 0
+        for line in reversed(lines):
+            for stamp, kind, detail, _ in reversed(list(_activity.entries((line,), mtime))):
+                add(stamp, kind, detail)
+                found += 1
+                if found >= limit:
+                    return
+
+    tail_events(digest, digest_mtime, count)
     try:
-        metas = [f for f in os.listdir(LOGDIR) if f.endswith(".meta")]
+        stamp = float(meta.get("activity_epoch") or 0)
+    except ValueError:
+        stamp = 0
+    detail = _activity.compact(meta.get("last_activity") or "", 240)
+    if detail and math.isfinite(stamp) and stamp > 0:
+        kind = detail.partition(" ")[0]
+        add(stamp, kind if kind in ("read", "edited", "created", "command", "tool", "thinking", "text", "error", "retry")
+            else "activity", detail)
+    try:
+        raw_mtime = log.stat().st_mtime
     except OSError:
-        metas = []
-    for mf in metas:
-        name = mf[:-5]
-        if safe_task_name(name) is None:
+        raw_mtime = 0
+    if raw_mtime and (not records or not digest_size or raw_mtime > max(row["epoch"] for row in records) + 1):
+        lines, raw_mtime, _ = _activity.read_tail_snapshot(log, 8192)
+        if _OUT_MARK in lines:
+            last_marker = max(i for i, line in enumerate(lines) if line == _OUT_MARK)
+            lines = lines[last_marker + 1:]
+        elif any(line in ("> PROMPT:", "> ANSWER:") for line in lines):
+            lines = []
+        prefix = "[agent-activity] "
+        tail_events([line[len(prefix):] if line.startswith(prefix) else line for line in lines
+                     if line.strip() and not line.startswith("session id: ")], raw_mtime, count)
+    unique = {}
+    for row in sorted(records, key=lambda row: row["epoch"], reverse=True):
+        unique.setdefault(row["detail"], row)
+    return list(unique.values())[:count]
+
+
+_TASK_LIST_CACHE = (None, {})
+_TASK_LIST_SUFFIX = re.compile(r"^(.+)(\.activity\.jsonl|\.original\.prompt|\.meta|\.log|\.inbox|\.answer|\.md)$")
+
+
+def list_tasks():
+    global _TASK_LIST_CACHE
+    nowt = time.time()
+    artifacts, out, cached = {}, [], {}
+    root, previous = _TASK_LIST_CACHE
+    if root != LOGDIR:
+        previous = {}
+    try:
+        with os.scandir(LOGDIR) as entries:
+            for entry in entries:
+                match = _TASK_LIST_SUFFIX.fullmatch(entry.name)
+                if match is None:
+                    continue
+                name, suffix = match.groups()
+                try:
+                    stat = entry.stat()
+                except OSError:
+                    continue
+                artifacts.setdefault(name, {})[suffix] = (stat.st_mtime_ns, stat.st_size)
+    except OSError:
+        return []
+    try:
+        store = _StateStore(LOGDIR)
+    except OSError:
+        store = None
+    for name, files in artifacts.items():
+        if ".meta" not in files or safe_task_name(name) is None:
             continue
-        meta = read_meta(name)
+        hit = previous.get(name)
+        if hit and hit[0] == files:
+            _, row, sampled = hit
+            last = row["last_activity"]
+            out.append(dict(row, idle_sec=int(nowt - row["updated"]),
+                            last_activity=dict(last, age_sec=last["age_sec"] + int(nowt - sampled)) if last else {}))
+            cached[name] = hit
+            continue
+        meta = read_meta(name, store)
         logp = os.path.join(LOGDIR, name + ".log")
-        lm = activity_mtime(name, meta)
-        if not lm:
-            lm = os.path.getmtime(os.path.join(LOGDIR, mf)) if os.path.exists(os.path.join(LOGDIR, mf)) else 0
+        if ".log" in files and not os.path.isfile(logp):
+            files.pop(".log")
+        lm = activity_mtime(name, meta) or files[".meta"][0] / 1000000000
         st = eff_state(meta, lm, nowt)
         title = first_prompt(name)
-        out.append({
+        recent = recent_task_activity(name, meta) if meta.get("state") in LIVE_STATES else []
+        activity = (dict(recent[0], age_sec=max(0, int(nowt - recent[0]["epoch"])))
+                    if recent else _activity.summary(logp) if meta.get("state") not in LIVE_STATES else {})
+        started = task_started_at(meta)
+        row = {
             "name": name,
             "state": st,
             "engine": meta.get("engine", "?"),
@@ -448,21 +553,28 @@ def list_tasks():
             "dir": meta.get("dir", ""),
             "parent": meta.get("parent", ""),
             "title": title,
-            "act": activity_emoji(name, st),
+            "act": activity_emoji(name, st, activity),
             "topic": topic_emoji(title),
             "files": meta.get("files", "0"),
             "exit": meta.get("exit", ""),
             "session": (meta.get("session", "") or "")[:8],
             "started": meta.get("started", ""),
-            "age_sec": task_age(meta, nowt) if st in LIVE_STATES else None,
+            "started_at": started,
+            "age_sec": max(0, int(nowt - started)) if st in LIVE_STATES and started is not None else None,
             "kind": meta.get("kind", ""),  # "api-test" for agent.sh test-api tasks, else ""
             "timeout": meta.get("timeout", ""),  # set when the step watchdog killed the task (exit 124)
             "reason": _activity.redact(meta.get("reason", ""))[:500],
             "idle_sec": int(nowt - lm) if lm else None,
             "updated": lm,
             "queued": queued_messages(name),
-            "last_activity": _activity.summary(logp),
-        })
+            "last_activity": activity,
+            "paths": task_paths(name, meta, files),
+        }
+        out.append(row)
+        # Live rows need process checks. Raw logs still need their normal expiry checks.
+        if meta and meta.get("state") not in LIVE_STATES and ".log" not in files:
+            cached[name] = (files, dict(row), nowt)
+    _TASK_LIST_CACHE = (LOGDIR, cached)
     out.sort(key=lambda t: t["updated"] or 0, reverse=True)
     return resolve_tree(out)
 
@@ -635,6 +747,7 @@ def _parse_jsonl(lines):
     are skipped, never fatal. A tool call that has started but not finished yet is shown with
     status "running" and completed in place when its result arrives."""
     blocks, recognized, last_tool, by_id = [], 0, None, {}
+    claude_deltas = []
     def add_tool(block):
         nonlocal last_tool
         ident = block.get("id")
@@ -749,7 +862,15 @@ def _parse_jsonl(lines):
                         add_tool(_tool(c.get("name"), _jtext(c.get("input")), status="running",
                                        ident=("cl:" + c["id"]) if isinstance(c.get("id"), str) else None))
             elif isinstance(content, str):
-                _text_block(blocks, content)
+                if t == "acp.delta" and content:
+                    if blocks and blocks[-1]["type"] == "text":
+                        blocks[-1]["text"] += content
+                    else:
+                        blocks.append({"type": "text", "text": content})
+                elif t in ("acp.partial", "acp.final"):
+                    _append_dialog_answer(blocks, content)
+                else:
+                    _text_block(blocks, content)
             for tc in (o.get("tool_calls") or []):
                 fn = (tc or {}).get("function") or {}
                 add_tool(_tool(fn.get("name"), str(fn.get("arguments") or ""), status="running",
@@ -769,6 +890,8 @@ def _parse_jsonl(lines):
         # --- claude stream-json envelope: {"type":"assistant","message":{"content":[...]}}
         elif t in ("assistant", "user") and isinstance(o.get("message"), dict):
             recognized += 1
+            if t == "assistant":
+                claude_deltas.clear()
             content = (o["message"] or {}).get("content")
             if isinstance(content, list):
                 for c in content:
@@ -794,8 +917,25 @@ def _parse_jsonl(lines):
                             close(target, res, "error" if c.get("is_error") else "ok")
             elif isinstance(content, str) and t == "assistant":
                 _text_block(blocks, content)
-        elif t in ("system", "result", "stream_event", "rate_limit_event"):
+        elif t == "result" and isinstance(o.get("result"), str):
             recognized += 1
+            if o.get("is_error"):
+                blocks.append({"type": "system", "text": o["result"]})
+            else:
+                claude_deltas.clear()
+                _append_dialog_answer(blocks, o["result"])
+        elif t == "stream_event" and isinstance(o.get("event"), dict):
+            recognized += 1
+            event = o["event"]
+            if event.get("type") == "message_start":
+                claude_deltas.clear()
+            delta = event.get("delta")
+            if (event.get("type") == "content_block_delta" and isinstance(delta, dict) and
+                    delta.get("type") == "text_delta" and isinstance(delta.get("text"), str)):
+                claude_deltas.append(delta["text"])
+        elif t in ("system", "result", "rate_limit_event"):
+            recognized += 1
+    _text_block(blocks, "".join(claude_deltas))
     return blocks if recognized else None
 
 
@@ -839,25 +979,27 @@ def _parse_codex_plaintext(lines):
     flush()
     return blocks
 
-def parse_output_blocks(text):
+def parse_output_blocks(text, engine=None, keep_noise=True):
     """One step's raw output -> ordered blocks (text / tool / thinking / user_text).
     Never raises; unrecognised content comes back as a single raw text block."""
     try:
         lines = text.split("\n")
         blocks = _parse_jsonl(lines)
-        if blocks is not None:
+        if blocks:
             return blocks
-        if any(l in _CODEX_MARKS for l in lines):
-            return _parse_codex_plaintext(lines)
+        if engine in (None, "", "?", "codex") and any(l in _CODEX_MARKS for l in lines):
+            blocks = _parse_codex_plaintext(lines)
+            if blocks:
+                return blocks
         blocks = []
         # Launcher chrome (activity echoes) is not part of the conversation.
         kept = [l for l in lines if not _NOISE_LINE.match(l)]
-        _text_block(blocks, "\n".join(kept) if any(l.strip() for l in kept) else text)
+        _text_block(blocks, "\n".join(kept) if any(l.strip() for l in kept) else text if keep_noise else "")
         return blocks
     except Exception:
         return [{"type": "text", "text": text}] if text else []
 
-def parse_dialog(text, log_mtime=0, now=None):
+def parse_dialog(text, log_mtime=0, now=None, engine=None):
     """Whole .log -> ordered step list. A step is one run/reply: its prompt, its parsed output
     blocks, its start timestamp and (when derivable) its duration. Duration sources, in order:
     the NEXT step's header timestamp (real measured interval), else the log's mtime for the
@@ -885,14 +1027,25 @@ def parse_dialog(text, log_mtime=0, now=None):
             section = "prompt"
             cur["prompt_label"] = line[2:-1]
         elif line == _OUT_MARK:
-            section = "out"  # repeated markers (provider cleanup chrome) just re-enter output
+            if section == "out" and cur["kind"] != "log":
+                cur["out_lines"].append(line)
+            section = "out"
         elif section == "prompt":
-            cur["prompt_lines"].append(line)
+            cur["prompt_lines"].append(_OUT_MARK if line == _OUT_MARK + " " else line)
         elif section == "out":
             cur["out_lines"].append(line)
     for i, st in enumerate(steps):
         st["prompt"] = "\n".join(st.pop("prompt_lines")).strip()
-        blocks = parse_output_blocks("\n".join(st.pop("out_lines")))
+        output = "\n".join(st.pop("out_lines"))
+        # A wrapper turn writes the canonical answer after a second output marker.
+        # It can follow structured tool events and may itself contain literal JSON.
+        stream, marker, answer = ("\n" + output + "\n").rpartition("\n" + _OUT_MARK + "\n")
+        blocks = parse_output_blocks(stream.strip("\n") if marker else output, engine,
+                                     keep_noise=not bool(marker and answer.strip()))
+        if marker:
+            answer = "\n".join(_OUT_MARK if line == _OUT_MARK + " " else line
+                               for line in answer.strip("\n").split("\n"))
+            _append_dialog_answer(blocks, answer)
         if not st["prompt"] and blocks and blocks[0]["type"] == "user_text":
             st["prompt"] = blocks.pop(0)["text"]  # legacy log: the 'user' block IS the prompt
         st["blocks"] = [b for b in blocks if b["type"] != "user_text"] or blocks
@@ -905,55 +1058,119 @@ def parse_dialog(text, log_mtime=0, now=None):
                 b["duration"] = fmt_dur(b["dur_ms"] / 1000.0)
     return steps
 
+
+def _append_dialog_answer(blocks, answer):
+    answer = answer.strip("\n")
+    normalized = answer.strip()
+    if not normalized:
+        return
+    for block in reversed(blocks):
+        if block["type"] == "text":
+            text = block["text"].strip()
+            if text.endswith(normalized):
+                return
+            if text and normalized.endswith(text):
+                block["text"] = answer
+                return
+            break
+    blocks.append({"type": "text", "text": answer})
+
 _DIALOG_BLOCK_CAP = 20000  # chars per block in the default (non-full) payload
 _DIALOG_STEP_LIMIT = 30    # steps in the default payload; full=1 lifts both caps
-_DIALOG_CACHE = {}         # single-slot: the panel views one task at a time
+_DIALOG_CACHE = OrderedDict()
+_DIALOG_CACHE_LOCK = threading.Lock()
+_DIALOG_CACHE_BYTES = 16 * 1024 * 1024
+_DIALOG_CACHE_ENTRIES = 12
 _DIALOG_PAGE_CAP = 1000    # largest explicit ?limit= page ("load earlier" grows it by 30)
 _PENDING_CAP = 20          # queued inbox messages shown under the chat
 _PENDING_TEXT_CAP = 4000
 
-def dialog_payload(name, full=False, offset=None, limit=None):
+def _dialog_file_stamp(path):
+    try:
+        stat = os.stat(path)
+        return stat.st_mtime_ns, stat.st_size, stat.st_ino
+    except OSError:
+        return 0, 0, 0
+
+
+def _dialog_file_text(path):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as handle:
+            return handle.read()
+    except OSError:
+        return ""
+
+
+def dialog_payload(name, full=False, offset=None, limit=None, since=None):
     """Structured conversation for the chat tab. Default payload = the LAST
     _DIALOG_STEP_LIMIT steps with oversized blocks capped (has_more flags the rest);
     full=1 returns every step and every byte — the 'show the whole dialog' control.
     Parsed steps are cached keyed by (mtime, size) so the 3s auto-refresh re-parses only
     when the log actually changed."""
-    try:
-        logp = safe_task_path(name, ".log")
-        if logp is None:
-            raise ValueError("invalid task name")
-        st_ = os.stat(logp)
-        mtime, size = st_.st_mtime, st_.st_size
-    except OSError:
-        mtime, size = 0, 0
+    logp = safe_task_path(name, ".log")
+    if logp is None:
+        raise ValueError("invalid task name")
     now = time.time()
     meta = read_meta(name)
     state = eff_state(meta, activity_mtime(name, meta), now)
     answer_path = safe_task_path(name, ".answer")
-    try:
-        answer_stat = os.stat(answer_path) if answer_path else None
-        answer_key = (answer_stat.st_mtime_ns, answer_stat.st_size) if answer_stat else (0, 0)
-    except OSError:
-        answer_key = (0, 0)
-    key = (name, mtime, size, answer_key)
-    hit = _DIALOG_CACHE.get("parsed")
-    if hit and hit[0] == key:
-        steps = hit[1]
+    prompt_path = safe_task_path(name, ".original.prompt")
+    log_key, answer_key, prompt_key = map(_dialog_file_stamp, (logp, answer_path, prompt_path))
+    mtime, size = log_key[0] / 1000000000, log_key[1]
+    engine, model = meta.get("engine", "?"), meta.get("model", "?")
+    parent = meta.get("parent", "")
+    paths = task_paths(name, meta)
+    activity_key = _dialog_file_stamp(safe_task_path(name, ".activity.jsonl"))
+    activity_meta = tuple(meta.get(field, "") for field in ("last_activity", "activity_epoch", "partial_result"))
+    pending = pending_messages(name)
+    outcome = None if state in LIVE_STATES else {"state": state, "exit": meta.get("exit", ""),
+                "reason": _activity.redact(meta.get("reason", ""))[:500]}
+    key = (logp, log_key, answer_key, prompt_key, engine, state in LIVE_STATES)
+    revision = hashlib.sha256(json.dumps((key, state, model, parent, pending, outcome, paths, activity_key, activity_meta,
+                                         full, offset, limit)).encode("utf-8")).hexdigest()
+    if since == revision:
+        return {"name": name, "unchanged": True, "revision": revision, "now": now}
+    with _DIALOG_CACHE_LOCK:
+        hit = _DIALOG_CACHE.get(key)
+        if hit is not None:
+            _DIALOG_CACHE.move_to_end(key)
+    if hit is not None:
+        steps = hit[0]
     else:
-        steps = parse_dialog(read_log(name), mtime, now)
-        if not size and answer_key[1]:
-            try:
-                with open(answer_path, encoding="utf-8", errors="replace") as handle:
-                    answer = handle.read()
-                # The retained answer is a text block, never interpreted as provider JSON.
-                steps = [{"kind": "result", "prompt": "", "blocks": [{"type": "text", "text": answer}],
-                          "epoch": None, "ts": "", "info": "", "prompt_label": "",
-                          "duration_s": None, "duration": ""}]
-            except OSError:
-                pass
+        steps = parse_dialog(read_log(name), mtime, now, engine)
+        if not any(step["kind"] == "run" and step["prompt"] for step in steps):
+            prompt = _dialog_file_text(prompt_path) if prompt_key[1] else ""
+        else:
+            prompt = ""
+        answer = ""
+        if answer_key[1] and (not steps or (state not in LIVE_STATES and
+                                             not any(b["type"] == "text" for b in steps[-1]["blocks"]))):
+            answer = _dialog_file_text(answer_path)
+        if not steps and (prompt or answer):
+            steps.append({"kind": "run" if prompt else "result", "prompt": prompt, "blocks": [],
+                          "epoch": None, "ts": "", "info": "", "prompt_label": "PROMPT" if prompt else "",
+                          "duration_s": None, "duration": ""})
+        elif prompt:
+            steps.insert(0, {"kind": "run", "prompt": prompt, "blocks": [], "epoch": None,
+                             "ts": "", "info": "", "prompt_label": "PROMPT", "duration_s": None, "duration": ""})
+        if answer:
+            _append_dialog_answer(steps[-1]["blocks"], answer)
         steps = _redact_steps(steps)
-        _DIALOG_CACHE.clear()
-        _DIALOG_CACHE["parsed"] = (key, steps)
+        weight = size + answer_key[1] + prompt_key[1]
+        if weight <= _DIALOG_CACHE_BYTES:
+            with _DIALOG_CACHE_LOCK:
+                _DIALOG_CACHE[key] = (steps, weight)
+                _DIALOG_CACHE.move_to_end(key)
+                while (len(_DIALOG_CACHE) > _DIALOG_CACHE_ENTRIES or
+                       sum(entry[1] for entry in _DIALOG_CACHE.values()) > _DIALOG_CACHE_BYTES):
+                    _DIALOG_CACHE.popitem(last=False)
+    activity = recent_task_activity(name, meta, count=8) if activity_key[1] or activity_meta[0] or state in LIVE_STATES else []
+    preview = ""
+    if meta.get("state") in LIVE_STATES and activity_meta[2]:
+        candidate = _activity.redact(activity_meta[2])
+        answer = " ".join(block["text"] for block in steps[-1]["blocks"] if block["type"] == "text") if steps else ""
+        if candidate not in " ".join(answer.split()):
+            preview = candidate
     total = len(steps)
     if full:
         off, lim = 0, total
@@ -976,15 +1193,13 @@ def dialog_payload(name, full=False, offset=None, limit=None):
                 blocks.append(b)
             st["blocks"] = blocks
         out.append(st)
-    return {"name": name, "state": state, "engine": meta.get("engine", "?"),
-            "model": meta.get("model", "?"), "total_steps": total, "offset": off,
+    return {"name": name, "state": state, "engine": engine, "revision": revision,
+            "model": model, "total_steps": total, "offset": off,
             "has_more": off > 0, "steps": out, "now": now,
             "mtime": mtime or (answer_key[0] / 1000000000), "log_size": size,
             "raw_log_available": bool(size), "limit": lim,
-            "parent": meta.get("parent", ""), "pending": pending_messages(name),
-            "outcome": None if state in LIVE_STATES else {
-                "state": state, "exit": meta.get("exit", ""),
-                "reason": _activity.redact(meta.get("reason", ""))[:500]}}
+            "parent": parent, "pending": pending, "outcome": outcome, "paths": paths,
+            "activity": activity, "partial_reply": preview}
 
 
 def _redact_steps(steps):
@@ -1294,7 +1509,7 @@ def _receipt_view(store, name, reference=None):
         return dict(unknown, status="unavailable", error="Receipt journal corrupt, unsupported, oversized or unreadable; counts unknown.")
 
 
-def fleet_payload(parent=None, group=None, limit=100):
+def fleet_payload(parent=None, group=None, limit=100, engine=None):
     """Bounded, cached metadata only: never scan a workspace or launch a provider."""
     from neoxider_agents.ux_tracking import globs_overlap
     def absolute_pattern(directory, pattern):
@@ -1305,6 +1520,8 @@ def fleet_payload(parent=None, group=None, limit=100):
         _events.valid_parent(parent)
     if group is not None and (not isinstance(group, str) or len(group) > 512):
         raise ValueError("invalid group filter")
+    if engine is not None and (not isinstance(engine, str) or not re.fullmatch(r"[A-Za-z0-9._?-]{1,64}", engine)):
+        raise ValueError("invalid engine filter")
     limit = min(_events.bounded_limit(limit), FLEET_TASK_CAP)
     names, scanned, incomplete = [], 0, False
     try:
@@ -1320,7 +1537,7 @@ def fleet_payload(parent=None, group=None, limit=100):
                         names.append(name)
     except FileNotFoundError:
         pass
-    store, rows, parents, groups = _StateStore(LOGDIR), [], set(), set()
+    store, rows, parents, groups, engines = _StateStore(LOGDIR), [], set(), set(), set()
     now = time.time()
     for name in sorted(names):
         try:
@@ -1329,9 +1546,12 @@ def fleet_payload(parent=None, group=None, limit=100):
             incomplete = True
             continue
         par, directory = meta.get("parent", ""), meta.get("dir", "")
+        provider = meta.get("engine", "unknown")[:64]
         parents.add(par[:128])
         groups.add(directory[:512])
-        if (parent is not None and par != parent) or (group is not None and directory != group):
+        engines.add(provider)
+        if ((parent is not None and par != parent) or (group is not None and directory != group) or
+                (engine is not None and provider != engine)):
             continue
         if len(rows) >= limit:
             incomplete = True
@@ -1346,7 +1566,8 @@ def fleet_payload(parent=None, group=None, limit=100):
         except (KeyError, TypeError, ValueError):
             cost = None
         rows.append({"name": name, "state": state, "parent": par[:128], "group": directory[:512],
-                     "engine": meta.get("engine", "unknown")[:64],
+                     "paths": task_paths(name, meta),
+                     "engine": provider,
                      "model_requested": (meta.get("model_requested", meta.get("requested_model")) or "")[:128] or None,
                      "model_resolved": (meta.get("resolved_model") or "")[:128] or None,
                      "model_legacy": meta.get("model", "")[:128],
@@ -1401,8 +1622,8 @@ def fleet_payload(parent=None, group=None, limit=100):
             else "active" if state in ("running", "idle") else "attention"
         summary[bucket] += 1
     payload = {"tasks": rows, "summary": summary, "summary_scope": "returned page",
-               "parents": sorted(parents)[:64], "groups": sorted(groups)[:64],
-               "incomplete": incomplete or len(parents) > 64 or len(groups) > 64,
+               "parents": sorted(parents)[:64], "groups": sorted(groups)[:64], "engines": sorted(engines)[:64],
+               "incomplete": incomplete or len(parents) > 64 or len(groups) > 64 or len(engines) > 64,
                "comparison_incomplete": comparison_incomplete,
                "attribution": "Cached deltas and declared scopes do not prove authorship or enforce writes."}
     while rows and len(json.dumps(payload).encode("utf-8")) > FLEET_JSON_CAP:
@@ -2346,6 +2567,8 @@ class H(BaseHTTPRequestHandler):
         b = body if isinstance(body, bytes) else body.encode("utf-8")
         self.send_response(code)
         self.send_header("Content-Type", ctype + "; charset=utf-8")
+        if ctype == "text/html" or self.path.startswith("/api/"):
+            self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header(
             "Content-Security-Policy",
@@ -2356,7 +2579,10 @@ class H(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(b)))
         self._maybe_set_token_cookie()
         self.end_headers()
-        self.wfile.write(b)
+        try:
+            self.wfile.write(b)
+        except ConnectionError:
+            pass  # browser navigation or switching tasks cancelled the request
 
     def do_GET(self):
         if self._reject_unauthorized():
@@ -2368,7 +2594,8 @@ class H(BaseHTTPRequestHandler):
         if u.path in ("/", "/index.html"):
             try:
                 with open(HTML, "rb") as f:
-                    self._send(200, f.read(), "text/html")
+                    self._send(200, f.read().replace(b"__GUI_DIALOG_SCOPE__", GUI_DIALOG_SCOPE.encode("ascii")),
+                               "text/html")
             except OSError:
                 self._send(500, "gui.html not found")
         elif u.path == "/api/tasks":
@@ -2378,7 +2605,8 @@ class H(BaseHTTPRequestHandler):
         elif u.path == "/api/fleet":
             try:
                 result = fleet_payload((q.get("parent") or [None])[0],
-                                       (q.get("group") or [None])[0], (q.get("limit") or ["100"])[0])
+                                       (q.get("group") or [None])[0], (q.get("limit") or ["100"])[0],
+                                       (q.get("engine") or [None])[0])
                 self._send(200, json.dumps(result))
             except (ValueError, OSError):
                 self._send(400, json.dumps({"error": "invalid fleet filter or unreadable state"}))
@@ -2426,12 +2654,14 @@ class H(BaseHTTPRequestHandler):
                 return
             full = (q.get("full") or ["0"])[0] == "1"
             raw_limit = (q.get("limit") or [""])[0]
+            since = (q.get("since") or [""])[0]
             if raw_limit and not (raw_limit.isascii() and raw_limit.isdigit() and len(raw_limit) <= 6):
                 return self._send(400, json.dumps({"error": "limit must be a positive integer"}))
             try:
-                self._send(200, json.dumps(dialog_payload(name, full=full,
+                self._send(200, json.dumps(dialog_payload(name, full=full, since=since,
                                                           limit=int(raw_limit) if raw_limit else None)))
-            except Exception as e:  # never blank the pane: fall back to the raw log as one step
+            except Exception:  # keep a redacted fallback for damaged provider logs
+                fallback = _activity.redact(read_log(name))
                 self._send(200, json.dumps({"name": name, "state": "?", "engine": "?",
                                             "model": "?", "total_steps": 1, "offset": 0,
                                             "has_more": False, "now": time.time(),
@@ -2440,9 +2670,10 @@ class H(BaseHTTPRequestHandler):
                                                        "info": "", "i": 0, "prompt": "",
                                                        "prompt_label": "", "duration_s": None,
                                                        "duration": "",
-                                                       "blocks": [{"type": "text",
-                                                                   "text": read_log(name)}]}],
-                                            "parse_error": str(e)}))
+                                                       "blocks": [{"type": "text", "text": fallback if full else
+                                                                   fallback[:_DIALOG_BLOCK_CAP], "truncated":
+                                                                   not full and len(fallback) > _DIALOG_BLOCK_CAP}]}],
+                                            "parse_error": "Unable to read structured dialog"}))
         elif u.path == "/api/doctor":
             if (q.get("deep") or ["0"])[0] == "1":
                 # Explicit user action only: this costs a real model call and may take minutes.

@@ -15,6 +15,12 @@ const stateLabel = (st, idleSec) =>
   st === "stopped" ? t("chat.stopped") : st;
 const spin = text => `<span class="spinner"></span>${text ? " " + esc(text) : ""}`;
 
+function taskPathRows(paths = {}) {
+  return [[t("chat.workdir"), paths.workdir],
+    [t(paths.log_available ? "chat.log_path" : "chat.log_missing"), paths.log],
+    [t("chat.journal_path"), paths.journal]].filter(([, path]) => path);
+}
+
 function apiErrorMessage(err) {
   return String((err && err.message) || err || "request failed").slice(0, 500);
 }

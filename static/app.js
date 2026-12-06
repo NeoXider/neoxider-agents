@@ -160,19 +160,36 @@ async function loadProvider(force) {
 /* re-render whatever's currently dynamic when the language changes (static text is handled by
    applyI18n()'s data-i18n scan; these bits build their own HTML strings with t() baked in) */
 async function onLocaleChanged() {
-  if (fleetController && fleetController.active) await fleetController.refresh();
-  syncModels();
-  lastTreeHtml = "";
-  if (!SEL) await refresh();
-  if (SEL) {
-    lastLog = "";
-    const task = CURRENT_TASKS.get(SEL);
-    if (task) { fillComposerModels(task); renderOutbox(task.name); }
-    await refresh();
+  if (fleetController && fleetController.active) fleetController.refresh();
+  if (ENGINES.length) syncModels();
+  rerenderTree();
+  if (latestTaskList) renderActiveTasks(latestTaskList.tasks);
+  const task = CURRENT_TASKS.get(SEL) || dlgPreviewTask;
+  if (task) {
+    renderChatHeader(task);
+    rebuildChat({passive: true});
+    if (CURRENT_TASKS.has(task.name)) {
+      fillComposerModels(task);
+      updateComposer(task);
+      renderOutbox(task.name);
+    }
   }
   if (typeof syncBridgeModels === "function" && $("#brg-engine") && $("#brg-engine").options.length) {
     await syncBridgeModels();
     if (localStorage.getItem("agentgui_tab") === "bridge") await refreshBridgeTab();
+  }
+}
+
+function openFleetDialog(task) {
+  switchTab("tasks");
+  fleetController.activate(false);
+  if (CURRENT_TASKS.has(task.name)) select(task.name);
+  else {
+    SEL = task.name;
+    rememberSelection(task.name);
+    loadThread({name: task.name, state: task.state, engine: task.engine, parent: task.parent,
+      dir: task.group, paths: task.paths, model: task.model_resolved || task.model_legacy, files: task.delta?.count ?? "0"});
+    refresh();
   }
 }
 
@@ -186,6 +203,11 @@ document.querySelectorAll(".tabbtn[data-tab]").forEach(button =>
   button.addEventListener("click", () => {
     switchTab(button.dataset.tab);
     if (fleetController) fleetController.activate(button.dataset.tab === "fleet");
+    if (button.dataset.tab === "tasks") {
+      const task = CURRENT_TASKS.get(SEL);
+      if (task) loadThread(task);
+      refresh();
+    } else if (button.dataset.tab === "bridge" && $("#brg-engine").options.length) syncBridgeModels();
   }));
 $("#btn-add-project").addEventListener("click", () => openBrowse("add-project"));
 $("#btn-pick-field").addEventListener("click", () => openBrowse("pick-field"));
@@ -208,11 +230,18 @@ document.querySelectorAll("[data-close-modal]").forEach(button =>
   await initI18n();
   initThemeToggle();
   updateHistBadge();
-  await refresh(); // awaited once so CWD/ENGINES/PROVIDERS are populated before the API tab reads them
-  loadProvider();
-
   let savedTab = localStorage.getItem("agentgui_tab") || "tasks";
   if (!["tasks", "bridge", "fleet"].includes(savedTab)) savedTab = "tasks";
+  switchTab(savedTab);
+  if (fleetController) fleetController.activate(savedTab === "fleet");
+  if (savedTab === "tasks" && savedSelection) {
+    const snapshot = dialogSnapshot(savedSelection);
+    if (snapshot) {
+      SEL = savedSelection;
+      loadThread(snapshot.task);
+    }
+  }
+  await refresh(); // CWD/ENGINES/PROVIDERS are needed by the API form
   if (!$("#brg-engine").options.length) {
     // default the bridge provider to opencode + big-pickle when present (its dynamic catalog is the point)
     $("#brg-engine").replaceChildren(...ENGINES.map(engine => {
@@ -226,15 +255,18 @@ document.querySelectorAll("[data-close-modal]").forEach(button =>
       if (!$("#brg-model").value) $("#brg-model").value = "opencode/big-pickle";
     }
     $("#brg-dir").value = CWD;
-    syncBridgeModels();
+    if ($("#tabview-bridge").classList.contains("on")) syncBridgeModels();
   }
-  switchTab(savedTab);
-  if (fleetController) fleetController.activate(savedTab === "fleet");
 
-  setInterval(refresh, 3000);
+  setInterval(() => { if ($("#tabview-tasks").classList.contains("on")) refresh(); }, 3000);
+  setInterval(() => {
+    if (!$("#tabview-tasks").classList.contains("on")) return;
+    const task = CURRENT_TASKS.get(SEL) || dlgPreviewTask;
+    if (task && isLive(dlgData?.state || task.state)) loadThread(task);
+  }, 1000);
   setInterval(() => { if (fleetController && fleetController.active) fleetController.refresh(); }, 3000);
   setInterval(pollOutbox, 3000);
-  setInterval(() => loadProvider(), 15000);
+  setInterval(() => { if ($("#tabview-tasks").classList.contains("on")) loadProvider(); }, 15000);
   // keep the bridge list fresh (health/session) only while that tab is visible
   setInterval(() => { if (localStorage.getItem("agentgui_tab") === "bridge") refreshBridgeTab(); }, 4000);
 })();

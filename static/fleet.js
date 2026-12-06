@@ -64,7 +64,7 @@ class FleetController {
   label(key) { return this.t("fleet." + key); }
   init() {
     this.el("fleet-refresh").addEventListener("click", () => this.refresh());
-    for (const id of ["fleet-parent", "fleet-group"]) {
+    for (const id of ["fleet-parent", "fleet-group", "fleet-engine"]) {
       this.el(id).addEventListener("change", () => {
         this.select(null);
         this.tasks.clear();
@@ -99,7 +99,7 @@ class FleetController {
     const version = this.filterVersion || 0;
     const viewEpoch = this.viewEpoch;
     const params = new URLSearchParams();
-    for (const id of ["parent", "group"]) {
+    for (const id of ["parent", "group", "engine"]) {
       const value = this.el("fleet-" + id).value;
       if (value) params.set(id, value);
     }
@@ -111,6 +111,7 @@ class FleetController {
       this.current = true;
       this.options("fleet-parent", data.parents || []);
       this.options("fleet-group", data.groups || []);
+      this.options("fleet-engine", data.engines || []);
       this.el("fleet-summary").replaceChildren(...["active", "done", "attention", "error"].map(key =>
         this.node("span", `${this.label(key)}: ${data.summary[key] ?? "?"}`, "pill")));
       this.el("fleet-notice").textContent = this.label("page") + " · " +
@@ -139,8 +140,19 @@ class FleetController {
       const choose = this.node("button", `${task.name} · ${task.state}`);
       choose.addEventListener("click", () => this.select(task.name));
       card.appendChild(choose);
+      const dialog = this.node("button", this.label("open_dialog"), "mini ghost");
+      dialog.addEventListener("click", () => openFleetDialog(task));
+      card.appendChild(dialog);
       card.appendChild(this.node("p", `${task.parent || "—"} · ${task.group || "—"}`, "subtitle"));
       card.appendChild(this.node("p", `${task.engine} · ${this.label("requested")}: ${task.model_requested ?? this.label("unknown")} · ${this.label("resolved")}: ${task.model_resolved ?? this.label("unknown")}`));
+      if (task.paths) {
+        const paths = this.node("dl", undefined, "task-paths");
+        for (const [label, path] of taskPathRows(task.paths)) {
+          paths.appendChild(this.node("dt", label));
+          paths.appendChild(this.node("dd", path, "mono"));
+        }
+        card.appendChild(paths);
+      }
       const cost = task.cost || {};
       card.appendChild(this.node("p", `${this.label("cost")}: ${cost.amount == null ? this.label("unknown") : cost.amount + " " + cost.currency} · ${cost.provenance || this.label("unknown")}`, "subtitle"));
       const delta = task.delta || {};

@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-dialog-scope="__GUI_DIALOG_SCOPE__">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -28,7 +28,14 @@
 
 <div class="tabview on" id="tabview-tasks">
 <nav id="active-tasks" aria-labelledby="active-tasks-label" hidden>
-  <span id="active-tasks-label"></span>
+  <div class="active-toolbar">
+    <span id="active-tasks-label"></span>
+    <select id="active-sort" data-i18n-title="tree.active_sort" aria-label="Sort active tasks">
+      <option value="activity" data-i18n="tree.sort_activity">Last activity</option>
+      <option value="name" data-i18n="tree.sort_name">Alphabetical</option>
+      <option value="start" data-i18n="tree.sort_start">Start time</option>
+    </select>
+  </div>
   <div id="active-task-list"></div>
 </nav>
 <main>
@@ -113,6 +120,7 @@
     <div class="fleetfilters">
       <label><span data-i18n="fleet.parent">Parent</span><select id="fleet-parent" aria-label="Parent filter"></select></label>
       <label><span data-i18n="fleet.group">Project / group</span><select id="fleet-group" aria-label="Project / group filter"></select></label>
+      <label><span data-i18n="form.provider">Provider</span><select id="fleet-engine" aria-label="Provider filter"></select></label>
       <button id="fleet-refresh" data-i18n="fleet.refresh">Refresh fleet</button>
     </div>
     <div id="fleet-summary" role="status"></div>

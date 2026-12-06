@@ -27,10 +27,13 @@ const document = {
   documentElement: element(),
 };
 const storage = new Map();
+const snapshots = new Map();
+document.documentElement.dataset.dialogScope = "fixture-scope";
 const posted = [];
 const context = vm.createContext({
-  document, crypto, TextDecoder, URLSearchParams, console, setTimeout() {}, setInterval() {},
+  document, crypto, TextDecoder, URLSearchParams, AbortController, console, setTimeout() {}, setInterval() {},
   localStorage: {getItem: k => storage.get(k) ?? null, setItem: (k, v) => storage.set(k, String(v))},
+  sessionStorage: {getItem: k => snapshots.get(k) ?? null, setItem: (k, v) => snapshots.set(k, String(v))},
   window: {innerHeight: 800},
 });
 for (const file of ["util.js", "i18n.js", "tasktree.js", "fleet.js", "tree.js", "diff.js", "chat.js", "composer.js"]) {
@@ -182,11 +185,22 @@ assert.ok(strip.innerHTML.includes("s-idle") && strip.innerHTML.includes("codex/
   strip.innerHTML.includes("1m 35s") && strip.innerHTML.includes("tool · 20s"));
 assert.ok(!strip.innerHTML.includes("closed") && strip.innerHTML.includes("running&lt;img&gt;"));
 assert.equal(strip.scrollLeft, 50);
-run(`treeModel = buildTaskTree(__liveTasks); treeFilter = "hide-child"; treeStateFilter = "done";
+run(`CURRENT_TASKS = new Map(__liveTasks.map(task => [task.name, task]));
+  const realLoadThread = loadThread;
+  loadThread = task => { globalThis.openedTask = task.name; };
+  treeModel = buildTaskTree(__liveTasks); treeFilter = "hide-child"; treeStateFilter = "done";
   collapsed = new Set(["other"]); collapsedNodes = new Set(["parent"]);`);
 strip.listeners.click({target: {closest: () => ({dataset: {activeTask: "child"}})}});
 assert.ok(run('SEL === "child" && !collapsed.has("other") && !collapsedNodes.has("parent")'));
-assert.ok(run('!treeFilter && !treeStateFilter && revealActiveTask === "child"'));
+assert.ok(run('!treeFilter && !treeStateFilter && openedTask === "child"'));
+run(`__liveTasks[2].last_activity.epoch = 1; __liveTasks[2].started_at = 9;
+  __liveTasks[2].paths = {workdir: "/workspace/project", log: "/logs/child.log", log_available: true};
+  __liveTasks[3].last_activity = {epoch: 2, kind: "read", detail: "Read sources"};
+  __liveTasks[3].started_at = 8; renderActiveTasks(__liveTasks);`);
+assert.ok(strip.innerHTML.indexOf("running&lt;img&gt;") < strip.innerHTML.indexOf("child"));
+assert.match(strip.innerHTML, /\/workspace\/project.*\/logs\/child\.log/s);
+run(`activeSort.value = "start"; renderActiveTasks(__liveTasks);`);
+assert.ok(strip.innerHTML.indexOf("child") < strip.innerHTML.indexOf("running&lt;img&gt;"));
 run("renderActiveTasks([])");
 assert.equal(elements["#active-tasks"].hidden, true);
 
@@ -219,5 +233,13 @@ assert.deepEqual(JSON.parse(JSON.stringify(run(`receiptSteps({receipt: null})`))
   assert.equal(outbox.length, 1);
   assert.equal(outbox[0].id, sent.message_id);
   assert.equal(outbox[0].phase, "started");
+  run(`CURRENT_TASKS.clear(); dlgTask = "";
+    jget = async url => { globalThis.checkedUrl = url; return {unchanged: true}; };
+    rememberDialog(__task, {...__payload, revision: "cached-revision", requestQuery: "/api/dialog?task=orch&limit=30"}, 30);`);
+  const restoring = run("realLoadThread(__task)");
+  assert.match(elements["#chat"].innerHTML, /and the docs/);
+  assert.equal(elements["#replybar"].hidden, true);
+  await restoring;
+  assert.match(run("checkedUrl"), /since=cached-revision/);
   console.log("test_chat.js: ok");
 })().catch(err => { console.error(err); process.exit(1); });

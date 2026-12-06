@@ -12,7 +12,7 @@ const FLEET_I18N = {
   "fleet.refresh": "Refresh fleet", "fleet.all": "All", "fleet.active": "Active",
   "fleet.done": "Done", "fleet.attention": "Attention", "fleet.error": "Error",
   "fleet.page": "Summary of returned tasks", "fleet.partial": "Partial page / comparisons",
-  "fleet.stale": "Refresh failed; controls disabled", "fleet.select": "Select a task",
+  "fleet.stale": "Refresh failed; controls disabled", "fleet.select": "Select a task", "fleet.open_dialog": "Open dialog",
   "fleet.requested": "Requested", "fleet.resolved": "Resolved", "fleet.unknown": "unknown",
   "fleet.cost": "Cost", "fleet.delta": "Cached delta", "fleet.pending": "pending",
   "fleet.owns": "Declared scope", "fleet.overlap": "Possible declaration overlap",
@@ -48,11 +48,11 @@ function applyI18n(root) {
   });
 }
 
-async function loadLocale(code) {
+async function loadLocale(code, notify = true) {
   const requestId = ++localeRequestId;
   let loaded = {};
   try {
-    loaded = await jget("/locales/" + encodeURIComponent(code) + ".json");
+    loaded = code === DEFAULT_LOCALE ? FALLBACK_DATA : await jget("/locales/" + encodeURIComponent(code) + ".json");
   } catch (e) {
     loaded = {};
   }
@@ -60,20 +60,16 @@ async function loadLocale(code) {
   LOCALE_DATA = loaded;
   document.documentElement.lang = code;
   applyI18n();
-  if (typeof onLocaleChanged === "function") await onLocaleChanged();
+  if (notify && typeof onLocaleChanged === "function") await onLocaleChanged();
 }
 
 async function initI18n() {
-  try {
-    FALLBACK_DATA = await jget("/locales/" + DEFAULT_LOCALE + ".json");
-  } catch (e) {
-    FALLBACK_DATA = {};
-  }
-  try {
-    LOCALES = (await jget("/api/locales")).locales || [];
-  } catch (e) {
-    LOCALES = [{ code: "en", label: "English" }];
-  }
+  const [fallback, available] = await Promise.all([
+    jget("/locales/" + DEFAULT_LOCALE + ".json").catch(() => ({})),
+    jget("/api/locales").catch(() => ({locales: [{code: "en", label: "English"}]})),
+  ]);
+  FALLBACK_DATA = fallback;
+  LOCALES = available.locales || [];
   const picker = document.querySelector("#lang-picker");
   if (picker) {
     picker.replaceChildren(...LOCALES.map(locale => {
@@ -90,8 +86,8 @@ async function initI18n() {
       localStorage.setItem("agentgui_lang", picker.value);
       loadLocale(picker.value);
     });
-    await loadLocale(picker.value);
+    await loadLocale(picker.value, false);
   } else {
-    await loadLocale(localStorage.getItem("agentgui_lang") || DEFAULT_LOCALE);
+    await loadLocale(localStorage.getItem("agentgui_lang") || DEFAULT_LOCALE, false);
   }
 }

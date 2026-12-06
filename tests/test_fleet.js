@@ -42,7 +42,7 @@ function page(events, name = "one", seq = events.at(-1)?.seq || 0) {
 }
 function setup(api) {
   const fields = {};
-  for (const id of ["fleet-refresh", "fleet-parent", "fleet-group", "fleet-send", "fleet-summary",
+  for (const id of ["fleet-refresh", "fleet-parent", "fleet-group", "fleet-engine", "fleet-send", "fleet-summary",
     "fleet-notice", "fleet-tasks", "fleet-selected", "fleet-controls", "fleet-message",
     "fleet-control-status", "fleet-event-status", "fleet-receipts", "fleet-events"]) fields[id] = new Node();
   const root = {querySelector: selector => fields[selector.slice(1)]};

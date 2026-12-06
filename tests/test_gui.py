@@ -620,6 +620,45 @@ class DialogPayloadTests(unittest.TestCase):
         self.assertEqual(p["total_steps"], 0)
         self.assertEqual(p["steps"], [])
 
+    def test_all_engines_keep_answers_after_tool_events_or_log_expiry(self):
+        tool = json.dumps({"type": "tool_use", "part": {"tool": "read", "state": {"status": "completed"}}})
+        answer = '{"type":"error","message":"literal answer"}'
+        for engine in ("codex", "opencode", "claude", "kimi", "gemini", "devin", "junie"):
+            with self.subTest(engine=engine):
+                self._write_task(engine, CURRENT_LOG.replace("session id: 019ff", tool).replace("Done, all green.", answer))
+                with open(os.path.join(self.scratch, engine + ".meta"), "w", encoding="utf-8") as handle:
+                    handle.write("engine=%s\nstate=done\n" % engine)
+                for suffix, value in ((".answer", answer), (".original.prompt", "fix the tests")):
+                    with open(os.path.join(self.scratch, engine + suffix), "w", encoding="utf-8") as handle:
+                        handle.write(value)
+                payload = gui.dialog_payload(engine)
+                self.assertEqual((payload["engine"], payload["steps"][0]["prompt"]), (engine, "fix the tests"))
+                self.assertEqual([block["type"] for block in payload["steps"][0]["blocks"]], ["tool", "text"])
+                self.assertEqual(payload["steps"][0]["blocks"][-1]["text"], answer)
+                os.unlink(os.path.join(self.scratch, engine + ".log"))
+                retained = gui.dialog_payload(engine, since=payload["revision"])
+                self.assertEqual(retained["steps"][0]["prompt"], "fix the tests")
+                self.assertEqual(retained["steps"][0]["blocks"], [{"type": "text", "text": answer}])
+
+    def test_revision_skips_unchanged_payload_and_tracks_outcome_and_page(self):
+        self._write_task("t", CURRENT_LOG)
+        first = gui.dialog_payload("t", limit=30)
+        unchanged = gui.dialog_payload("t", limit=30, since=first["revision"])
+        self.assertTrue(unchanged["unchanged"])
+        self.assertNotIn("steps", unchanged)
+        self.assertIn("steps", gui.dialog_payload("t", limit=60, since=first["revision"]))
+        with open(os.path.join(self.scratch, "t.meta"), "a", encoding="utf-8") as handle:
+            handle.write("exit=17\nreason=provider stopped\n")
+        changed = gui.dialog_payload("t", limit=30, since=first["revision"])
+        self.assertNotEqual(changed["revision"], first["revision"])
+        self.assertEqual(changed["outcome"]["exit"], "17")
+
+    def test_claude_text_delta_appears_before_final_message(self):
+        event = {"type": "stream_event", "event": {"type": "content_block_delta",
+                 "delta": {"type": "text_delta", "text": "New answer"}}}
+        blocks = gui.parse_dialog(_jsonl_log([event]), engine="claude")[0]["blocks"]
+        self.assertEqual(blocks, [{"type": "text", "text": "New answer"}])
+
     def test_endpoint_serves_dialog_json(self):
         """H.do_GET for /api/dialog, driven through a fake handler (no real socket)."""
         self._write_task("t4", CURRENT_LOG)
@@ -1885,6 +1924,32 @@ class RetainedTaskTests(unittest.TestCase):
         self.assertEqual(gui.task_state("retained")[0], "idle")
         self.assertEqual(gui.list_tasks()[0]["state"], "idle")
 
+    def test_native_task_rejects_a_reused_launcher_pid(self):
+        same_pid = str(os.getpid())
+        self.assertTrue(gui.pid_alive({"pid": same_pid, "winpid": same_pid}))
+        self.assertFalse(gui.pid_alive({"pid": same_pid, "winpid": same_pid, "core_version": "2",
+                                        "pid_start": "stale identity"}))
+
+    def test_recorded_live_activity_and_partial_reply_survive_missing_log(self):
+        gui.pid_alive = lambda _meta: True
+        self.write(".meta", "state=running\nengine=opencode\ndir=%s\nactivity_epoch=%s\n"
+                   "last_activity=command Reading sources\npartial_result=Working through the sources\n"
+                   % (self.scratch, gui.time.time()))
+        row = gui.list_tasks()[0]
+        self.assertEqual(row["last_activity"]["detail"], "command Reading sources")
+        self.assertEqual(row["paths"]["workdir"], self.scratch)
+        self.assertFalse(row["paths"]["log_available"])
+        self.assertTrue(row["paths"]["journal"].endswith("retained.meta"))
+        dialog = gui.dialog_payload("retained")
+        self.assertEqual(dialog["activity"][0]["detail"], "command Reading sources")
+        self.assertEqual(dialog["partial_reply"], "Working through the sources")
+        self.write(".activity.jsonl", json.dumps({"recorded_at": gui.time.time() + 1,
+                   "kind": "edited", "detail": "Updated example"}) + "\n")
+        self.write(".md", "Journal")
+        updated = gui.dialog_payload("retained", since=dialog["revision"])
+        self.assertEqual(updated["activity"][0]["detail"], "Updated example")
+        self.assertTrue(updated["paths"]["journal"].endswith("retained.md"))
+
     def test_digest_activity_emoji_survives_pruned_raw_log(self):
         event = {"recorded_at": gui.time.time(), "event": {"type": "item.completed", "item": {
             "type": "file_change", "changes": [{"kind": "update", "path": "test.py"}]}}}
@@ -1958,13 +2023,14 @@ class RetainedGuiDefectProofTests(unittest.TestCase):
         with open(GUI_PATH, encoding="utf-8") as handle:
             source = handle.read()
         defects = [
-            ("answer", "if not size and answer_key[1]:", "if False and answer_key[1]:",
+            ("answer", "answer = _dialog_file_text(answer_path)", 'answer = ""',
              "test_final_answer_survives_pruning_without_becoming_provider_json"),
-            ("cache", "key = (name, mtime, size, answer_key)", "key = (name, mtime, size)",
+            ("cache", "key = (logp, log_key, answer_key, prompt_key, engine, state in LIVE_STATES)",
+             "key = (logp, log_key, prompt_key, engine, state in LIVE_STATES)",
              "test_retained_answer_cache_refreshes_when_answer_changes"),
             ("cap", 'b[fld] = v[:_DIALOG_BLOCK_CAP]', 'b[fld] = v',
              "test_retained_answer_obeys_default_payload_cap"),
-            ("title", 'path = safe_task_path(name, ".original.prompt")', 'path = None',
+            ("title", '\n    path = safe_task_path(name, ".original.prompt")', '\n    path = None',
              "test_prompt_title_survives_pruned_and_rotated_logs"),
             ("activity", 'epoch = float(meta.get("activity_epoch") or 0)', 'epoch = 0',
              "test_retained_activity_is_the_liveness_clock"),
@@ -1977,7 +2043,7 @@ class RetainedGuiDefectProofTests(unittest.TestCase):
             ("progress", 'if data.get("progress"): args += ["--progress"]',
              'if data.get("progress"): args += ["-p"]',
              "test_gui_progress_is_opt_in_and_uses_unambiguous_flag"),
-            ("gui-ttl", '_prune_task(_StateStore(LOGDIR), name, d)', 'pass',
+            ("gui-ttl", '_prune_task(store or _StateStore(LOGDIR), name, d)', 'pass',
              "test_gui_read_prunes_expired_log_preserves_answer_and_honors_opt_ins"),
         ]
         global gui
