@@ -163,7 +163,7 @@ def normalize(info, engine):
     return info
 
 
-def render(results, deep_engines, deep, generated, refusals):
+def render(results, deep_engines, deep, generated, refusals=None):
     lines = ["=== engines (CLI) ==="]
     for row in results:
         engine = row["engine"]
@@ -175,6 +175,9 @@ def render(results, deep_engines, deep, generated, refusals):
             lines.append("  %-9s ok   %s" % (engine, row.get("version") or "?"))
             if row.get("login"):
                 lines.append("  %-9s auth %s" % (engine, row["login"]))
+    if refusals is None:
+        from .providers import known_limits
+        refusals = known_limits(now=generated)
     for engine, row in sorted(refusals.items()):
         left = int(row["until"] - generated)
         remaining = "resets in %dd%02dh" % (left // 86400, left % 86400 // 3600) if left >= 86400 else "resets in %dh%02dm" % (left // 3600, left % 3600 // 60)
