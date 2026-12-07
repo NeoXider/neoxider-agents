@@ -303,7 +303,7 @@ def doctor(store, opts, args, single=False):
     for row in results:
         refusal = refusals.get(row["engine"])
         if refusal:
-            row["limit_refusal"] = dict(resets_at=epoch(refusal.get("resets_epoch")),
+            row["limit_refusal"] = dict(resets_at=epoch(refusal.get("resets_epoch")), until=epoch(refusal.get("until")),
                                         reset=refusal.get("resets") or None)
     raw = render(results, deep_engines, opts.get("--deep"), generated, refusals)
     raw += failed_tasks(store)

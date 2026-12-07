@@ -13,42 +13,49 @@ function doctorEsc(s) { const x = document.createElement("span"); x.textContent 
 function doctorWindowName(w) { return w.label || (w.window_minutes ? (w.window_minutes % 1440 === 0 ? (w.window_minutes / 1440) + "d" : (w.window_minutes / 60) + "h") : t("doctor.window")); }
 function doctorReset(w) { if (!w.resets_at) return ""; const sec = Math.max(0, Math.floor(w.resets_at - Date.now() / 1000)); if (!sec) return t("doctor.reset_soon"); const h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60); return t("doctor.reset_in").replace("{time}", h + "h " + m + "m"); }
 function doctorTokens(n) { if (n >= 1e9) return (n / 1e9).toFixed(1) + "B"; if (n >= 1e6) return (n / 1e6).toFixed(1) + "M"; if (n >= 1e3) return Math.round(n / 1e3) + "k"; return String(n || 0); }
+function doctorWindowExpired(window, now = Date.now() / 1000) {
+  return !!window.stale || (Number.isFinite(window.resets_at) && window.resets_at > 0 && window.resets_at <= now);
+}
 function renderDoctor(d) {
   const p = $("#doc"), engines = d.engines || [];
   const status = d.cached ? t("doctor.cached") : t(d.refreshing ? "doctor.checking" : "doctor.refresh_failed");
   let h = '<div class="doctor-status">' + status + (d.refreshing ? " · " + t("doctor.stale") : "") + '</div><div class="doctor-limits">';
-  const engineRows = [];
+  const engineRows = [], now = Date.now() / 1000;
   for (const e of engines) {
     const title = PROVIDERS[e.engine]?.label || e.engine;
     const limits = e.limits || {};
     const windows = limits.windows?.length ? limits.windows : [limits.primary, limits.secondary].filter(Boolean);
     const estimate = e.usage?.windows || [];
+    const refusal = e.limit_refusal;
+    const refusalUntil = refusal?.until ?? refusal?.resets_at;
+    const limited = refusal && (Number.isFinite(refusalUntil) ? refusalUntil > now : !d.stale);
     for (const w of windows) {
       const percent = w.used_percent ?? w.utilization;
-      const used = typeof percent === "number" && Number.isFinite(percent) ? Math.max(0, Math.min(100, percent)) : null;
+      const expired = doctorWindowExpired(w, now);
+      const used = !expired && !limited && typeof percent === "number" && Number.isFinite(percent)
+        ? Math.max(0, Math.min(100, percent)) : null;
       const cls = used >= 80 ? "hi" : used >= 55 ? "mid" : "";
       const remaining = used === null ? null : 100 - used;
       const text = remaining === null ? t("doctor.no_limit_data") : Math.round(remaining) + "% " + t("doctor.remaining");
-      const expired = w.stale || (w.resets_at && w.resets_at <= Date.now() / 1000);
       const observed = Number.isFinite(limits.fetched_at) && limits.fetched_at > 0
         ? new Date(limits.fetched_at * 1000).toLocaleString() : "";
       const details = [used === null || limits.source === "provider" ? "" : t("doctor.recorded"),
-        used === null ? "" : observed,
+        observed,
         expired ? t("doctor.window_expired") : doctorReset(w)].filter(Boolean).join(" · ");
       h += `<div class="doctor-limit"><div class="doctor-limit-head"><span>${doctorEsc(title + " · " + doctorWindowName(w))}</span><span>${doctorEsc(text)}</span></div>
         ${remaining === null ? "" : '<div class="bar"><i class="' + cls + '" style="width:' + remaining + '%"></i></div>'}
         <div class="doctor-limit-meta">${doctorEsc(details)}</div></div>`;
     }
-    if (e.limit_refusal) {
-      const reset = doctorReset(e.limit_refusal) || e.limit_refusal.reset || t("doctor.no_limit_data");
-      h += `<div class="doctor-limit"><div class="doctor-limit-head"><span>${doctorEsc(title + " · " + t("doctor.limit_refusal"))}</span><span>${doctorEsc(reset)}</span></div></div>`;
+    if (limited) {
+      const reset = doctorReset(refusal) || refusal.reset || "";
+      h += `<div class="doctor-limit"><div class="doctor-limit-head"><span>${doctorEsc(title + " · " + t("doctor.limit_refusal"))}</span><span>${doctorEsc(t("doctor.limit_exhausted"))}</span></div>${reset ? `<div class="doctor-limit-meta">${doctorEsc(reset)}</div>` : ""}</div>`;
     }
     if (!windows.length && estimate.length) {
       h += `<div class="doctor-limit"><div class="doctor-limit-head"><span>${doctorEsc(title + " · " + t("doctor.estimate"))}</span><span>${t("doctor.no_limit_data")}</span></div>`;
       h += estimate.map(w => '<div class="doctor-limit-meta">' + doctorEsc(doctorWindowName(w) + ': ' + doctorTokens(w.input_output_tokens) + ' ' + t("doctor.input_output") + ' +' + doctorTokens(w.cache_tokens) + ' ' + t("doctor.cache")) + '</div>').join("");
       h += '<div class="doctor-note">' + doctorEsc(e.note || t("doctor.estimate_note")) + '</div></div>';
     }
-    const hasLimits = windows.length || e.limit_refusal;
+    const hasLimits = limited || windows.some(w => !doctorWindowExpired(w, now) && Number.isFinite(w.used_percent ?? w.utilization));
     const state = e.state || "checking";
     const version = state === "not_installed" ? t("doctor.not_installed") : e.version || t("doctor.checking");
     const detail = [e.login, hasLimits ? "" : t("doctor.no_limit_data")].filter(Boolean).join(" · ");

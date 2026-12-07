@@ -85,6 +85,7 @@
   "doctor.recorded": "last recorded reading",
   "doctor.window_expired": "window has reset",
   "doctor.limit_refusal": "last reported limit",
+  "doctor.limit_exhausted": "limit reached",
   "history.title": "notification history",
   "history.clear": "clear",
   "history.empty": "empty",

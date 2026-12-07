@@ -138,7 +138,10 @@ async function loadProvider(force) {
     const rl = d.limits, now = d.now;
     const w = (win, lbl) => {
       if (!win) return "";
-      const up = win.used_percent || 0, cls = up >= 80 ? "hi" : up >= 50 ? "mid" : "";
+      if (doctorWindowExpired(win) || !Number.isFinite(win.used_percent)) {
+        return `<div class="kv"><span>${esc(lbl)}</span><b>${esc(t("doctor.no_limit_data"))}</b></div>`;
+      }
+      const up = Math.max(0, Math.min(100, win.used_percent)), cls = up >= 80 ? "hi" : up >= 50 ? "mid" : "";
       let left = "";
       if (win.resets_at) {
         const s = win.resets_at - now;

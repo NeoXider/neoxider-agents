@@ -86,6 +86,7 @@
   "doctor.recorded": "последнее записанное значение",
   "doctor.window_expired": "окно уже сброшено",
   "doctor.limit_refusal": "последний отказ по лимиту",
+  "doctor.limit_exhausted": "лимит исчерпан",
   "history.title": "история уведомлений",
   "history.clear": "очистить",
   "history.empty": "пусто",

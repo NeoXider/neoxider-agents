@@ -23,6 +23,7 @@ const elements = {};
 const document = {
   querySelector: sel => sel === "#tabview-fleet" ? null : (elements[sel] = elements[sel] || element()),
   querySelectorAll: () => [],
+  addEventListener() {},
   createElement: () => element(),
   documentElement: element(),
 };
@@ -36,7 +37,7 @@ const context = vm.createContext({
   sessionStorage: {getItem: k => snapshots.get(k) ?? null, setItem: (k, v) => snapshots.set(k, String(v))},
   window: {innerHeight: 800},
 });
-for (const file of ["util.js", "i18n.js", "tasktree.js", "fleet.js", "tree.js", "diff.js", "chat.js", "composer.js"]) {
+for (const file of ["util.js", "i18n.js", "tasktree.js", "fleet.js", "tree.js", "diff.js", "chat.js", "composer.js", "modals.js"]) {
   vm.runInContext(fs.readFileSync(path.join(__dirname, "../static", file), "utf8"), context, {filename: file});
 }
 vm.runInContext(`
@@ -48,6 +49,20 @@ vm.runInContext(`
 `, context);
 context.__posted = posted;
 const run = code => vm.runInContext(code, context);
+
+run(`doctorEsc = esc;
+  PROVIDERS = {claude: {label: "Claude"}, codex: {label: "Codex"}};
+  renderDoctor({cached: true, engines: [
+    {engine: "claude", limits: {windows: [{used_percent: 45, resets_at: 1}]}},
+    {engine: "codex", limits: {windows: [{used_percent: 59, resets_at: 9999999999}]}}
+  ]});`);
+assert.ok(!elements["#doc"].innerHTML.includes("55%"));
+assert.ok(elements["#doc"].innerHTML.includes("doctor.window_expired"));
+assert.ok(elements["#doc"].innerHTML.includes("41%"));
+run(`renderDoctor({cached: true, engines: [{engine: "claude",
+  limit_refusal: {until: 9999999999}, limits: {windows: [{used_percent: 45}]}}]});`);
+assert.ok(elements["#doc"].innerHTML.includes("doctor.limit_exhausted"));
+assert.ok(!elements["#doc"].innerHTML.includes("55%"));
 
 const task = {name: "orch", engine: "codex", model: "sol", state: "running"};
 context.__task = task;
