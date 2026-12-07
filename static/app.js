@@ -133,7 +133,7 @@ async function loadProvider(force) {
     return;
   }
   let html = `<div class="kv"><span>${t("limits.version")}</span><b>${esc((d.version || "?").slice(0, 32))}</b></div>`;
-  if (d.login) html += `<div class="kv"><span>${t("limits.login")}</span><b>${esc(d.login)}</b></div>`;
+  if (d.login) html += `<div class="kv"><span>${t("limits.login")}</span><b>${esc(doctorLoginLabel(d))}</b></div>`;
   if (d.limits) {
     const rl = d.limits, now = d.now;
     const w = (win, lbl) => {

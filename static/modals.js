@@ -16,6 +16,10 @@ function doctorTokens(n) { if (n >= 1e9) return (n / 1e9).toFixed(1) + "B"; if (
 function doctorWindowExpired(window, now = Date.now() / 1000) {
   return !!window.stale || (Number.isFinite(window.resets_at) && window.resets_at > 0 && window.resets_at <= now);
 }
+function doctorLoginLabel(row) {
+  return row.engine === "claude" && (row.state === "not_logged_in" || row.login === "not logged in")
+    ? t("doctor.claude_cli_signed_out") : row.login;
+}
 function renderDoctor(d) {
   const p = $("#doc"), engines = d.engines || [];
   const generated = Number.isFinite(d.generated_at) && d.generated_at > 0
@@ -61,7 +65,7 @@ function renderDoctor(d) {
     const hasLimits = limited || windows.some(w => !doctorWindowExpired(w, now) && Number.isFinite(w.used_percent ?? w.utilization));
     const state = e.state || "checking";
     const version = state === "not_installed" ? t("doctor.not_installed") : e.version || t("doctor.checking");
-    const detail = [e.login, hasLimits ? "" : t("doctor.no_limit_data")].filter(Boolean).join(" · ");
+    const detail = [doctorLoginLabel(e), hasLimits ? "" : t("doctor.no_limit_data")].filter(Boolean).join(" · ");
     engineRows.push(`<div class="doctor-engine" title="${esc(e.note)}"><span class="doctor-dot ${esc(state)}"></span><span class="doctor-engine-name">${doctorEsc(title)}</span><span class="doctor-engine-meta">${doctorEsc(version)}</span><span class="doctor-engine-meta">${doctorEsc(detail)}</span></div>`);
   }
   h += '</div><div class="doctor-section">' + t("doctor.engines") + '</div><div class="doctor-engines">' + engineRows.join("") + '</div>';
