@@ -261,15 +261,22 @@ document.querySelectorAll("[data-close-modal]").forEach(button =>
     if ($("#tabview-bridge").classList.contains("on")) syncBridgeModels();
   }
 
-  setInterval(() => { if ($("#tabview-tasks").classList.contains("on")) refresh(); }, 3000);
+  const tasksVisible = () => !document.hidden && $("#tabview-tasks").classList.contains("on");
+  const fleetVisible = () => !document.hidden && fleetController?.active;
+  const bridgeVisible = () => !document.hidden && localStorage.getItem("agentgui_tab") === "bridge";
+  setInterval(() => { if (tasksVisible()) refresh(); }, 3000);
   setInterval(() => {
-    if (!$("#tabview-tasks").classList.contains("on")) return;
+    if (!tasksVisible()) return;
     const task = CURRENT_TASKS.get(SEL) || dlgPreviewTask;
-    if (task && isLive(dlgData?.state || task.state)) loadThread(task);
+    if (task && (isLive(task.state) || isLive(dlgData?.state))) loadThread(task);
   }, 1000);
-  setInterval(() => { if (fleetController && fleetController.active) fleetController.refresh(); }, 3000);
-  setInterval(pollOutbox, 3000);
-  setInterval(() => { if ($("#tabview-tasks").classList.contains("on")) loadProvider(); }, 15000);
-  // keep the bridge list fresh (health/session) only while that tab is visible
-  setInterval(() => { if (localStorage.getItem("agentgui_tab") === "bridge") refreshBridgeTab(); }, 4000);
+  setInterval(() => { if (fleetVisible()) fleetController.refresh(); }, 3000);
+  setInterval(() => { if (tasksVisible()) pollOutbox(); }, 3000);
+  setInterval(() => { if (tasksVisible()) loadProvider(); }, 15000);
+  setInterval(() => { if (bridgeVisible()) refreshBridgeTab(); }, 4000);
+  document.addEventListener("visibilitychange", () => {
+    if (tasksVisible()) { refresh(); pollOutbox(); }
+    else if (fleetVisible()) fleetController.refresh();
+    else if (bridgeVisible()) refreshBridgeTab();
+  });
 })();

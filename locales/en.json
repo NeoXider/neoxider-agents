@@ -17,7 +17,7 @@
   "chat.send_message": "Send message",
   "chat.stop": "Stop",
   "chat.stopped": "⏹ stopped",
-  "chat.queued": "{n} queued",
+  "chat.queued": "{n} awaiting delivery confirmation",
   "chat.activity": "Last activity: {kind}, {age}s ago",
   "chat.activity_log": "Recent activity",
   "chat.saved_reply_fragment": "Latest saved reply fragment",

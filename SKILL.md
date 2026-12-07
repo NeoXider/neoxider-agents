@@ -701,11 +701,13 @@ mechanism when they can run for a long time; a running-task `send` returns immed
 Python-owned task with a saved session, the default interrupts the active turn and schedules
 a follow-up in the same session. `send --queue` waits for the current turn to finish.
 `send --if-running` queues only into a live task and returns 3 for a settled task.
-Junie and Gemini drain after the active turn finishes to preserve it. Tasks still starting
-queue until the session is ready. The legacy Bash launcher interrupts by default and starts
-a new owner for its saved session. Gemini continuation uses its saved session UUID.
+If the session ID is not yet available or the engine cannot safely interrupt (Junie or Gemini),
+the immediate request returns the blocker without enqueueing. Use `--queue` explicitly for
+turn-boundary delivery. The legacy Bash launcher uses a new owner for its saved session.
 `reply` is an alias, and `--prompt-file F` reads the file as the message.
-The Python SDK uses the same automatic interruption by default. Pass `now=False` to queue.
+The GUI and Python SDK use the same immediate default. Select the GUI queue checkbox or pass
+SDK `now=False` for turn-boundary delivery. A receipt marked attempting is already being
+delivered; a delivered receipt requires a successful provider turn.
 
 The owner groups pending messages in sequence order, resumes the same session and checks
 again before marking the task finished. `AGENT_INBOX_MAX_TURNS` bounds drain rounds (default 32).

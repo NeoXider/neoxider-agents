@@ -180,7 +180,8 @@ async function refresh() {
   renderTree(d);
   if (SEL) {
     const task = CURRENT_TASKS.get(SEL);
-    if (task && document.querySelector("#tabview-tasks.on")) loadThread(task);
+    if (task && document.querySelector("#tabview-tasks.on") &&
+        (!isLive(task.state) || dlgTask !== SEL || !isLive(dlgData?.state))) loadThread(task);
     else if (!task) clearDeletedSelection();
   }
   } catch (err) {

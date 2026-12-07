@@ -19,6 +19,7 @@ let dlgPreviewTask = null, dlgComposerTask = "", dialogQuery = "", lastChatHeade
 const DLG_STORAGE_KEY = "agentgui_dialog_v1";
 const DLG_STORAGE_BUDGET = 512 * 1024; // UTF-16 code units, shared across the tab's snapshots
 const dlgScope = document.documentElement.dataset.dialogScope;
+let lastLiveSnapshot = {name: "", at: 0};
 
 function dialogSnapshots() {
   try {
@@ -37,16 +38,20 @@ function dialogSnapshot(name) {
 function rememberDialog(task, data, limit) {
   if (!dlgScope || !data.revision) return;
   try {
-    const entry = {task, data, limit, full: dlgFull};
-    const entries = [entry, ...dialogSnapshots().filter(item => item.task?.name !== task.name)].slice(0, 6);
-    while (entries.length) {
-      const snapshot = JSON.stringify({scope: dlgScope, entries});
-      if (snapshot.length <= DLG_STORAGE_BUDGET) {
-        sessionStorage.setItem(DLG_STORAGE_KEY, snapshot);
-        return;
-      }
-      entries.pop();
+    const live = isLive(data.state);
+    const now = Date.now();
+    if (live && lastLiveSnapshot.name === task.name && now - lastLiveSnapshot.at < 5000) return;
+    if (live) lastLiveSnapshot = {name: task.name, at: now};
+    const prefix = '{"scope":' + JSON.stringify(dlgScope) + ',"entries":[';
+    const entry = JSON.stringify({task, data, limit, full: dlgFull});
+    let snapshot = prefix + entry;
+    if (snapshot.length + 2 > DLG_STORAGE_BUDGET) return;
+    for (const previous of dialogSnapshots().filter(item => item.task?.name !== task.name).slice(0, 5)) {
+      const item = JSON.stringify(previous);
+      if (snapshot.length + item.length + 3 > DLG_STORAGE_BUDGET) break;
+      snapshot += "," + item;
     }
+    sessionStorage.setItem(DLG_STORAGE_KEY, snapshot + "]}");
   } catch (_) { /* quota/private mode */ }
 }
 
@@ -242,7 +247,7 @@ function renderStep(task, st, isLastLive) {
 function renderPending(pending) {
   if (!pending || !pending.length) return "";
   return pending.map(p => `<div class="msg user pending">
-      <div class="who">${esc(t(p.inflight ? "chat.pending_inflight" : "chat.pending"))} · #${esc(p.sequence)}${p.id ? " · " + esc(p.id.slice(0, 8)) : ""}${p.receipt_state ? " · " + esc(p.receipt_state) : ""}</div>
+      <div class="who">${esc(t(p.delivery_status === "unknown" ? "composer.unknown" : p.inflight ? "chat.pending_inflight" : "chat.pending"))} · #${esc(p.sequence)}${p.id ? " · " + esc(p.id.slice(0, 8)) : ""}${p.receipt_state ? " · " + esc(p.receipt_state) : ""}</div>
       <div class="bubble">${md(p.text)}${p.truncated ? "…" : ""}</div></div>`).join("");
 }
 
@@ -353,6 +358,7 @@ $("#chat-jump").addEventListener("click", () => {
 /* Live elapsed time on the still-running last step (and nothing else — a finished step shows
    the fixed duration the backend measured; a step with no timestamps shows nothing). */
 setInterval(() => {
+  if (document.hidden) return;
   document.querySelectorAll("#chat [data-t0live]").forEach(el => {
     el.textContent = fmtDur(Date.now() / 1000 + clockSkew - +el.dataset.t0live);
   });
@@ -473,7 +479,7 @@ async function loadThread(task, opts) {
     }
     if (typeof updateComposer === "function") updateComposer(task);
     $("#replybar").hidden = false;
-    $("#btn-reply").disabled = false;
+    $("#btn-reply").disabled = typeof composerSending !== "undefined" && composerSending.has(name);
   }
   const fullForRequest = dlgFull, limitForRequest = dlgLimit;
   const query = "/api/dialog?task=" + encodeURIComponent(name) +

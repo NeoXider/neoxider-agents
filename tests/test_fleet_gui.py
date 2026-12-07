@@ -237,13 +237,24 @@ class FleetHTTPTests(unittest.TestCase):
             self.assertFalse(result["accepted"])
             self.assertRegex(result["message_id"], r"^[0-9a-f]{32}$")
             args = spawn.call_args.args[0]
-            self.assertEqual(args[:4], ["send", "one", "--message-id", result["message_id"]])
+            self.assertEqual(args[:5], ["send", "one", "--now", "--message-id", result["message_id"]])
             self.assertEqual(args[-1], "--")
             self.assertIn("--prompt-file", args)
             self.assertNotIn("--help", args)
             self.assertEqual(self.request("POST", "/api/task/resume", {"task": "one"})[0], 200)
             spawn.assert_called_with(["restart", "one"], terminal=False)
             self.assertEqual(self.request("POST", "/api/task/resume", {"task": "one", "terminal": "yes"})[0], 400)
+
+    def test_default_immediate_send_reports_noninterruptible_route_before_launch(self):
+        self.store.update("one", state="running", core_version=2, engine="gemini", session="saved")
+        with patch.object(gui, "pid_alive", return_value=True), patch.object(gui, "spawn") as spawn:
+            body = {"task": "one", "message": "Follow-up"}
+            status, result, _, _ = self.request("POST", "/api/task/send", body)
+            self.assertEqual(status, 409)
+            self.assertIn("cannot interrupt", result["error"])
+            spawn.assert_not_called()
+            self.assertEqual(self.request("POST", "/api/task/send", dict(body, now=False))[0], 200)
+            self.assertEqual(spawn.call_args.args[0][:3], ["send", "one", "--queue"])
 
     def test_chat_send_carries_client_uuid_now_and_next_turn_model_effort(self):
         uuid_hex = "0123456789abcdef0123456789abcdef"

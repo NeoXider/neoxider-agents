@@ -18,7 +18,7 @@
   "chat.send_message": "Отправить сообщение",
   "chat.stop": "Остановить",
   "chat.stopped": "⏹ остановлен",
-  "chat.queued": "В очереди: {n}",
+  "chat.queued": "Без подтверждения доставки: {n}",
   "chat.activity": "Последнее действие: {kind}, {age} с назад",
   "chat.activity_log": "Последние действия",
   "chat.saved_reply_fragment": "Последний сохранённый фрагмент ответа",

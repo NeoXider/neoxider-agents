@@ -74,6 +74,9 @@ def consume_control_locked(store, name, generation, only_interrupt=False):
     except (OSError, ValueError):
         return {}
     if request.get("generation") == generation and action in ("stop", "interrupt"):
+        if (not only_interrupt and action == "interrupt" and request.get("sequence") is None
+                and request.get("serial")):
+            store.update(name, interrupt_active="%s:%s" % (generation, request["serial"]))
         return request
     return {}
 
@@ -93,8 +96,13 @@ def retry_wait(turn, delay):
             handlers[sig] = signal.signal(sig, turn._signal)
     try:
         with ControlSignal(turn.name) as control:
+            meta = turn.store.read(turn.name)
+            next_meta_check = time.monotonic() + 2
             while time.monotonic() < deadline:
-                meta = turn.store.read(turn.name)
+                now = time.monotonic()
+                if now >= next_meta_check:
+                    meta = turn.store.read(turn.name)
+                    next_meta_check = now + 2
                 turn.poll_control(meta)
                 if not turn.action and (pipe_closed() or (meta.get("wait_pid") and not pid_alive(meta["wait_pid"], meta.get("wait_start", ""))) or (not os.environ.get("AGENT_DETACHED") and not pid_alive(turn.parent_pid, parent_stamp))):
                     turn.action, turn.reason, turn.by = "stop", "launcher stopped", "user"
@@ -277,13 +285,23 @@ class Turn:
                 pump = threading.Thread(target=self._pump, args=(self.tree.process.stdout, log, output_filter), daemon=True)
                 pump.start()
                 interval = 0.1
+                own_meta = meta
+                next_meta_check = time.monotonic() + 2
+                timeout = number_env("AGENT_TIMEOUT_SEC", 0)
+                if self.provider.engine == "opencode":
+                    timeout = number_env("AGENT_OPENCODE_TIMEOUT_SEC", timeout)
                 while self.tree.process.poll() is None:
-                    own_meta = self.store.read(self.name)
+                    now = time.monotonic()
+                    if now >= next_meta_check:
+                        own_meta = self.store.read(self.name)
+                        next_meta_check = now + 2
+                    # Control requests still wake the loop and re-read metadata
+                    # under the inbox lock, independent of the periodic refresh.
                     self.poll_control(own_meta)
                     if self.action:
                         self.tree.kill()
                         break
-                    elapsed = time.monotonic() - started
+                    elapsed = now - started
                     activity = heartbeat.poll()
                     if activity:
                         self.last_output_time = time.monotonic()
@@ -293,9 +311,6 @@ class Turn:
                         log.flush()
                         self.store.update(self.name, activity_epoch=time.time(), last_activity=activity)
                     # The wall-clock and no-output watchdogs are opt-in.
-                    timeout = number_env("AGENT_TIMEOUT_SEC", 0)
-                    if self.provider.engine == "opencode":
-                        timeout = number_env("AGENT_OPENCODE_TIMEOUT_SEC", timeout)
                     silence = self.silence_sec
                     if timeout and elapsed >= timeout:
                         self.action, self.reason, self.by, code = "stop", "step watchdog timeout", "watchdog", 124

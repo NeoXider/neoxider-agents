@@ -619,15 +619,15 @@ class AgentClient:
                 provider = private_provider(provider, environment, pinned)
                 provider.command(meta.get("resolved_model", ""), meta.get("effort", ""), meta.get("dir", ""))
                 live = state in ("running", "idle")
-                blocker = (immediate_send_blocker(self.store, name, meta, provider) if live else
-                           "send now requires a running task")
-                if now is True and blocker:
-                    raise ResumeError(blocker, task=name)
+                interrupt = live and now is not False and (now is True or not (reviewed or reviewed_report_sha))
+                if interrupt:
+                    blocker = immediate_send_blocker(self.store, name, meta, provider)
+                    if blocker:
+                        raise ResumeError(blocker, task=name)
                 acceptance_started = True
                 record = self.store.enqueue_receipt_locked(name, message, identifier)
                 queued_event(self.store, name, record)
-                auto_interrupt = now is None and not (reviewed or reviewed_report_sha)
-                if (now is True or auto_interrupt) and not blocker and record["delivery_status"] == "pending":
+                if interrupt and record["delivery_status"] == "pending":
                     request_interrupt_locked(self.store, name, meta)
                     detail = "accepted, interrupt requested"
             # The owner's terminal transition also holds .inbox. If enqueue lost that

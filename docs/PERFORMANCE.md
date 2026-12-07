@@ -1,5 +1,18 @@
 # Performance
 
+## Fleet panel and idle owner polling
+
+The panel reuses settled task summaries while artifact metadata is unchanged. Raw log
+expiry still invalidates the cache. Legacy task titles read at most 16 KiB of the log
+prefix, and hidden browser tabs suspend recurring panel requests. Chat snapshots in
+browser storage are bounded and live updates are written at most once per five seconds
+for the selected task.
+
+Idle Python owners refresh task metadata every two seconds instead of every half second.
+Control requests still use the owner signal and are checked at the original polling
+interval if a signal is missed. This limits launcher overhead. Each active provider still
+has its own process tree and memory budget.
+
 ## Bounded baselines and orphan reads
 
 ### Ограниченный doctor (R2-H, 2026-10-11)

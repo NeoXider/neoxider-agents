@@ -310,17 +310,21 @@ _control_send() {
                 _meta_unlock "$lock"; echo "[agent.sh] $tname running; inbox will drain after turn"; return 0
             fi
             sid="$(resolve_session "$tname")"
-            if [ "$send_now" = 1 ] && [ -z "$sid" ]; then
-                _meta_unlock "$lock"
-                _send_error "session id is not available yet; use send --queue while the current turn starts"
-            fi
             send_owner="$(meta_get "$tname" pid)"
             send_stamp="$(meta_get "$tname" pid_start)"
+            if [ "$send_now" != 0 ] && { [ -z "$sid" ] || [ -z "$send_owner" ]; }; then
+                _meta_unlock "$lock"
+                _send_error "session id or owner pid is not available yet; wait or explicitly use send --queue"
+            fi
             _inbox_append_locked "$tname" "$answer" || { _meta_unlock "$lock"; _send_error "cannot publish inbox message"; }
             _meta_unlock "$lock"
-            echo "[agent.sh] queued (#$QUEUED_SEQUENCE) task=$tname"
-            [ -n "$sid" ] && [ -n "$send_owner" ] && [ "$send_now" != 0 ] || return 0
-            _stop_task "$tname" "$send_owner" "$send_stamp" || return 0
+            if [ "$send_now" = 0 ]; then
+                echo "[agent.sh] queued (#$QUEUED_SEQUENCE) task=$tname"
+                return 0
+            fi
+            echo "[agent.sh] accepted (#$QUEUED_SEQUENCE) task=$tname; interrupting"
+            _stop_task "$tname" "$send_owner" "$send_stamp" ||
+                _send_error "could not confirm interruption; inspect the saved inbox message"
             send_flush=1 ;;
         *) _meta_unlock "$lock" ;;
     esac

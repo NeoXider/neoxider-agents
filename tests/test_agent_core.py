@@ -202,6 +202,41 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(self.store.session("task"), sid)
         self.assertEqual((self.work / "turn.2.prompt").read_text(), "Message #1:\nEARLIER\n\nMessage #2:\nINTERRUPT")
 
+    def test_gui_send_dispatches_immediately_and_marks_attempt_before_completion(self):
+        from unittest.mock import patch
+        import gui
+        job = self.start(blocked="1 2")
+        session = self.store.session("task")
+        identifier = "0123456789abcdef0123456789abcdef"
+        with patch.dict(os.environ, self.env), patch.object(gui, "LOGDIR", str(self.store.root)):
+            status, response = gui.control_task({"task": "task", "message": "FOLLOW UP",
+                                                  "message_id": identifier}, "send")
+            self.assertEqual((status, response["message_id"]), (200, identifier))
+            self.until(lambda: (self.work / "turn.2.started").exists())
+            receipt = self.store.receipt("task", identifier)
+            self.assertEqual(receipt["delivery_status"], "attempting")
+            self.assertTrue(gui.pending_messages("task")[0]["inflight"])
+        self.assertFalse((self.work / "turn.1.finished").exists())
+        self.assertEqual(self.store.session("task"), session)
+        self.release(2)
+        self.finish(job)
+        self.assertEqual(self.store.receipt("task", identifier)["delivery_status"], "delivered")
+
+    def test_new_immediate_send_joins_interrupt_already_claimed_by_owner(self):
+        from unittest.mock import patch
+        from neoxider_agents.lifecycle import request_interrupt_locked
+        from neoxider_agents.runtime import consume_control_locked
+
+        generation = "generation"
+        self.store.update("task", state="running", generation=generation)
+        with patch("neoxider_agents.process.signal_task"), Lock(self.store.path("task", ".inbox")):
+            serial = request_interrupt_locked(self.store, "task", self.store.read("task"))
+            self.assertEqual(consume_control_locked(self.store, "task", generation)["serial"], serial)
+            self.assertFalse(self.store.path("task", ".control").exists())
+            second = request_interrupt_locked(self.store, "task", self.store.read("task"))
+            self.assertEqual(second, serial)
+            self.assertFalse(self.store.path("task", ".control").exists())
+
     def test_flush_one_queued_message_preserves_identity_and_drains_others_after_it(self):
         job = self.start(blocked="1 2")
         self.okay("send", "task", "--queue", "FIRST")

@@ -222,7 +222,7 @@ class ControlRegressions(unittest.TestCase):
         self.ok("send", "task", "--queue", "EARLIER QUEUE")
         sid = (self.work / "turn.1.session").read_text()
         output = self.interrupt_and_reap(job, "send", "task", "INTERRUPT")
-        self.assertIn("queued (#2)", output)
+        self.assertIn("accepted (#2)", output)
         self.assertFalse((self.work / "turn.1.finished").exists())
         self.assertEqual(self.meta()["session"], sid)
         self.assertEqual((self.work / "turn.2.session").read_text(), sid)
@@ -636,9 +636,10 @@ _finish_with_inbox task
         log_path.write_bytes(("\n".join(line for line in log_path.read_text().splitlines()
                                      if "session id:" not in line) + "\n").encode("utf-8"))
         before, log_before = self.meta(), log_path.read_bytes()
-        result = self.cli("send", "task", "--now", "INTERRUPT WITHOUT SESSION")
-        self.assertNotEqual(result.returncode, 0, result.stdout)
-        self.assertIn("session id", result.stdout)
+        for flags in ([], ["--now"]):
+            result = self.cli("send", "task", *flags, "INTERRUPT WITHOUT SESSION")
+            self.assertNotEqual(result.returncode, 0, result.stdout)
+            self.assertIn("session id", result.stdout)
         for key in ("state", "exit", "session", "pid", "reason"):
             self.assertEqual(self.meta().get(key), before.get(key), key)
         self.assertEqual(log_path.read_bytes(), log_before)

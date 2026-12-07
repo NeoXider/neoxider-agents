@@ -13,6 +13,7 @@ function beginMessageSubmission(task) {
 function messageSubmissionText(entry) {
   if (!entry) return "";
   const receipt = entry.receipt;
+  if (entry.error && !receipt?.delivered) return entry.id + " · " + entry.error;
   if (!receipt) return entry.id + " · " + t(entry.phase === "started" ? "fleet.launcher_pending" : "fleet.submission_unknown");
   return `${entry.id} · ${t("fleet.accepted")}: ${receipt.accepted} · ${t("fleet.delivered")}: ${receipt.delivered} · ${t("fleet.acknowledged")}: ${receipt.acknowledged}${receipt.ack_source ? " (" + receipt.ack_source + ")" : ""}`;
 }
@@ -26,6 +27,7 @@ async function pollMessageSubmission(task, get = jget) {
     if (result.task !== task || result.message_id !== entry.id || result.status !== "ok" ||
         (result.receipt && result.receipt.id !== entry.id)) throw new Error("Receipt evidence unavailable");
     entry.receipt = result.receipt;
+    entry.error = result.submission_error || "";
   } catch (_) {
     if (taskSubmissions.get(task) !== entry || entry.pollVersion !== version) return messageSubmissionText(taskSubmissions.get(task));
     entry.receipt = null;
@@ -199,8 +201,7 @@ class FleetController {
     }
     this.el("fleet-controls").replaceChildren(...controls);
     const sendButton = this.el("fleet-send");
-    const live = task?.state === "running" || task?.state === "idle";
-    sendButton.textContent = this.label(live && !task.controls?.flush ? "send_after_turn" : "send_now");
+    sendButton.textContent = this.label("send_now");
     sendButton.disabled = !task || !this.current || this.controlling || !task.controls?.send;
     this.el("fleet-message").disabled = !task || !this.current;
     const receipt = task && task.receipts;
@@ -256,6 +257,7 @@ class FleetController {
       submission = beginMessageSubmission(name);
       body.message_id = submission.id;
       body.terminal = false;
+      body.now = true;
     }
     if (action === "resume") body.terminal = false;
     this.controlling = true;

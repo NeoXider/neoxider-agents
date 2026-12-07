@@ -269,7 +269,7 @@ assert.deepEqual(JSON.parse(JSON.stringify(run(`receiptSteps({receipt: null})`))
   assert.equal(url, "/api/task/send");
   assert.equal(sent.message, "ship it");
   assert.match(sent.message_id, /^[0-9a-f]{32}$/);
-assert.ok(!("now" in sent));
+  assert.equal(sent.now, true);
   assert.equal(sent.model, "opus");
   const outbox = run(`taskOutbox.get("orch")`);
   assert.equal(outbox.length, 1);

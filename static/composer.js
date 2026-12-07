@@ -8,6 +8,8 @@
 
 const OUTBOX_CAP = 20;
 const taskOutbox = new Map(); // task -> [{id, task, preview, at, phase, receipt, error}]
+const composerSending = new Set();
+const pollingOutbox = new Set();
 
 /* Pure: the exact /api/task/send body for one message. `choice` = {now, terminal, model,
    effort}; empty model/effort mean "keep the task's current one". */
@@ -45,7 +47,10 @@ async function pollOutboxEntry(entry, get) {
     if (result.task !== entry.task || result.message_id !== entry.id || result.status !== "ok" ||
         (result.receipt && result.receipt.id !== entry.id)) throw new Error("Receipt evidence unavailable");
     entry.receipt = result.receipt;
-    if (result.receipt) entry.phase = "receipt";
+    if (result.submission_error && !result.receipt?.delivered) {
+      entry.phase = "failed";
+      entry.error = result.submission_error;
+    } else if (result.receipt) entry.phase = "receipt";
   } catch (_) {
     entry.receipt = null;
     if (entry.phase !== "failed") entry.phase = "unknown";
@@ -71,14 +76,25 @@ function renderOutbox(task) {
 
 async function pollOutbox() {
   const task = SEL;
-  if (!task || !taskOutbox.has(task)) return;
-  const pending = taskOutbox.get(task).filter(e => e.phase !== "sending" && e.phase !== "failed" &&
-    !(e.receipt && e.receipt.acknowledged) && Date.now() - e.at < 6 * 3600 * 1000);
-  for (const entry of pending) await pollOutboxEntry(entry);
-  if (SEL === task) {
-    renderOutbox(task);
-    const latest = taskSubmissions.get(task);
-    if (latest && $("#chat-submission")) $("#chat-submission").textContent = "";
+  if (!task || !taskOutbox.has(task) || pollingOutbox.has(task)) return;
+  const now = Date.now();
+  const pending = taskOutbox.get(task).filter(e => e.phase !== "sending" && (e.phase !== "failed" || e.receipt?.accepted) &&
+    !e.receipt?.acknowledged && now - e.at < 6 * 3600 * 1000 && now >= (e.nextPollAt || 0));
+  if (!pending.length) return;
+  pollingOutbox.add(task);
+  try {
+    for (const entry of pending) {
+      if (SEL !== task || document.hidden) break;
+      await pollOutboxEntry(entry);
+      entry.nextPollAt = Date.now() + (entry.receipt?.delivered ? 30000 : 2500);
+    }
+    if (SEL === task) {
+      renderOutbox(task);
+      const latest = taskSubmissions.get(task);
+      if (latest && $("#chat-submission")) $("#chat-submission").textContent = "";
+    }
+  } finally {
+    pollingOutbox.delete(task);
   }
 }
 
@@ -160,12 +176,11 @@ function updateComposer(task) {
   $("#btn-stop-task").hidden = !live;
   $("#btn-stop-task").setAttribute("aria-label", t("chat.stop"));
   $("#btn-resume-task").hidden = live;
-  const interruptible = live && PROVIDERS[task.engine]?.supports_interrupt !== false;
   const queue = $("#r-queue");
-  $("#r-queue-wrap").hidden = !interruptible;
-  queue.disabled = !interruptible;
-  if (!interruptible) queue.checked = false;
-  const sendNow = interruptible && !queue.checked;
+  $("#r-queue-wrap").hidden = !live;
+  queue.disabled = !live;
+  if (!live) queue.checked = false;
+  const sendNow = live && !queue.checked;
   $("#answer").placeholder = t(live ? (sendNow ? "composer.ph_now" : "composer.ph_queue") : "composer.ph_resume");
   $("#btn-reply").textContent = t(sendNow ? "composer.send_now" : live ? "composer.send_after_turn" : "chat.send_message");
 }
@@ -176,12 +191,14 @@ async function sendReply() {
     if (SEL && !CURRENT_TASKS.has(SEL)) clearDeletedSelection();
     return;
   }
+  const task = SEL, liveTask = isLive((CURRENT_TASKS.get(task) || {}).state);
+  if (composerSending.has(task)) return;
+  composerSending.add(task);
   const btn = $("#btn-reply");
   btn.disabled = true;
-  const task = SEL, liveTask = isLive((CURRENT_TASKS.get(task) || {}).state);
   const submission = beginMessageSubmission(task);
   const entry = recordOutbox(task, submission, text);
-  const choice = {now: liveTask && $("#r-queue").checked ? false : undefined, terminal: $("#r-term").checked,
+  const choice = {now: !(liveTask && $("#r-queue").checked), terminal: $("#r-term").checked,
     model: $("#r-model").value, effort: $("#r-effort").value};
   renderOutbox(task);
   try {
@@ -190,7 +207,7 @@ async function sendReply() {
     if (r.message_id !== submission.id) throw new Error("Submission outcome unknown; poll the UUID without resending");
     submission.phase = "started";
     entry.phase = "started";
-    if (SEL === task) $("#answer").value = "";
+    if (SEL === task && $("#answer").value === text) $("#answer").value = "";
     autosizeComposer();
     setTimeout(refresh, 600);
     setTimeout(pollOutbox, 1500);
@@ -200,8 +217,11 @@ async function sendReply() {
     err.reported = true;
     toast("error", t("toast.reply_not_sent"), entry.error);
   } finally {
-    btn.disabled = false;
-    if (SEL === task) renderOutbox(task);
+    composerSending.delete(task);
+    if (SEL === task) {
+      btn.disabled = false;
+      renderOutbox(task);
+    }
   }
 }
 

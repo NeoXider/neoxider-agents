@@ -61,17 +61,20 @@ class TailWriter:
         self.stream.close()
 
 
+def retention_seconds():
+    try:
+        return max(0, float(os.environ.get("AGENT_LOG_TTL_HOURS", 24))) * 3600
+    except ValueError:
+        return 24 * 3600
+
+
 def prune_task(store, name, meta=None, force=False, dry=False, errors=None):
     data = meta if meta is not None else store.read(name)
     if data.get("state") == "running" or (not force and enabled(data.get("keep_logs", "0"))):
         return False
     path = store.path(name, ".log")
     try:
-        hours = max(0, float(os.environ.get("AGENT_LOG_TTL_HOURS", 24)))
-    except ValueError:
-        hours = 24
-    try:
-        expired = time.time() - path.stat().st_mtime >= hours * 3600
+        expired = time.time() - path.stat().st_mtime >= retention_seconds()
         if force or expired:
             if not dry:
                 if not store.path(name, ".answer").exists():

@@ -31,7 +31,7 @@ from pathlib import Path
 
 import openai_server as _bridge_runtime
 import activity as _activity
-from neoxider_agents.logs import prune_task as _prune_task
+from neoxider_agents.logs import enabled as _logs_enabled, prune_task as _prune_task, retention_seconds
 from neoxider_agents.state import Store as _StateStore, native_path
 from neoxider_agents import events as _events
 
@@ -345,16 +345,19 @@ def first_prompt(name):
                     return _activity.redact(title)[:90]
     except OSError:
         pass
-    lines = read_log(name).splitlines()
-    for i, l in enumerate(lines):
-        if l.strip() in ("> PROMPT:", "> ANSWER:"):
-            buf = []
-            j = i + 1
-            while j < len(lines) and not lines[j].startswith("----------"):
-                if lines[j].strip():
-                    buf.append(lines[j].strip())
-                j += 1
-            return _activity.redact(" ".join(buf))[:90]
+    # Legacy logs lack the original-prompt sidecar. A list poll only needs a
+    # short prefix, even when the retained transcript is hundreds of megabytes.
+    path = safe_task_path(name, ".log")
+    if path:
+        try:
+            with open(path, "rb") as handle:
+                prefix = handle.read(16 * 1024).decode("utf-8", "replace")
+            prompt = re.search(r"(?m)^\s*> (?:PROMPT|ANSWER):[ \t]*\r?$", prefix)
+            if prompt:
+                text = prefix[prompt.end():].split("----------", 1)[0]
+                return _activity.redact(" ".join(text.split()))[:90]
+        except OSError:
+            pass
     return ""
 
 ACT_BY_STATE = {"done": "✅", "waiting": "⏳", "error": "❌", "stalled": "⚠️", "stopped": "⏹",
@@ -503,6 +506,7 @@ def list_tasks():
     nowt = time.time()
     artifacts, out, cached = {}, [], {}
     root, previous = _TASK_LIST_CACHE
+    log_ttl = retention_seconds()
     if root != LOGDIR:
         previous = {}
     try:
@@ -528,7 +532,11 @@ def list_tasks():
             continue
         hit = previous.get(name)
         if hit and hit[0] == files:
-            _, row, sampled = hit
+            _, row, sampled, retained = hit
+            log_stamp = files.get(".log", (0, 0))[0] / 1e9
+            if log_stamp and not retained and nowt - log_stamp >= log_ttl:
+                hit = None
+        if hit and hit[0] == files:
             last = row["last_activity"]
             out.append(dict(row, idle_sec=int(nowt - row["updated"]),
                             last_activity=dict(last, age_sec=last["age_sec"] + int(nowt - sampled)) if last else {}))
@@ -573,9 +581,10 @@ def list_tasks():
             "paths": task_paths(name, meta, files),
         }
         out.append(row)
-        # Live rows need process checks. Raw logs still need their normal expiry checks.
-        if meta and meta.get("state") not in LIVE_STATES and ".log" not in files:
-            cached[name] = (files, dict(row), nowt)
+        # Live rows need process checks. Settled rows can reuse parsed metadata
+        # and transcript summaries until an artifact changes or the log expires.
+        if meta and meta.get("state") not in LIVE_STATES:
+            cached[name] = (files, dict(row), nowt, _logs_enabled(meta.get("keep_logs", "0")))
     _TASK_LIST_CACHE = (LOGDIR, cached)
     out.sort(key=lambda t: t["updated"] or 0, reverse=True)
     return resolve_tree(out)
@@ -1245,7 +1254,7 @@ def pending_messages(name, cap=_PENDING_CAP):
         except OSError:
             continue
         receipt = receipts.get(sequence) or {}
-        out.append({"sequence": sequence, "inflight": inflight,
+        out.append({"sequence": sequence, "inflight": inflight or receipt.get("delivery_status") == "attempting",
                     "text": _activity.redact(text[:_PENDING_TEXT_CAP]),
                     "truncated": len(text) > _PENDING_TEXT_CAP,
                     "id": receipt.get("id"), "receipt_state": receipt.get("state"),
@@ -1427,10 +1436,21 @@ def control_task(data, action):
                 raise ValueError("message_id must be a 32-character UUID hex string")
         except (ValueError, UnicodeError):
             return 400, {"error": "invalid message/UUID or message exceeds the 1 MiB UTF-8 body limit"}
-        now, terminal = data.get("now"), data.get("terminal", False)
+        now, terminal = data.get("now", True), data.get("terminal", False)
         if ("now" in data and not isinstance(now, bool)) or not isinstance(terminal, bool) or not isinstance(data.get("progress", False), bool):
             return 400, {"error": "now and terminal must be booleans"}
-        args = ["send", task] + (["--now"] if now is True else ["--queue"] if now is False else [])
+        if now:
+            state, meta = task_state(task)
+            if state in LIVE_STATES:
+                from neoxider_agents.lifecycle import immediate_send_blocker
+                from neoxider_agents.providers import get_provider
+                try:
+                    blocker = immediate_send_blocker(_StateStore(LOGDIR), task, meta, get_provider(meta.get("engine", "")))
+                except (OSError, ValueError) as exc:
+                    return 409, {"error": _activity.redact(str(exc))}
+                if blocker:
+                    return 409, {"error": blocker}
+        args = ["send", task, "--now" if now else "--queue"]
         args += ["--message-id", identifier] + choice
         if data.get("progress"):
             args.append("--progress")
@@ -2677,9 +2697,13 @@ class H(BaseHTTPRequestHandler):
             identifier = (q.get("message_id") or [""])[0]
             if not re.fullmatch(r"[0-9a-f]{32}", identifier):
                 return self._send(400, json.dumps({"error": "invalid message UUID"}))
-            view = _receipt_view(_StateStore(LOGDIR), name, identifier)
+            store = _StateStore(LOGDIR)
+            view = _receipt_view(store, name, identifier)
+            meta = store.read(name)
+            submission_error = meta.get("last_send_error") if meta.get("last_send_error_id") == identifier else None
             self._send(200, json.dumps({"task": name, "message_id": identifier, "status": view["status"],
                                        "receipt": view["items"][0] if view["items"] else None,
+                                       "submission_error": _activity.redact(submission_error) if submission_error else None,
                                        "error": view.get("error")}))
         elif u.path == "/api/providers":
             self._send(200, json.dumps({"providers": PROVIDERS}))

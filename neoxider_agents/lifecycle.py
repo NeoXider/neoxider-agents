@@ -216,9 +216,33 @@ def stop(store, name, by="orchestrator", reason="stopped by orchestrator"):
     return 0
 
 
+def pending_interrupt(store, name, meta):
+    """Read the current generation's coalescible request while holding the inbox lock."""
+    try:
+        request = json.loads(store.path(name, ".control").read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        # The owner may have claimed this interrupt and still be stopping the
+        # previous provider. Its next inbox batch will also include new sends.
+        generation, _, serial = str(meta.get("interrupt_active", "")).partition(":")
+        if generation and generation == meta.get("generation") and serial.isdecimal():
+            return int(serial)
+        return None
+    except (OSError, ValueError):
+        return None
+    if (isinstance(request, dict) and request.get("generation") == meta.get("generation")
+            and request.get("action") == "interrupt" and request.get("sequence") is None
+            and type(request.get("serial")) is int and request["serial"] > 0):
+        return request["serial"]
+    return None
+
+
 def request_interrupt_locked(store, name, meta, sequence=None):
     """Publish a generation-bound interrupt under the inbox lock, then wake the owner."""
     from .process import signal_task
+    existing = pending_interrupt(store, name, meta) if sequence is None else None
+    if existing is not None:
+        signal_task(meta)
+        return existing
     serial = int(meta.get("interrupt_requested") or 0) + 1
     store.update(name, interrupt_requested=serial)
     atomic_write(store.path(name, ".control"), json.dumps(dict(action="interrupt",
@@ -255,13 +279,15 @@ def batch_model_effort(store, name, files, provider, model, effort, overrides=No
     return model, effort
 
 
-def immediate_send_blocker(store, name, meta, provider):
+def immediate_send_blocker(store, name, meta, provider, sequence=None):
     if not provider.supports_interrupt:
-        return "%s requires the current turn to finish before sending" % provider.engine
+        return "%s cannot interrupt this turn; explicitly choose --queue to send after it finishes" % provider.engine
     if not store.session(name, meta):
-        return "session id is not available yet; use send --queue while the current turn starts"
-    if not meta.get("core_version") or store.path(name, ".control").exists():
-        return "send --now requires a Python owner with no other control request pending"
+        return "session id is not available yet; wait for it or explicitly choose --queue"
+    if not meta.get("core_version"):
+        return "immediate sending requires a Python owner"
+    if store.path(name, ".control").exists() and (sequence is not None or not pending_interrupt(store, name, meta)):
+        return "another control request is in progress; retry after it is handled"
     return ""
 
 
@@ -295,10 +321,11 @@ def send(store, ref, text, opts):
                 print("[agent.sh] %s running; inbox will drain after turn" % name)
                 return 0
             meta = store.read(name)
-            blocker = immediate_send_blocker(store, name, meta, provider)
-            if explicit_now and blocker:
-                raise ValueError(blocker)
-            now = not blocker and (explicit_now or not (opts.get("--queue") or opts.get("--if-running")))
+            now = bool(explicit_now or not (opts.get("--queue") or opts.get("--if-running")))
+            if now:
+                blocker = immediate_send_blocker(store, name, meta, provider, sequence=selected)
+                if blocker:
+                    raise ValueError(blocker)
             preflight(store, name, opts, False)
             if flush:
                 pending, _ = store.batch_locked(name, include_unknown=False, sequence=selected)
@@ -740,7 +767,7 @@ def execute(store, name, opts, provider, model, effort, session, prompt, resume,
                 store.begin_delivery_locked(name, delivered, generation, turn=turns)
                 fields = dict(model=model + ("-" + effort if effort else ""), resolved_model=model, effort=effort)
                 if interrupt_serial:
-                    fields["interrupt_handled"] = interrupt_serial
+                    fields.update(interrupt_handled=interrupt_serial, interrupt_active="")
                 store.update(name, **fields)
                 if action == "interrupt":
                     notes.append("↻ INTERRUPTED+RESUMED task=%s session=%s\n" % (name, session))

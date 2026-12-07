@@ -128,8 +128,8 @@ Stop uses process-tree termination and cannot guarantee graceful native cancella
 `list`/`status` show last activity and queued count; `pending` flags stopped tasks and
 `N undelivered message(s)` if the wrapper died. Recover those with `send --flush NAME`
 or `restart NAME`. `clean` protects undelivered inboxes unless `--all`/`--purge` is explicit.
-Junie and Gemini deliver follow-ups at the turn boundary. Gemini resumes by its saved
-session UUID. All commands accept `--help` without starting work, reject unknown flags,
+An immediate send fails explicitly while a session ID is unavailable or on a busy
+non-interruptible Junie or Gemini turn. Use `--queue` explicitly for turn-boundary delivery. All commands accept `--help` without starting work, reject unknown flags,
 and accept options before/after positionals; `--` ends option parsing. Failed send/reply
 preflight preserves the previous state/exit/answer and records `last_send_error`.
 

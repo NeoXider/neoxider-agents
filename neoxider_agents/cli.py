@@ -559,7 +559,9 @@ def main(argv=None):
             try:
                 name = store.resolve(ref)
                 if store.read(name):
-                    store.update(name, last_send_error=" ".join(str(error).split()))
+                    from activity import redact
+                    store.update(name, last_send_error=redact(" ".join(str(error).split()))[:500],
+                                 last_send_error_id=opts.get("message_id", ""))
             except (ValueError, OSError):
                 pass
         if debug:
