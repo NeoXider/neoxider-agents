@@ -268,6 +268,68 @@ def failed_tasks(store, limit=10):
     return "".join(line + "\n" for line in lines)
 
 
+def codex_live_limits():
+    """Query quota through the local authenticated Codex app-server without running a model."""
+    import subprocess
+    from queue import Empty, Queue
+    from threading import Thread
+    from .providers import executable, hidden_options
+
+    deadline = min(time.monotonic() + 4, float(os.environ.get("AGENT_DIAGNOSTIC_DEADLINE", "inf")))
+    if deadline <= time.monotonic():
+        return None
+    responses = Queue()
+    try:
+        process = subprocess.Popen(executable("codex") + ["app-server", "--listen", "stdio://"],
+                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                   stderr=subprocess.DEVNULL, **hidden_options())
+    except (OSError, ValueError):
+        return None
+
+    def read():
+        for line in process.stdout:
+            try:
+                message = json.loads(line)
+            except (ValueError, UnicodeError):
+                continue
+            if isinstance(message, dict) and message.get("id") in (1, 2) and "method" not in message:
+                responses.put(message)
+        responses.put({})
+
+    def send(message):
+        process.stdin.write(json.dumps(message).encode("utf-8") + b"\n")
+        process.stdin.flush()
+
+    reader = Thread(target=read, daemon=True)
+    reader.start()
+    try:
+        send({"id": 1, "method": "initialize", "params": {"clientInfo": {"name": "neoxider-doctor", "version": "1.0"}}})
+        if "result" not in responses.get(timeout=max(0, deadline - time.monotonic())):
+            return None
+        send({"method": "initialized"})
+        send({"id": 2, "method": "account/rateLimits/read"})
+        message = responses.get(timeout=max(0, deadline - time.monotonic()))
+        result = message.get("result") or {}
+        snapshot = result.get("rateLimits") or {}
+        windows = {key: {"used_percent": snapshot[key]["usedPercent"],
+                         "window_minutes": snapshot[key].get("windowDurationMins"),
+                         "resets_at": snapshot[key].get("resetsAt")}
+                   for key in ("primary", "secondary") if isinstance(snapshot.get(key), dict)
+                   and isinstance(snapshot[key].get("usedPercent"), (int, float))}
+        return dict(windows, source="provider", fetched_at=time.time(), plan_type=snapshot.get("planType")) if windows else None
+    except (Empty, OSError, TypeError, AttributeError):
+        return None
+    finally:
+        process.stdin.close()
+        try:
+            process.wait(timeout=0.25)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+        reader.join(timeout=0.25)
+        process.stdout.close()
+
+
 def doctor(store, opts, args, single=False):
     if args and not single:
         raise ValueError("doctor: unexpected argument '" + args[0] + "'")
@@ -286,6 +348,10 @@ def doctor(store, opts, args, single=False):
                 data = _unknown(args[0], "error", "provider diagnostic failed")
             if not isinstance(data, dict):
                 data = _unknown(args[0], "error", "provider returned invalid diagnostic data")
+            if args[0] == "codex" and "logged in using chatgpt" in (data.get("login") or "").lower():
+                snapshot = codex_live_limits()
+                if snapshot:
+                    data["limits"] = snapshot
             data["_doctor_deep"] = args[0] == "codex" or callable(getattr(provider, "doctor_deep", None))
         else:
             data = bounded_probes(args)[0]

@@ -66,6 +66,7 @@
   "doctor.deep_result": "deep check result",
   "doctor.cached": "cached result",
   "doctor.stale": "refreshing in background",
+  "doctor.checked_at": "Check started {time}",
   "doctor.checking": "checking…",
   "doctor.refresh_failed": "Doctor returned no usable data. Refresh to try again.",
   "doctor.engines": "Engines",

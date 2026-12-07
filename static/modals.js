@@ -18,8 +18,11 @@ function doctorWindowExpired(window, now = Date.now() / 1000) {
 }
 function renderDoctor(d) {
   const p = $("#doc"), engines = d.engines || [];
-  const status = d.cached ? t("doctor.cached") : t(d.refreshing ? "doctor.checking" : "doctor.refresh_failed");
-  let h = '<div class="doctor-status">' + status + (d.refreshing ? " · " + t("doctor.stale") : "") + '</div><div class="doctor-limits">';
+  const generated = Number.isFinite(d.generated_at) && d.generated_at > 0
+    ? new Date(d.generated_at * 1000).toLocaleString() : "";
+  const status = d.cached ? (generated ? t("doctor.checked_at").replace("{time}", generated) : t("doctor.cached"))
+    : t(d.refreshing ? "doctor.checking" : "doctor.refresh_failed");
+  let h = '<div class="doctor-status">' + esc(status) + (d.refreshing ? " · " + t("doctor.stale") : "") + '</div><div class="doctor-limits">';
   const engineRows = [], now = Date.now() / 1000;
   for (const e of engines) {
     const title = PROVIDERS[e.engine]?.label || e.engine;

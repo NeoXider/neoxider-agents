@@ -67,6 +67,7 @@
   "doctor.deep_result": "результат глубокой проверки",
   "doctor.cached": "результат из кэша",
   "doctor.stale": "обновление в фоне",
+  "doctor.checked_at": "Проверка запущена {time}",
   "doctor.checking": "проверка…",
   "doctor.refresh_failed": "Doctor не получил данные. Нажмите «Обновить», чтобы повторить проверку.",
   "doctor.engines": "Движки",
