@@ -891,7 +891,7 @@ until restarted by the new core.
 | `AGENT_STALE_SEC` | `300` | Reporting threshold for quiet live tasks in the CLI. The GUI shows `running (no output for Nm)` only when the task has a silence watchdog enabled. |
 | `AGENT_SILENCE_SEC` | `0` (off) | Set a positive threshold in seconds, such as `600`, to enable the no-output watchdog. If no new stream activity arrives within that threshold, the watchdog kills the process tree and records `state=silent exit=125`. |
 | `AGENT_CODEX_USER_CONFIG` | unset | `1` = let codex load `~/.codex/config.toml` again. Off by default **on purpose** — see ["Codex: every shell command hangs"](#codex-every-shell-command-hangs-environment-issue) below. |
-| `AGENT_CODEX_MCP` | unset | Re-add specific MCP servers to the isolated codex config: `AGENT_CODEX_MCP="unityMCP=http://127.0.0.1:8040/mcp,other=http://…"` → repeated `-c mcp_servers.<name>.url="<url>"`. |
+| `AGENT_CODEX_MCP` | unset | Re-add specific MCP servers to the isolated codex config: `AGENT_CODEX_MCP="unityMCP=http://127.0.0.1:8040/mcp,other=http://…"` → repeated `-c mcp_servers.<name>.url="<url>"`. For a local stdio server, use `name=cmd:command|arg1|arg2`. |
 | `AGENT_CODEX_SANDBOX` | `danger-full-access` | Sandbox for normal Codex `run`/`reply` tasks. Set `workspace-write` or `read-only` to opt down. `AGENT_CHAT_ONLY=1` always forces `read-only` and ignores this variable. |
 | `AGENT_CLAUDE_PERMISSION` | `--dangerously-skip-permissions` | Permission arguments for normal Claude `run`/`reply` tasks; for example, set `--permission-mode acceptEdits` to opt down. `AGENT_CHAT_ONLY=1` always uses `--permission-mode acceptEdits` and ignores this variable. |
 | `AGENT_STREAM_TEXT` | unset (= on for claude tasks) | Claude only. Unset means the provider streams (`--output-format stream-json`) so the log grows while the model works; `0` forces the old buffered `claude -p`, which prints nothing until the turn ends and therefore looks silent to the watchdog. `1` is the bridge's mode: stream, but no activity markers. |
@@ -1643,6 +1643,14 @@ delegation, plus:
 - Do not include secrets/tokens in prompts.
 - Don't hand agents security or architecture decisions "to think over" — decide yourself,
   delegate the mechanical execution.
+- **A worker's brief must be a mechanical live-probe task that produces a file artifact — not
+  "read the archive and confirm".** When findings.md (or any prior report) is the worker's input,
+  it re-states known state and adds nothing: it duplicates. Observed 2026-12-06 on the zenit.win
+  lane: three gpt-6.2-astra "deep audit" workers read findings.md and returned 12–13 confirmations
+  each, 0 new vulnerabilities (paper-mode editors); the round's new findings came from the
+  coordinator's own live probes, not the workers. Brief form: `LIVE-PROBE <endpoint>: run <curl>;
+  WRITE the raw response + a one-line verdict into <path>.md; return the file content.` Then judge
+  the worker by its artifact delta, not by its answer.
 
 ## For the user (launching from a terminal)
 

@@ -43,12 +43,22 @@ class Provider(BaseProvider):
             args += ["--ignore-user-config"]
             if not chat_only:
                 for item in os.environ.get("AGENT_CODEX_MCP", "").split(","):
-                    name, sep, url = item.strip().partition("=")
-                    if sep and url and re.fullmatch(r"[A-Za-z0-9_-]+", name):
-                        args += ["-c", "mcp_servers.%s.url=%s" % (name, json.dumps(url))]
+                    name, sep, value = item.strip().partition("=")
+                    if sep and value and re.fullmatch(r"[A-Za-z0-9_-]+", name):
+                        if value.startswith("cmd:"):
+                            parts = value[4:].split("|")
+                            command = parts[0].strip()
+                            if not command:
+                                continue
+                            argv = parts[1:]
+                            args += ["-c", "mcp_servers.%s.command=%s" % (name, json.dumps(command))]
+                            if argv:
+                                args += ["-c", "mcp_servers.%s.args=%s" % (name, json.dumps(argv))]
+                        else:
+                            args += ["-c", "mcp_servers.%s.url=%s" % (name, json.dumps(value))]
                     elif item.strip():
                         import sys
-                        print("neoxider: AGENT_CODEX_MCP: skipping malformed entry (want name=url, ASCII server name)", file=sys.stderr)
+                        print("neoxider: AGENT_CODEX_MCP: skipping malformed entry (want name=url or name=cmd:command|args)", file=sys.stderr)
         args += ["--skip-git-repo-check"]
         if not session:
             args += ["-C", str(cwd)]

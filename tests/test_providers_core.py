@@ -244,6 +244,13 @@ class Commands(unittest.TestCase):
         self.assertIn('mcp_servers.unity.url="http://localhost:123/path?x=1"', args)
         self.assertFalse(any("bad.name" in arg for arg in args))
 
+    def test_codex_mcp_stdio_command_and_args(self):
+        with patch.dict(os.environ, {"AGENT_CODEX_MCP": "local=cmd:python|-m|example,empty=cmd:|bad"}):
+            args, _ = self.command("codex")
+        self.assertIn('mcp_servers.local.command="python"', args)
+        self.assertIn('mcp_servers.local.args=["-m", "example"]', args)
+        self.assertFalse(any("mcp_servers.empty" in arg for arg in args))
+
     def test_claude_unattended_streaming(self):
         args, _ = self.command("claude")
         self.assertIn("--dangerously-skip-permissions", args)
