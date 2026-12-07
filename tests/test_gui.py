@@ -745,6 +745,26 @@ class DoctorTests(unittest.TestCase):
         self.assertEqual(got["engines"][0]["engine"], "codex")
         self.assertEqual(calls, [False])
 
+    def test_timeout_only_cache_is_ignored_on_open(self):
+        snapshot = {**self._payload(), "engines": [{"engine": "codex", "state": "timeout", "available": None}]}
+        gui._save_doctor_cache({"value": snapshot, "at": gui.time.time()})
+        calls = []
+        gui._start_doctor_refresh = lambda force=False: calls.append(force) or True
+        self.assertFalse(gui.doctor_cached_only(refresh=True)["cached"])
+        self.assertEqual(calls, [False])
+        gui.run_sync = lambda args, timeout=0: json.dumps(snapshot)
+        with self.assertRaises(ValueError):
+            gui._compute_doctor()
+
+    def test_partial_refresh_keeps_last_reported_windows(self):
+        gui._CACHE["doctor"] = {"value": self._payload(), "at": 0}
+        rows = [{"engine": "codex", "state": "timeout", "available": None}, self._payload()["engines"][1]]
+        gui.run_sync = lambda args, timeout=0: json.dumps({**self._payload(), "engines": rows})
+        gui._refresh_doctor_worker()
+        restored = gui.doctor_cached_only()["engines"][0]["limits"]
+        self.assertEqual(restored["source"], "doctor_cache")
+        self.assertEqual(restored["primary"]["used_percent"], 42)
+
     def test_failed_refresh_keeps_last_good_raw_snapshot(self):
         gui._CACHE["doctor"] = {"value": self._payload(), "at": 0}
         gui.run_sync = lambda args, timeout=0: "error: Command timed out"
@@ -2375,8 +2395,11 @@ class SubagentTreeTests(unittest.TestCase):
             for name, parent in (("root", ""), ("kid", "root"), ("lost", "gone")):
                 with open(os.path.join(scratch, name + ".meta"), "w", encoding="utf-8") as f:
                     f.write("state=done\nparent=%s\n" % parent)
+                    if name == "kid":
+                        f.write("model=example-max\nresolved_model=example\neffort=max\n")
             rows = {t["name"]: t for t in gui.list_tasks()}
             self.assertEqual(rows["kid"]["tree_parent"], "root")
+            self.assertEqual((rows["kid"]["model_resolved"], rows["kid"]["effort"]), ("example", "max"))
             self.assertTrue(rows["lost"]["parent_missing"])
         finally:
             gui.LOGDIR = orig

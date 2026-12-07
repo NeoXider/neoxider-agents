@@ -83,13 +83,11 @@ async function pollOutbox() {
 }
 
 /* ---- model / effort for the next turn ---- */
-let composerEngine = "";
+let composerEngine = "", composerRequest = 0, effortModel = "";
 async function fillComposerModels(task) {
-  const engine = task.engine;
+  const {name, engine} = task, request = ++composerRequest;
   composerEngine = engine;
-  const model = $("#r-model"), effort = $("#r-effort");
-  const current = String(task.model || "");
-  const opts = [["", t("composer.model_keep").replace("{model}", current || "?")]];
+  const model = $("#r-model");
   if (!modelDetails[engine]) {
     try {
       const data = await jget("/api/models?engine=" + encodeURIComponent(engine));
@@ -98,7 +96,9 @@ async function fillComposerModels(task) {
       modelDetails[engine] = ((PROVIDERS[engine] || {}).models || []).map(id => ({id: String(id)}));
     }
   }
-  if (composerEngine !== engine || !SEL || (CURRENT_TASKS.get(SEL) || {}).engine !== engine) return;
+  const current = CURRENT_TASKS.get(name);
+  if (request !== composerRequest || SEL !== name || current?.engine !== engine) return;
+  const opts = [["", t("composer.model_keep").replace("{model}", taskRunSettings(current).modelLabel)]];
   for (const item of modelDetails[engine]) if (item && item.id) opts.push([item.id, item.id]);
   const previous = model.value;
   model.replaceChildren(...opts.map(([value, label]) => {
@@ -112,7 +112,11 @@ async function fillComposerModels(task) {
 }
 
 function syncComposerEffort() {
-  const engine = composerEngine, model = $("#r-model").value;
+  const task = CURRENT_TASKS.get(SEL);
+  if (!task) return;
+  const settings = taskRunSettings(task);
+  const engine = task.engine, model = $("#r-model").value || settings.model;
+  effortModel = model;
   const details = (modelDetails[engine] || []).find(item => item.id === model);
   const modes = details && details.effort_source === "cli-advertised" && (details.efforts || []).length
     ? details.efforts : ((PROVIDERS[engine] || {}).efforts || []);
@@ -120,7 +124,7 @@ function syncComposerEffort() {
   select.replaceChildren(...["", ...modes].map(mode => {
     const o = document.createElement("option");
     o.value = mode;
-    o.textContent = mode ? t("composer.effort_label").replace("{effort}", mode) : t("composer.effort_keep");
+    o.textContent = mode ? t("composer.effort_label").replace("{effort}", mode) : t("composer.effort_keep").replace("{effort}", settings.effortLabel);
     return o;
   }));
   select.value = modes.includes(previous) ? previous : "";
@@ -129,12 +133,29 @@ function syncComposerEffort() {
 
 /* Called by chat.js when another task is selected, and on every refresh of the selected one. */
 function onComposerTask(task) {
-  $("#r-model").value = "";
+  $("#r-model").replaceChildren();
+  $("#r-effort").replaceChildren();
   $("#r-queue").checked = false;
+  effortModel = "";
   fillComposerModels(task);
   renderOutbox(task.name);
 }
 function updateComposer(task) {
+  if (composerEngine !== task.engine) onComposerTask(task);
+  const settings = taskRunSettings(task);
+  const model = $("#r-model"), effort = $("#r-effort");
+  const modelLabel = t("composer.model_keep").replace("{model}", settings.modelLabel);
+  const effortLabel = t("composer.effort_keep").replace("{effort}", settings.effortLabel);
+  if (!model.firstElementChild) {
+    const keep = document.createElement("option");
+    keep.value = "";
+    model.replaceChildren(keep);
+  }
+  model.firstElementChild.textContent = modelLabel;
+  if (!effort.firstElementChild || effortModel !== (model.value || settings.model)) syncComposerEffort();
+  if (effort.firstElementChild) effort.firstElementChild.textContent = effortLabel;
+  model.title = modelLabel;
+  effort.title = effortLabel;
   const live = isLive(task.state);
   $("#btn-stop-task").hidden = !live;
   $("#btn-stop-task").setAttribute("aria-label", t("chat.stop"));

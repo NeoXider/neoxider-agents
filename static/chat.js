@@ -401,7 +401,20 @@ function rebuildChat(opts) {
   else $("#chat-jump").hidden = false;
 }
 
+function taskRunSettings(task) {
+  const effort = task.effort;
+  const oldModel = task.model === "?" ? "" : (task.model || "");
+  const suffix = effort ? "-" + effort : "";
+  const model = task.model_resolved || (suffix && oldModel.endsWith(suffix)
+    ? oldModel.slice(0, -suffix.length) : oldModel);
+  return {
+    model, modelLabel: model === "default" ? t("composer.setting_default") : model || t("composer.setting_unknown"),
+    effortLabel: effort == null ? t("composer.setting_unknown") : effort || t("composer.setting_default"),
+  };
+}
+
 function renderChatHeader(task) {
+  const settings = taskRunSettings(task);
   const parent = task.parent && CURRENT_TASKS.has(task.parent)
     ? `<button class="crumb" data-goto="${esc(task.parent)}" title="${esc(t("chat.parent"))}">↑ ${esc(task.parent)}</button>`
     : task.parent ? `<span class="pill" title="${esc(t("tree.parent_missing").replace("{parent}", task.parent))}">↑ ${esc(task.parent)}</span>` : "";
@@ -414,7 +427,8 @@ function renderChatHeader(task) {
       <button class="mini ghost${showThinking ? " on" : ""}" id="btn-think" aria-pressed="${showThinking}">💭 ${esc(t("chat.thinking"))}</button></div>
     <div class="cmeta">
       <span class="pill mono" title="${esc(task.name)}">${esc(task.name)}</span>
-      <span class="pill pe-${esc(task.engine)}">${esc(task.engine)}/${esc(task.model)}</span>
+      <span class="pill pe-${esc(task.engine)}" title="${esc(settings.modelLabel)}">${esc(task.engine)}/${esc(settings.modelLabel)}</span>
+      <span class="pill">${esc(t("composer.effort_label").replace("{effort}", settings.effortLabel))}</span>
       ${kids ? `<span class="pill">${esc(t("chat.subagents").replace("{n}", kids))}</span>` : ""}
       <span class="pill">${esc(task.files)} ${esc(t("chat.files"))}</span>
       ${task.queued ? `<span class="pill warn">${esc(t("chat.queued").replace("{n}", task.queued))}</span>` : ""}

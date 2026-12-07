@@ -15,7 +15,7 @@ function doctorReset(w) { if (!w.resets_at) return ""; const sec = Math.max(0, M
 function doctorTokens(n) { if (n >= 1e9) return (n / 1e9).toFixed(1) + "B"; if (n >= 1e6) return (n / 1e6).toFixed(1) + "M"; if (n >= 1e3) return Math.round(n / 1e3) + "k"; return String(n || 0); }
 function renderDoctor(d) {
   const p = $("#doc"), engines = d.engines || [];
-  const status = d.cached ? t("doctor.cached") : t("doctor.checking");
+  const status = d.cached ? t("doctor.cached") : t(d.refreshing ? "doctor.checking" : "doctor.refresh_failed");
   let h = '<div class="doctor-status">' + status + (d.refreshing ? " · " + t("doctor.stale") : "") + '</div><div class="doctor-limits">';
   const engineRows = [];
   for (const e of engines) {

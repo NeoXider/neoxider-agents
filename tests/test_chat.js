@@ -16,7 +16,7 @@ function element() {
     classList: {toggle() {}, add() {}, remove() {}, contains() { return false; }},
     addEventListener(kind, fn) { this.listeners[kind] = fn; },
     setAttribute() {}, querySelector() { return element(); }, querySelectorAll() { return []; },
-    replaceChildren() {}, closest() { return null; }, focus() {},
+    replaceChildren(...children) { this.firstElementChild = children[0] || null; }, closest() { return null; }, focus() {},
   };
 }
 const elements = {};
@@ -235,6 +235,18 @@ assert.deepEqual(JSON.parse(JSON.stringify(run(`receiptSteps({receipt: null})`))
 
 // end-to-end through sendReply: posts once with the UUID that the outbox shows
 (async () => {
+  run(`globalThis.modelDetails = {codex: [{id: "old"}, {id: "new"}]};
+    PROVIDERS = {codex: {efforts: ["high", "max"]}};
+    SEL = "orch"; CURRENT_TASKS = new Map([["orch", {...__task, model: "?"}]]);
+    t = key => ({"composer.model_keep": "keep ({model})", "composer.effort_keep": "keep ({effort})",
+      "composer.effort_label": "effort: {effort}", "composer.setting_unknown": "unknown"}[key] || key);`);
+  await run('fillComposerModels(CURRENT_TASKS.get(SEL))');
+  assert.equal(elements["#r-model"].firstElementChild.textContent, "keep (unknown)");
+  run(`CURRENT_TASKS.set(SEL, {...__task, model: "new-max", model_resolved: "new", effort: "max"});
+    updateComposer(CURRENT_TASKS.get(SEL)); renderChatHeader(CURRENT_TASKS.get(SEL));`);
+  assert.equal(elements["#r-model"].firstElementChild.textContent, "keep (new)");
+  assert.equal(elements["#r-effort"].firstElementChild.textContent, "keep (max)");
+  assert.match(Object.values(elements).map(e => e.innerHTML).join(""), /effort: max/);
   run(`SEL = "orch"; CURRENT_TASKS = new Map([["orch", __task]]); $("#answer").value = "ship it"; $("#r-queue").checked = false; $("#r-model").value = "opus"; $("#r-effort").value = "";`);
   await run("sendReply()");
   assert.equal(posted.length, 1);

@@ -550,6 +550,8 @@ def list_tasks():
             "state": st,
             "engine": meta.get("engine", "?"),
             "model": meta.get("model", "?"),
+            "model_resolved": meta.get("resolved_model") or None,
+            "effort": meta.get("effort"),
             "dir": meta.get("dir", ""),
             "parent": meta.get("parent", ""),
             "title": title,
@@ -1774,15 +1776,21 @@ def parse_doctor_text(text):
     return payload
 
 def _doctor_valid(payload):
-    return isinstance(payload, dict) and isinstance(payload.get("engines"), list) and \
-           isinstance(payload.get("raw"), str)
+    if not isinstance(payload, dict) or not isinstance(payload.get("raw"), str):
+        return False
+    rows = payload.get("engines")
+    if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+        return False
+    return any(
+        (row.get("state") not in ("timeout", "error", "checking") and isinstance(row.get("available"), bool))
+        or any(row.get(key) for key in ("limits", "usage", "limit_refusal")) for row in rows)
 
 def _load_doctor_cache(path=None):
     path = path or DOCTOR_CACHE_FILE
     try:
         with open(path, encoding="utf-8") as f:
             hit = json.load(f)
-        if isinstance(hit.get("at"), (int, float)) and _doctor_valid(hit.get("value")):
+        if isinstance(hit, dict) and isinstance(hit.get("at"), (int, float)) and _doctor_valid(hit.get("value")):
             _CACHE["doctor"] = hit
             return True
     except (OSError, ValueError, TypeError):
@@ -1814,8 +1822,14 @@ def _refresh_doctor_worker():
     global _DOCTOR_REFRESHING
     try:
         payload = _compute_doctor()
-        hit = {"value": payload, "at": time.time()}
         with _DOCTOR_LOCK:
+            old = {row["engine"]: row for row in _CACHE.get("doctor", {}).get("value", {}).get("engines", [])
+                   if isinstance(row, dict) and "engine" in row}
+            for row in payload["engines"]:
+                previous = old.get(row.get("engine"), {})
+                if row.get("state") in ("timeout", "error") and not row.get("limits") and previous.get("limits"):
+                    row["limits"] = {**previous["limits"], "source": "doctor_cache"}
+            hit = {"value": payload, "at": time.time()}
             _CACHE["doctor"] = hit
         _save_doctor_cache(hit)
     except Exception:
