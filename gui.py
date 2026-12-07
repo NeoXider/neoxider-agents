@@ -1285,6 +1285,14 @@ def spawn(args, terminal=False, extra_env=None):
         child_env.pop("AGENT_PARENT", None)
     if extra_env:
         child_env.update(extra_env)
+    if args and args[0] in ("run", "send", "restart"):
+        # The panel is an observer/controller, not the lifetime owner of its
+        # agent launchers. DevNull stdio also leaves no pipe tied to the panel.
+        if os.environ.get("AGENT_GUI_KEEP_WORKERS") == "0":
+            child_env.pop("AGENT_DETACHED", None)
+            child_env["AGENT_LAUNCHER_PID"] = str(os.getpid())
+        else:
+            child_env["AGENT_DETACHED"] = "1"
     kw["env"] = child_env
     if terminal and os.name == "nt":
         kw["creationflags"] = subprocess.CREATE_NEW_CONSOLE  # explicit live-chat opt-in

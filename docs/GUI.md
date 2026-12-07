@@ -49,6 +49,10 @@ Default `fan` discards launcher stdout; only `--log` creates `.launcher.log`.
 All these artifacts stay under `AGENT_CLI_LOGS`. The progress checkbox is unchecked
 by default and forwards `--progress`, requesting `PROGRESS.<task>.md` only when selected.
 
+- **Worker lifetime**: tasks launched through the GUI run independently of the panel by default.
+  Closing or restarting the GUI leaves the same running workers and sessions available on reconnect.
+  Start the GUI with `AGENT_GUI_KEEP_WORKERS=0` to tie newly launched workers to that panel process.
+  Use Stop to stop a task explicitly. If a worker itself died, use the separate session recovery flow.
 - **Stable port**: resolved as explicit CLI arg > `$AGENT_GUI_PORT` env var > `8765` default, so the
   URL is bookmarkable across restarts instead of drifting between manual invocations. That priority
   is fixed; only the busy-port behaviour is smart (next bullet).

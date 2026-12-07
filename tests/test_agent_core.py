@@ -389,6 +389,47 @@ Path.read_text = block_control
         self.okay("send", "task", "--no-progress", "RECOVER")
         self.assertEqual(self.store.session("task"), sid)
 
+    def test_gui_workers_survive_panel_exit_by_default_and_support_opt_out(self):
+        for name, keep in (("persistent", None), ("panel-owned", "0")):
+            with self.subTest(keep=keep):
+                work = self.base / name
+                work.mkdir()
+                argv = ["run", "-e", "fixture", "-t", name, "-C", str(work), "--no-terse", "ORIGINAL"]
+                script = "import gui; gui.spawn(%r); input()" % argv
+                env = dict(self.env, FIXTURE_BLOCK_TURNS="1")
+                if keep is None:
+                    env.pop("AGENT_GUI_KEEP_WORKERS", None)
+                else:
+                    env["AGENT_GUI_KEEP_WORKERS"] = keep
+                panel = subprocess.Popen([sys.executable, "-c", script], cwd=str(ROOT), env=env,
+                                         stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                         stderr=subprocess.STDOUT, **hidden_kwargs())
+                try:
+                    self.until(lambda: (work / "turn.1.started").exists() and self.store.read(name).get("session"))
+                    before = self.store.read(name)
+                    self.assertEqual(before["detached"], "1" if keep is None else "0")
+                    panel.communicate(b"exit\n", timeout=10)
+                    self.assertEqual(panel.returncode, 0)
+                    if keep is None:
+                        time.sleep(0.65)  # Let the owner poll after panel exit before releasing the provider.
+                        (work / "turn.1.release").touch()
+                        self.until(lambda: self.store.read(name).get("state") == "done")
+                        after = self.store.read(name)
+                        self.assertEqual(after["generation"], before["generation"])
+                        self.assertEqual(after["session"], before["session"])
+                        self.assertTrue((work / "turn.1.finished").exists())
+                    else:
+                        self.until(lambda: self.store.read(name).get("state") != "running")
+                        terminal = self.store.read(name)
+                        self.assertEqual(terminal["state"], "stopped", terminal.get("reason", ""))
+                        self.assertFalse((work / "turn.1.finished").exists())
+                finally:
+                    if panel.poll() is None:
+                        panel.kill()
+                        panel.communicate(timeout=10)
+                    if self.store.read(name).get("state") == "running":
+                        self.cli("stop", name)
+
     def test_closed_launcher_stdout_stops_provider(self):
         job = self.start(FIXTURE_CHILD="1")
         child = int((self.work / "child.pid").read_text())
