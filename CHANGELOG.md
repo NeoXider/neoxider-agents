@@ -6,6 +6,8 @@ All notable changes to this project are documented here. Format follows
 
 ## [Unreleased]
 
+- **Teams mode (`/teams`): lead-orchestrated squads.** A new standing mode in SKILL.md + `docs/TEAMS_MODE.md`: the root orchestrator owns the objective, cross-team contracts and shared gates, launches one **team lead** per team (default 5 teams × GD/Designer/QA/Developer×2), and each lead orchestrates its members via mailbox briefs and `send`, deciding in-team questions itself. Codifies the measured rules of the 2026-12-09 live run: delegated decision authority (centralization idled 3 of 5 leads), always-busy staffing with honest named gates only, mailbox-file reports (chat-only reports are a procedural FAIL), per-wave reviewer/verifier gates, and the single-checkout `--strict-owns` override of the worktree default. Trigger phrases: `/teams <objective>`, `teams: <objective>`, "teams mode", "режим команд".
+
 - **Silence watchdog is opt-in.** `AGENT_SILENCE_SEC` defaults to `0` for native and legacy launches. Fleet shows quiet live tasks as running while the watchdog is off.
 
 - **`send --if-running`: queue into a running turn or do nothing.** A plain `send` to a settled task resumes it, which is wrong for a scheduler's notice (LogicAtlas tells a running agent to wrap up for a soft pause). With `--if-running` the task state is checked under the inbox lock: a running or idle task gets the message queued (`queued (#N)`, delivered after the current turn), anything else returns 3 and enqueues nothing. Tests: `tests/test_agent_core.py`.
