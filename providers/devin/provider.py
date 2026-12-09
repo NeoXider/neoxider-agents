@@ -41,6 +41,17 @@ class Provider(BaseProvider):
         env.setdefault("RUST_LOG", "error")
         return args, env
 
+    def server_wanted(self, chat_only=False):
+        """True when non-chat-only turns skip the per-task adapter (AGENT_DEVIN_TRANSPORT=server|inprocess)."""
+        from neoxider_agents.acp_shared import mode
+        return bool(mode(self.engine)) and not (chat_only or os.environ.get("AGENT_CHAT_ONLY") == "1")
+
+    def server_launch(self, model, effort, cwd, session="", chat_only=False):
+        if not self.server_wanted(chat_only):
+            return None
+        from neoxider_agents import acp_shared
+        return acp_shared.launch(self, model, cwd, session, chat_only, {"PYTHONIOENCODING": "utf-8"})
+
     def command(self, model, effort, cwd, session="", chat_only=False):
         self.acp_server(model)  # a missing CLI fails here, before a task is created
         args = [sys.executable, "-u", "-m", "neoxider_agents.acp", "--engine", self.engine, "--cwd", str(cwd), "--model", model]
@@ -49,6 +60,9 @@ class Provider(BaseProvider):
         if chat_only or os.environ.get("AGENT_CHAT_ONLY") == "1":
             args += ["--chat-only"]
         return args, {"PYTHONIOENCODING": "utf-8", "PYTHONPATH": str(ROOT)}
+
+    # The per-task chain; the turn runner uses it when the shared transport cannot start.
+    process_command = command
 
     def doctor(self):
         info = super().doctor()

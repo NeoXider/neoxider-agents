@@ -7,18 +7,11 @@ The protocol client is shared with the other ACP engines (neoxider_agents.acp).
 import argparse
 import sys
 from neoxider_agents.acp import run
-from neoxider_agents.providers import ROOT, executable
 
 
 def kimi_server(model="", chat_only=False):
-    args = executable("kimi")
-    if model:
-        args += ["-m", model]
-    if chat_only:
-        args += ["--agent-file", str(ROOT / "providers/kimi/chat-only-agent.md")]
-    else:
-        args += ["--auto"]
-    return args + ["acp"]
+    from neoxider_agents.providers import get_provider
+    return get_provider("kimi").acp_server(model, chat_only)[0]
 
 
 def main(argv=None):
