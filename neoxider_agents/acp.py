@@ -125,9 +125,21 @@ INITIALIZE = {"protocolVersion": 1, "clientInfo": {"name": "neoxider-agents", "v
               "clientCapabilities": {"fs": {"readTextFile": False, "writeTextFile": False}, "terminal": False}}
 
 
-def exchange(adapter, cwd, prompt, session="", label="acp"):
-    """initialize, open or resume the session, send PROMPT; returns the prompt result (raises on failure)."""
+class Cancelled(RuntimeError):
+    """The turn was stopped before the next request went out."""
+
+
+def exchange(adapter, cwd, prompt, session="", label="acp", stopped=None):
+    """initialize, open or resume the session, send PROMPT; returns the prompt result (raises on failure).
+
+    STOPPED (a callable) is asked before every request, so a stop never starts a prompt."""
+    def check():
+        if stopped is not None and stopped():
+            raise Cancelled("%s turn stopped before the prompt" % label)
+
+    check()
     init = adapter.request("initialize", INITIALIZE)
+    check()
     params = {"cwd": str(Path(cwd).resolve()), "mcpServers": []}
     if session:
         capabilities = init.get("agentCapabilities") or {}
@@ -147,6 +159,7 @@ def exchange(adapter, cwd, prompt, session="", label="acp"):
         raise RuntimeError("%s ACP session/new returned no sessionId" % label)
     adapter.session = session
     adapter.out({"role": "meta", "type": "session.resume_hint", "session_id": session})
+    check()
     adapter.prompting = True
     result = adapter.request("session/prompt", {"sessionId": session, "prompt": [{"type": "text", "text": prompt}]})
     if adapter.text and adapter.total_chars <= TEXT_LIMIT:
