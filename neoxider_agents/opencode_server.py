@@ -26,6 +26,8 @@ import time
 import urllib.parse
 from pathlib import Path
 
+from .inprocess import InProcessProcess, InProcessTree, LineStream
+
 PASSWORD_KEYS = ("OPENCODE_PASSWORD", "OPENCODE_SERVER_PASSWORD", "AGENT_OPENCODE_SERVER_PASSWORD")
 EVENT_TYPES = (
     "permission.asked", "form.created", "session.inbox.delivered",
@@ -217,40 +219,6 @@ class EventStream:
             pass
 
 
-class LineStream:
-    """The facade process's stdout: bytes written by the turn thread, read by the runner's pump."""
-
-    def __init__(self):
-        self.condition = threading.Condition()
-        self.buffer = bytearray()
-        self.closed = False
-
-    def write(self, data):
-        with self.condition:
-            if self.closed:
-                return
-            self.buffer.extend(data)
-            self.condition.notify_all()
-
-    def close(self):
-        with self.condition:
-            self.closed = True
-            self.condition.notify_all()
-
-    def read1(self, size=-1):
-        with self.condition:
-            while not self.buffer and not self.closed:
-                self.condition.wait(0.5)
-            if not self.buffer:
-                return b""
-            size = len(self.buffer) if size is None or size < 0 else min(size, len(self.buffer))
-            chunk = bytes(self.buffer[:size])
-            del self.buffer[:size]
-            return chunk
-
-    read = read1
-
-
 def _prt(event_id):
     return "prt_" + str(event_id or "").replace("evt_", "", 1)
 
@@ -298,6 +266,7 @@ class ServerTurn:
         self.events = queue.Queue()
         self.stream = None
         self.aborting = threading.Event()
+        self.label = "opencode-server"
         self.thread = threading.Thread(target=self._main, daemon=True, name="opencode-server-turn")
         self._steps = {}
         self._texts = {}
@@ -740,63 +709,8 @@ class ServerTurn:
                                           "type": "tool", "id": call_id, "tool": name, "state": state})
 
 
-class ServerProcess:
-    """The subset of `subprocess.Popen` the turn runner uses, backed by a ServerTurn thread."""
-
-    def __init__(self, turn):
-        self.turn = turn
-        self.pid = os.getpid()
-        self.stdin = None
-        self.stdout = turn.stdout
-
-    @property
-    def returncode(self):
-        return None if self.turn.alive() else self.turn.returncode
-
-    def poll(self):
-        return self.returncode
-
-    def wait(self, timeout=None):
-        self.turn.thread.join(timeout)
-        if self.turn.alive():
-            import subprocess
-            raise subprocess.TimeoutExpired("opencode-server", timeout)
-        return self.turn.returncode
-
-    def kill(self):
-        self.turn.abort()
-
-    terminate = kill
-
-
-class ServerTree:
-    """The subset of `process.ProcessTree` the turn runner uses: the provider is this owner process."""
-
-    def __init__(self, turn):
-        from .process import _trees, pid_stamp
-        self.turn = turn
-        self.process = ServerProcess(turn)
-        self.pid = self.process.pid
-        self.stamp = pid_stamp(self.pid)
-        self.job_name = ""
-        self._closed = False
-        # WHY: launcher signals and atexit kill every registered tree; here that interrupts the session.
-        _trees.add(self)
-
-    def kill(self):
-        if not self._closed:
-            self.turn.abort()
-
-    def close(self):
-        if self._closed:
-            return
-        self._closed = True
-        from .process import _trees
-        _trees.discard(self)
-        if self.turn.alive():
-            self.turn.abort()
-            self.turn.thread.join(5)
-        self.turn.stdout.close()
+# Kept for callers of the first prototype; the facade is shared by every in-process transport.
+ServerProcess, ServerTree = InProcessProcess, InProcessTree
 
 
 class ServerLaunch:
@@ -831,4 +745,4 @@ def connect(env=None, timeout=3.0):
 def start(client, model, effort, directory, session, prompt, env, **options):
     """Start one turn on CLIENT's server; returns the ServerTree facade the turn runner drives."""
     turn = ServerTurn(client, model, effort, directory, session, prompt, env, **options).start()
-    return ServerTree(turn)
+    return InProcessTree(turn)
