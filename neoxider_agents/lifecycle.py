@@ -12,6 +12,11 @@ from .reporting import STOP_EXIT, begin_snapshot, changed_files, now, record_sto
 from .runtime import Turn, number_env, retry_wait
 from .logs import TailWriter, enabled, save_answer, print_answer
 
+try:
+    from . import admission
+except ImportError:  # PERF admission module lands at root merge; no-op until then
+    admission = None
+
 DEFAULT_RESTART = ("The previous turn was interrupted. First check the working tree (git status/diff) "
                    "for partial edits, then continue the assignment from where you stopped; do not redo finished work.")
 TERSE = ("\n\n[Style] Work token-efficiently: keep output, explanations, and reasoning narration minimal; "
@@ -350,6 +355,7 @@ def send(store, ref, text, opts):
     selected = opts.get("sequence")
     sequence = selected
     serial = 0
+    steer_sequence = None
     task_state = ""
     with Lock(store.path(name, ".inbox")):
         state = effective(store, name)
@@ -366,7 +372,10 @@ def send(store, ref, text, opts):
             meta = store.read(name)
             now = bool(explicit_now or not (opts.get("--queue") or opts.get("--if-running")))
             queued_fallback = False
-            if now:
+            # C3 order: steer first (live input channel), then interrupt, then queue.
+            steer_attempt = (not flush and not explicit_now and now
+                             and _steer_wanted(provider, state))
+            if now and not steer_attempt:
                 blocker = immediate_send_blocker(store, name, meta, provider, sequence=selected)
                 if blocker:
                     if explicit_now:
@@ -394,8 +403,35 @@ def send(store, ref, text, opts):
                 if receipt["delivery_status"] != "pending":
                     print("[agent.sh] message (#%s) task=%s status=%s" % (sequence, name, receipt["delivery_status"]))
                     return 0
+            if steer_attempt:
+                _append_steer(store, name, text, sequence)
+                steer_sequence = sequence
+            else:
+                try:
+                    serial = request_interrupt_locked(store, name, meta, sequence=selected)
+                except OSError as error:
+                    raise ValueError("could not request interruption for task '%s'; messages remain in the inbox"
+                                     % name) from error
+    if steer_sequence is not None:
+        if _wait_steer_consumed(store, name, steer_sequence):
+            # Dedupe by sequence: close the attempt as delivered so the next
+            # drain does not deliver the steered message a second time.
+            with Lock(store.path(name, ".inbox")):
+                generation = store.read(name).get("generation", "")
+                paths = [path for path in store.inbox(name) if path.stem.isdigit() and int(path.stem) == steer_sequence]
+                if paths and generation:
+                    store.begin_delivery_locked(name, paths, generation)
+                    store.finish_delivery_locked(name, paths, generation, delivered=True, outcome="steered")
+            print("steered (#%s) task=%s" % (steer_sequence, name))
+            return 0
+        # Unconsumed within ~2s: fall back to interrupt (or queue when the
+        # engine cannot interrupt); the inbox line stays for turn-end drain.
+        if not provider.supports_interrupt:
+            print("queued (#%s) task=%s delivers when the current turn ends" % (steer_sequence, name))
+            return 0
+        with Lock(store.path(name, ".inbox")):
             try:
-                serial = request_interrupt_locked(store, name, meta, sequence=selected)
+                serial = request_interrupt_locked(store, name, store.read(name), sequence=steer_sequence)
             except OSError as error:
                 raise ValueError("could not request interruption for task '%s'; messages remain in the inbox"
                                  % name) from error
@@ -591,11 +627,97 @@ def _auto_retry_paths(store, name):
 def _admission_slot(store, name):
     """PERF admission control (C7); a no-op until admission.py lands at merge."""
     import contextlib
-    try:
-        from .admission import slot
-    except ImportError:
+    if admission is None:
         return contextlib.nullcontext()
-    return slot(store, name, {})
+    return admission.slot(store, name, store.read(name) or {})
+
+
+def _dialog_turn_end(store, name, state, code, reason):
+    """Fallback dialog turn_end writer (C1/C7).
+
+    PERF's runtime Turn writes turn_end itself unless AGENT_DIALOG_TURN_END=0;
+    lifecycle covers that opt-out (and no-ops while dialog.py is absent).
+    """
+    if os.environ.get("AGENT_DIALOG_TURN_END", "1") != "0":
+        return
+    try:
+        from .dialog import DialogJournal
+    except ImportError:
+        return
+    try:
+        DialogJournal(store, name).turn_end(state, code, reason)
+    except Exception:
+        pass
+
+
+def _dialog_kwargs(resume, delivered):
+    """dialog_source/dialog_sequence for Turn, only if its __init__ accepts them."""
+    import inspect
+    try:
+        params = inspect.signature(Turn.__init__).parameters
+    except (TypeError, ValueError):
+        return {}
+    kwargs = {}
+    if "dialog_source" in params:
+        kwargs["dialog_source"] = "send" if resume else "run"
+    if "dialog_sequence" in params:
+        kwargs["dialog_sequence"] = None
+        if delivered and len(delivered) == 1 and str(getattr(delivered[0], "stem", "")).isdigit():
+            kwargs["dialog_sequence"] = int(delivered[0].stem)
+    return kwargs
+
+
+def _steer_wanted(provider, state):
+    """C3 steer-first eligibility: live turn, descriptor allows, not opted out."""
+    if os.environ.get("AGENT_NO_STEER") == "1" or state != "running":
+        return False
+    try:
+        from .providers import provider_info
+        if provider_info().get(provider.engine, {}).get("supports_steer"):
+            return True
+    except Exception:
+        pass
+    return bool(getattr(provider, "supports_steer", False))
+
+
+def _append_steer(store, name, text, sequence):
+    with store.path(name, ".steer.jsonl").open("a", encoding="utf-8", newline="\n") as out:
+        out.write(json.dumps({"text": text, "sequence": sequence}, ensure_ascii=False) + "\n")
+        out.flush()
+        os.fsync(out.fileno())
+
+
+def _steer_consumed(store, name, sequence):
+    """Consumption evidence: dialog user record for the sequence, or a delivered receipt."""
+    try:
+        path = store.path(name, ".dialog.jsonl")
+        if path.is_file():
+            lines = path.read_bytes()[-65536:].decode("utf-8", "replace").splitlines()
+            for line in lines:
+                try:
+                    record = json.loads(line)
+                except ValueError:
+                    continue
+                if record.get("kind") == "user" and record.get("sequence") == sequence:
+                    return True
+    except OSError:
+        pass
+    try:
+        receipt = store.receipt(name, sequence)
+        if receipt and receipt.get("delivery_status") == "delivered":
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _wait_steer_consumed(store, name, sequence, timeout=2.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if _steer_consumed(store, name, sequence):
+            return True
+        Event().wait(0.1)
+    return _steer_consumed(store, name, sequence)
 
 
 def execute(store, name, opts, provider, model, effort, session, prompt, resume, delivered):
@@ -663,7 +785,8 @@ def _execute(store, name, opts, provider, model, effort, session, prompt, resume
         if not resume and not (opts.get("--no-terse") or opts.get("--verbose")):
             augmented += TERSE + scratch_note(name)
         header(store, name, "reply" if resume else "run", augmented, "task=%s engine=%s session=%s" % (name, provider.engine, session))
-        turn = Turn(store, name, provider, model, effort, opts["dir"], session, augmented, opts.get("terminal", False))
+        turn = Turn(store, name, provider, model, effort, opts["dir"], session, augmented,
+                    opts.get("terminal", False), **_dialog_kwargs(resume, delivered))
         turn_started = time.monotonic()
         try:
             code, output_filter, action, reason, by = turn.run()
@@ -893,6 +1016,7 @@ def _execute(store, name, opts, provider, model, effort, session, prompt, resume
                 if action == "interrupt":
                     notes.append("↻ INTERRUPTED+RESUMED task=%s session=%s\n" % (name, session))
                     retries = 0
+                _dialog_turn_end(store, name, "done", 0, "")
                 continue
             # Unknown attempts remain visible but require an explicit caller retry.
             files = store.inbox(name)
@@ -911,7 +1035,9 @@ def _execute(store, name, opts, provider, model, effort, session, prompt, resume
                 from dataclasses import asdict
                 failure = turn_failure or classify_failure(retry_output or reason, code)
                 store.update(name, failure_json=json.dumps(asdict(failure)))
-            store.terminal_event(name, state=state, exit=code, reason=" ".join((reason or ("provider exited %s" % code if code else "%s undelivered message(s); send --flush %s" % (len(files), name) if files else "")).split()),
+            terminal_reason = " ".join((reason or ("provider exited %s" % code if code else "%s undelivered message(s); send --flush %s" % (len(files), name) if files else "")).split())
+            _dialog_turn_end(store, name, "error" if code else "done", code, terminal_reason)
+            store.terminal_event(name, state=state, exit=code, reason=terminal_reason,
                          files=len(names), changed_count=len(names))
         store.update(name, finished_epoch=time.time())
         if not quiet_answer:

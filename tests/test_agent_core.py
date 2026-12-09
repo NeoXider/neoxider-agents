@@ -748,7 +748,7 @@ Path.read_text = block_control
         try:
             self.until(lambda: (self.work / "turn.1.started").exists())
             provider = self.store.read("wave-01")["provider_pid"]
-            observer = subprocess.Popen([sys.executable, str(ROOT / "agent.py"), "wait", "wave-01", "--poll", "1"],
+            observer = subprocess.Popen([sys.executable, str(ROOT / "agent.py"), "wait", "wave-01", "--poll", "1", "--own"],
                                         env=self.env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, **hidden_kwargs())
             self.until(lambda: self.store.read("wave-01").get("wait_pid") == str(observer.pid))
             observer.kill()

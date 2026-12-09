@@ -1,6 +1,7 @@
 """C3 send semantics (M1/M2/M3, B3core, B5, B6, B7, B8, B9) with deterministic fixtures."""
 import contextlib
 import io
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -351,6 +352,150 @@ class SendSemanticsTests(unittest.TestCase):
             self.assertIs(descriptor.get("supports_steer"), False, engine)
         for engine in ("junie", "gemini", "opencode"):
             self.assertIs(getattr(get_provider(engine), "supports_steer", None), False, engine)
+
+
+    # C7 r2: admission slot is a guarded no-op while PERF admission.py is absent,
+    # and delegates with the real meta once present.
+    def test_admission_slot_guard(self):
+        self.store.update("task", state="running")
+        if lifecycle.admission is None:
+            with lifecycle._admission_slot(self.store, "task"):
+                pass  # must not raise pre-merge
+        calls = []
+
+        @contextlib.contextmanager
+        def fake_slot(store, name, meta=None):
+            calls.append((name, meta))
+            yield
+
+        fake = type("FakeAdmission", (), {"slot": staticmethod(fake_slot)})()
+        with patch.object(lifecycle, "admission", fake):
+            with lifecycle._admission_slot(self.store, "task"):
+                pass
+        self.assertEqual(calls, [("task", self.store.read("task"))])
+
+    # C7 r2: terminal meta carries changed_count, never the unbounded changed_names line.
+    def test_terminal_meta_changed_count_only(self):
+        job = self.start(blocked="1")
+        self.release(1)
+        self.finish(job)
+        meta = self.store.read("task")
+        self.assertIn("changed_count", meta)
+        # lifecycle's terminal_event no longer carries changed_names (reporting.py,
+        # PERF-owned, still writes the legacy meta field until PERF merges).
+        intent = json.loads(meta["terminal_intent"])
+        self.assertNotIn("changed_names", intent["data"])
+
+    # C7 r2: dialog kwargs adapt to the Turn signature; lifecycle turn_end is the
+    # fallback writer only when AGENT_DIALOG_TURN_END=0 and dialog.py exists.
+    def test_dialog_kwargs_and_turn_end_fallback(self):
+        class TurnNew:
+            def __init__(self, *args, dialog_source=None, dialog_sequence=None):
+                pass
+
+        class TurnOld:
+            def __init__(self, *args):
+                pass
+
+        with patch.object(lifecycle, "Turn", TurnNew):
+            self.assertEqual(lifecycle._dialog_kwargs(True, [Path("x/3")]),
+                             {"dialog_source": "send", "dialog_sequence": 3})
+            self.assertEqual(lifecycle._dialog_kwargs(False, []),
+                             {"dialog_source": "run", "dialog_sequence": None})
+        with patch.object(lifecycle, "Turn", TurnOld):
+            self.assertEqual(lifecycle._dialog_kwargs(True, [Path("x/3")]), {})
+
+        import types
+        calls = []
+
+        class FakeJournal:
+            def __init__(self, store, name):
+                pass
+
+            def turn_end(self, state, code, reason):
+                calls.append((state, code, reason))
+
+        module = types.ModuleType("neoxider_agents.dialog")
+        module.DialogJournal = FakeJournal
+        with patch.dict(sys.modules, {"neoxider_agents.dialog": module}):
+            with patch.dict(os.environ, {"AGENT_DIALOG_TURN_END": "1"}):
+                lifecycle._dialog_turn_end(self.store, "task", "done", 0, "")
+            self.assertEqual(calls, [])
+            with patch.dict(os.environ, {"AGENT_DIALOG_TURN_END": "0"}):
+                lifecycle._dialog_turn_end(self.store, "task", "done", 0, "ok")
+            self.assertEqual(calls, [("done", 0, "ok")])
+
+    # C3 r2 steer: gating helper (live turn + descriptor + opt-out).
+    def test_steer_wanted_gating(self):
+        provider = type("P", (), {"engine": "fixture", "supports_steer": True})()
+        self.assertTrue(lifecycle._steer_wanted(provider, "running"))
+        self.assertFalse(lifecycle._steer_wanted(provider, "idle"))
+        with patch.dict(os.environ, {"AGENT_NO_STEER": "1"}):
+            self.assertFalse(lifecycle._steer_wanted(provider, "running"))
+        provider.supports_steer = False
+        provider.engine = "nointerrupt"
+        with patch.dict(os.environ, {"AGENT_PROVIDER_DIR": self.providers.as_posix()}):
+            self.assertFalse(lifecycle._steer_wanted(provider, "running"))
+
+    def _seed_running(self):
+        self.store.update("task", state="running", core_version="2", engine="fixture", session="ses_saved",
+                          dir=self.work.as_posix(), pid=os.getpid(), pid_start=pid_stamp(os.getpid()),
+                          generation="gen1", activity_epoch=time.time())
+
+    def _send_env(self):
+        return {"AGENT_PROVIDER_DIR": (ROOT / "tests/fixtures/providers").as_posix(),
+                "FIXTURE_SCRIPT": (ROOT / "tests/fixtures/core-provider.py").as_posix(),
+                "AGENT_PROVIDER_DIR2": ""}
+
+    # C3 r2 steer: line appended after enqueue; fake owner consumes (dialog user
+    # record, as PERF runtime writes) -> steered success, receipt delivered, no interrupt.
+    def test_send_steers_to_live_owner(self):
+        self._seed_running()
+        env = self._send_env()
+        env.pop("AGENT_PROVIDER_DIR2")
+
+        def fake_owner():
+            path = self.store.path("task", ".steer.jsonl")
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                if path.is_file() and path.read_text(encoding="utf-8").strip():
+                    break
+                time.sleep(0.02)
+            request = json.loads(path.read_text(encoding="utf-8").strip().splitlines()[0])
+            # Simulate PERF Turn.steer(): stdin write succeeded, journal the user line.
+            record = {"seq": 1, "at": time.time(), "turn": 0, "kind": "user",
+                      "text": request["text"], "source": "send", "sequence": request["sequence"]}
+            atomic_write(self.store.path("task", ".dialog.jsonl"), json.dumps(record) + "\n")
+
+        owner = threading.Thread(target=fake_owner, daemon=True)
+        out = io.StringIO()
+        with patch.dict(os.environ, env), patch.object(lifecycle, "_steer_wanted", return_value=True):
+            owner.start()
+            with contextlib.redirect_stdout(out):
+                result = lifecycle.send(self.store, "task", "STEERME", {})
+        owner.join(timeout=10)
+        self.assertEqual(result, 0)
+        self.assertIn("steered (#1) task=task", out.getvalue())
+        self.assertNotIn("resuming", out.getvalue())
+        self.assertEqual(self.store.receipt("task", 1)["delivery_status"], "delivered")
+        self.assertFalse(self.store.read("task").get("interrupt_requested"))
+
+    # C3 r2 steer fallback: unconsumed line within ~2s -> interrupt path, message retained.
+    def test_send_steer_unconsumed_falls_back_to_interrupt(self):
+        self._seed_running()
+        env = self._send_env()
+        env.pop("AGENT_PROVIDER_DIR2")
+        out = io.StringIO()
+        with patch.dict(os.environ, env), patch.object(lifecycle, "_steer_wanted", return_value=True), \
+                patch.object(lifecycle, "await_interrupt", return_value=False):
+            with contextlib.redirect_stdout(out):
+                result = lifecycle.send(self.store, "task", "STEERME", {})
+        self.assertEqual(result, 0)
+        self.assertIn("resuming (#1) task=task", out.getvalue())
+        steer = self.store.path("task", ".steer.jsonl").read_text(encoding="utf-8")
+        self.assertIn('"sequence": 1', steer)
+        self.assertEqual(len(self.store.inbox("task")), 1)
+        self.assertEqual(self.store.receipt("task", 1)["delivery_status"], "pending")
 
 
 if __name__ == "__main__":

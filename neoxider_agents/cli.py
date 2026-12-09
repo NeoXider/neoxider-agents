@@ -23,7 +23,7 @@ COMMANDS = {
     "list": "[LIMIT]",
     "top": "[NAME|GLOB...] [--active] [--state S,S] [--since 2h] [--here] [--once] [--json] [--interval SECONDS]", "dashboard": "(alias for top)",
     "diff": "NAME [--stat|--names] (changes since the task baseline)",
-    "pending": "[--strict]", "wait": "[NAME|GLOB...] [--timeout SECONDS] [--poll SECONDS] [--strict]",
+    "pending": "[--strict]", "wait": "[NAME|GLOB...] [--timeout SECONDS] [--poll SECONDS] [--strict] [--own]",
     "clean": "[--all] [--purge] [-n|--dry-run]", "prune": "[--all] [--purge] [-n|--dry-run]",
     "doctor": "[--deep|--json]", "provider-info": "ENGINE",
     "limits": "[-e ENGINE] [--probe [--force]] [--json]  (usage left on a provider without spending it: codex from its session logs, claude from the rate_limit_event in its task logs, other engines only their last recorded refusal; no -e lists codex, claude and opencode; --probe (codex only) spends one call after the recorded reset or once the refusal is older than AGENT_LIMITS_RECHECK_MIN, --force probes now)",
@@ -165,7 +165,7 @@ def parse(command, argv):
         switches.add("--all-mine")
     if command == "wait":
         operands.update({"--timeout": "timeout", "--poll": "poll"})
-        switches.add("--strict")
+        switches.update(("--strict", "--own"))
     if command == "pending":
         switches.add("--strict")
     if command in ("clean", "prune"):
@@ -355,7 +355,11 @@ def dispatch(command, opts, args, store):
         if command == "wait":
             poll = integer(opts.get("poll", os.environ.get("AGENT_WAIT_POLL", 5)), "wait: --poll", 5)
             from . import selection
-            return views.wait(store, selection.expand(store, args), integer(opts.get("timeout", os.environ.get("AGENT_WAIT_TIMEOUT", 0)), "wait: --timeout"), max(0.1, poll), strict=bool(opts.get("--strict")))
+            wait_kwargs = {}
+            import inspect
+            if "own" in inspect.signature(views.wait).parameters:  # PERF B2: observe-only unless --own
+                wait_kwargs["own"] = bool(opts.get("--own"))
+            return views.wait(store, selection.expand(store, args), integer(opts.get("timeout", os.environ.get("AGENT_WAIT_TIMEOUT", 0)), "wait: --timeout"), max(0.1, poll), strict=bool(opts.get("--strict")), **wait_kwargs)
         return views.clean(store, opts)
     if command == "status":
         from . import selection
