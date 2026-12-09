@@ -2756,38 +2756,109 @@ class DialogRecordsTests(unittest.TestCase):
         self.assertEqual([r["seq"] for r in gui._dialog_journal_records("ot")[0]], [9])
         self.assertEqual([r["seq"] for r in gui._dialog_journal_records("jt")[0]], [1])
 
-    def test_journal_without_turn0_prepends_fallback(self):
+    def test_journal_without_launch_source_prepends_fallback(self):
+        from neoxider_agents.dialog import DialogJournal
+        from neoxider_agents.state import Store
+        log = ("\n========== [run] 2026-08-12 10:00:00 | engine=codex ==========" + "\n"
+               "> PROMPT:\nfirst ask\n---------- output ----------\nfirst answer\n"
+               "========== [reply] 2026-08-12 10:05:00 | engine=codex ==========" + "\n"
+               "> ANSWER:\nMessage #3:\nsecond ask\n---------- output ----------\nsecond answer\n")
+        self._write("pre", ".log", log)
+        self._write("pre", ".meta", "engine=codex\nstate=done\n")
+        store = Store(self.scratch)
+        journal = DialogJournal(store, "pre")
+        journal.begin_turn("third ask", source="send")  # resumed pre-upgrade owner: turn 0 but source=send
+        journal.feed(None, "third answer")
+        journal.turn_end("done", 0)
+        journal_records = [json.loads(line) for line in
+                           store.path("pre", ".dialog.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
+        journal_seqs = [r["seq"] for r in journal_records]
+        sent = {}
+
+        class FakeHandler:
+            path = "/api/dialog?task=pre"
+            client_address = ("127.0.0.1", 4242)
+            headers = {"Host": "127.0.0.1:8765"}
+            _reject_unauthorized = gui.H._reject_unauthorized
+
+            def _send(self, code, body, ctype="application/json"):
+                sent["code"], sent["body"] = code, body
+
+        gui.H.do_GET(FakeHandler())
+        self.assertEqual(sent["code"], 200)
+        records = json.loads(sent["body"])["records"]
+        texts = [str(r.get("text") or "").strip() for r in records]
+        self.assertEqual([texts[i] for i, r in enumerate(records) if r["kind"] == "user"],
+                         ["first ask", "second ask", "third ask"])
+        self.assertEqual([texts[i] for i, r in enumerate(records) if r["kind"] == "assistant"],
+                         ["first answer", "second answer", "third answer"])
+        self.assertEqual(texts.count("third ask"), 1)
+        by_text = {texts[i]: r["seq"] for i, r in enumerate(records) if texts[i]}
+        self.assertEqual([by_text["third ask"], by_text["third answer"]], journal_seqs[:2])
+        self.assertTrue(all(r["seq"] < journal_seqs[0] for r, text in zip(records, texts)
+                            if text in ("first ask", "second ask")))
+        self.assertEqual(gui.dialog_records_payload("pre", after=journal_seqs[-1])["records"], [])
+        older = gui.dialog_records_payload("pre", before=journal_seqs[0])
+        self.assertEqual([str(r.get("text") or "").strip() for r in older["records"]],
+                         ["first ask", "first answer", "second ask", "second answer"])
+        # regression: journal whose first user source="run" -> passthrough, no prepend
+        self._write("zero", ".meta", "engine=codex\nstate=done\n")
+        journal2 = DialogJournal(store, "zero")
+        journal2.begin_turn("hi", source="run")
+        journal2.feed(None, "yo")
+        journal2.turn_end("done", 0)
+        file_recs = [json.loads(line) for line in
+                     store.path("zero", ".dialog.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
+        self.assertEqual(gui.dialog_records_payload("zero")["records"], file_recs)
+        # empty journal file + log -> fallback records with their own seqs
+        self._write("pre2", ".log", log)
+        self._write("pre2", ".meta", "engine=codex\nstate=done\n")
+        self._write("pre2", ".dialog.jsonl", "")
+        empty_records = gui.dialog_records_payload("pre2")["records"]
+        self.assertEqual(empty_records[0]["text"], "first ask")
+        self.assertEqual([r["seq"] for r in empty_records], list(range(1, len(empty_records) + 1)))
+
+    def test_dialog_negative_seq_params_page_merged_history(self):
+        from neoxider_agents.dialog import DialogJournal
+        from neoxider_agents.state import Store
         log = ("\n========== [run] 2026-08-12 10:00:00 | engine=codex ==========\n"
                "> PROMPT:\nfirst ask\n---------- output ----------\nfirst answer\n"
                "========== [reply] 2026-08-12 10:05:00 | engine=codex ==========\n"
                "> ANSWER:\nMessage #3:\nsecond ask\n---------- output ----------\nsecond answer\n")
-        self._write("pre", ".log", log)
-        self._write("pre", ".meta", "engine=codex\nstate=done\n")
-        self._write("pre", ".dialog.jsonl",
-                    json.dumps({"seq": 10, "at": 9.0, "turn": 2, "kind": "user",
-                                "text": "third ask", "source": "send", "sequence": 4}) + "\n"
-                    + json.dumps({"seq": 11, "at": 10.0, "turn": 2, "kind": "assistant",
-                                  "text": "third answer", "final": True}) + "\n")
-        page = gui.dialog_records_payload("pre")
-        self.assertEqual([r["seq"] for r in page["records"]], list(range(1, len(page["records"]) + 1)))
-        self.assertEqual(page["records"][0]["text"], "first ask")
-        self.assertEqual([r["text"] for r in page["records"]].count("third ask"), 1)
-        self.assertEqual(page["records"][-1]["text"], "third answer")
-        journal_first_seq = next(r["seq"] for r in page["records"] if r["text"] == "third ask")
-        older = gui.dialog_records_payload("pre", before=journal_first_seq)
-        self.assertEqual([r["text"] for r in older["records"]],
-                         ["first ask", "first answer", "second ask", "second answer"])
-        # journal starting at turn 0 -> unchanged passthrough, seqs as-is
-        self._write("zero", ".meta", "engine=codex\nstate=done\n")
-        original = [{"seq": 10, "at": 1.0, "turn": 0, "kind": "user", "text": "hi", "source": "run"},
-                    {"seq": 11, "at": 2.0, "turn": 0, "kind": "assistant", "text": "yo", "final": True}]
-        self._write("zero", ".dialog.jsonl", "".join(json.dumps(r) + "\n" for r in original))
-        self.assertEqual(gui.dialog_records_payload("zero")["records"], original)
-        # empty journal + log -> fallback records visible
-        self._write("pre2", ".log", log)
-        self._write("pre2", ".meta", "engine=codex\nstate=done\n")
-        self._write("pre2", ".dialog.jsonl", "")
-        self.assertEqual(gui.dialog_records_payload("pre2")["records"][0]["text"], "first ask")
+        self._write("neg", ".log", log)
+        self._write("neg", ".meta", "engine=codex\nstate=done\n")
+        journal = DialogJournal(Store(self.scratch), "neg")
+        journal.begin_turn("third ask", source="send")
+        journal.feed(None, "third answer")
+        journal.turn_end("done", 0)
+
+        def get(query):
+            sent = {}
+
+            class FakeHandler:
+                path = "/api/dialog?" + query
+                client_address = ("127.0.0.1", 4242)
+                headers = {"Host": "127.0.0.1:8765"}
+                _reject_unauthorized = gui.H._reject_unauthorized
+
+                def _send(self, code, body, ctype="application/json"):
+                    sent["code"], sent["body"] = code, body
+
+            gui.H.do_GET(FakeHandler())
+            return sent["code"], json.loads(sent["body"])
+
+        code, page = get("task=neg&before=-2")
+        self.assertEqual(code, 200)
+        self.assertEqual([(r["seq"], r["text"]) for r in page["records"]], [(-3, "first ask")])
+        code, page = get("task=neg&before=0")
+        self.assertEqual(code, 200)
+        self.assertEqual([r["seq"] for r in page["records"]], [-3, -2, -1])
+        code, page = get("task=neg&after=-1")
+        self.assertEqual(code, 200)
+        self.assertEqual([r["seq"] for r in page["records"]], [0, 1, 2, 3])
+        for junk in ("before=-x", "before=1.5", "before=+3", "after=-"):
+            with self.subTest(query=junk):
+                self.assertEqual(get("task=neg&" + junk)[0], 400)
 
     def test_dialog_tool_available_redacted_and_endpoint(self):
         secret = "sk-" + "A1b2C3d4" * 6

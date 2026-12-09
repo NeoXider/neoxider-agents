@@ -418,16 +418,16 @@ function renderOutcome(o) {
 
 /* ---- C1 records -> steps shape (records mode), incremental merge, history-regress guard ---- */
 function dialogWouldRegress(prevMax, incomingMax) {
-  return +incomingMax > 0 && +prevMax > 0 && +incomingMax < +prevMax;
+  return Number.isFinite(+prevMax) && Number.isFinite(+incomingMax) && +incomingMax < +prevMax;
 }
 
 function recordsToSteps(records) {
-  const sorted = [...records].sort((a, b) => (a.seq || 0) - (b.seq || 0));
+  const sorted = [...records].sort((a, b) => (a.seq ?? 0) - (b.seq ?? 0));
   const steps = [], byTurn = new Map();
   let cur = null, outcome = null;
   const openStep = rec => {
     cur = {i: rec.turn != null ? rec.turn : steps.length, kind: "run", prompt: "", prompt_label: "",
-      blocks: [], ts: "", epoch: rec.at || null, duration: "", seq: rec.seq || 0, last_seq: rec.seq || 0};
+      blocks: [], ts: "", epoch: rec.at || null, duration: "", seq: rec.seq ?? 0, last_seq: rec.seq ?? 0};
     steps.push(cur);
     if (rec.turn != null) byTurn.set(rec.turn, cur);
     return cur;
@@ -435,7 +435,7 @@ function recordsToSteps(records) {
   for (const rec of sorted) {
     if (rec.turn != null && byTurn.has(rec.turn)) cur = byTurn.get(rec.turn);
     else if (!cur || rec.kind === "user") openStep(rec);
-    if (rec.seq) { cur.seq = cur.seq || rec.seq; cur.last_seq = Math.max(cur.last_seq || 0, rec.seq); }
+    if (rec.seq != null) { cur.last_seq = Math.max(cur.last_seq ?? rec.seq, rec.seq); }
     if (rec.kind === "user") {
       if (cur.prompt || cur.blocks.length) openStep(rec);
       cur.turn = rec.turn; cur.prompt = rec.text || "";
@@ -470,8 +470,8 @@ function recordsToSteps(records) {
 }
 
 function maxStepSeq(steps) {
-  let n = 0;
-  for (const st of steps || []) n = Math.max(n, st.last_seq || st.seq || 0);
+  let n = -Infinity;
+  for (const st of steps || []) n = Math.max(n, st.last_seq ?? st.seq ?? st.i ?? -Infinity);
   return n;
 }
 
@@ -484,15 +484,15 @@ function mergeDialogPayload(d, opts = {}) {
   let steps = prev?.steps || [], outcome = d.outcome ?? prev?.outcome ?? null;
   if (Array.isArray(d.records)) {
     dlgRecordsMode = true;
-    const incomingMax = d.records.reduce((n, r) => Math.max(n, r.seq || 0), 0);
-    const regressed = !opts.beforeSeq && dialogWouldRegress(dlgLastSeq, incomingMax) && dlgRecords.size;
+    const incomingMax = d.records.reduce((n, r) => Math.max(n, r.seq ?? -Infinity), -Infinity);
+    const regressed = opts.beforeSeq == null && dialogWouldRegress(dlgLastSeq, incomingMax) && dlgRecords.size;
     let returnedMax = incomingMax;
     if (!regressed) {
       if (opts.replace) dlgRecords.clear();
       let synth = dlgLastSeq;
       for (const rec of d.records) {
-        const r = rec.seq ? rec : {...rec, seq: ++synth};
-        if (!rec.seq) returnedMax = Math.max(returnedMax, synth);
+        const r = rec.seq != null ? rec : {...rec, seq: ++synth};
+        if (rec.seq == null) returnedMax = Math.max(returnedMax, synth);
         dlgRecords.set(r.seq, r);
       }
       const converted = recordsToSteps([...dlgRecords.values()]);
@@ -502,13 +502,13 @@ function mergeDialogPayload(d, opts = {}) {
     // r2: d.last_seq is the journal HEAD. Advancing the cursor to it when the page was
     // truncated (has_more_after) would skip the middle -- advance only to the last
     // RETURNED record; loadThread chains the next fetch to drain the remainder.
-    if (!regressed && !opts.beforeSeq) dlgLastSeq = Math.max(dlgLastSeq, returnedMax);
+    if (!regressed && opts.beforeSeq == null) dlgLastSeq = Math.max(dlgLastSeq, returnedMax);
     if (d.first_seq != null) dlgFirstSeq = dlgRecords.size ? Math.min(...dlgRecords.keys()) : d.first_seq;
     else if (dlgRecords.size) dlgFirstSeq = Math.min(...dlgRecords.keys());
   } else if (Array.isArray(d.steps)) {
-    const prevMax = prev ? maxStepSeq(prev.steps) || (prev.steps.length ? prev.steps[prev.steps.length - 1].i : 0) : 0;
-    const incMax = maxStepSeq(d.steps) || (d.steps.length ? d.steps[d.steps.length - 1].i : 0);
-    const regressed = !opts.beforeSeq && prevMax > 0 && incMax > 0 && incMax < prevMax && dlgRecordsMode === false && prev?.steps?.length && d.steps.length;
+    const prevMax = prev ? maxStepSeq(prev.steps) : -Infinity;
+    const incMax = maxStepSeq(d.steps);
+    const regressed = opts.beforeSeq == null && Number.isFinite(prevMax) && Number.isFinite(incMax) && incMax < prevMax && dlgRecordsMode === false && prev?.steps?.length && d.steps.length;
     if (!regressed) {
       steps = d.steps;
       if (d.last_seq != null) dlgLastSeq = d.last_seq;
@@ -519,7 +519,7 @@ function mergeDialogPayload(d, opts = {}) {
     state: d.state ?? prev?.state, records: undefined};
   merged.has_more_after = !!d.has_more_after;
   if (dlgRecordsMode) {
-    merged.offset = dlgFirstSeq > 0 ? dlgFirstSeq - 1 : (d.offset || 0);
+    merged.offset = dialogEarlierCount(merged);
     merged.has_more = dialogEarlierCount(merged) > 0;
     merged.total_steps = d.total_steps ?? steps.length;
   }
@@ -570,7 +570,7 @@ function loadEarlier() {
   dlgLoadingEarlier = true;
   const btn = $("#chat [data-load-earlier]");
   if (btn) btn.innerHTML = spin(t("chat.loading"));
-  if (dlgRecordsMode && dlgFirstSeq > 0) {
+  if (dlgRecordsMode && dlgRecords.size) {
     loadThread(task, {keepPosition: true, beforeSeq: dlgFirstSeq}).finally(() => { dlgLoadingEarlier = false; });
     return;
   }
@@ -669,10 +669,15 @@ function partialIsDuplicatesStep(d) {
 function dialogEarlierCount(d) {
   if (!d || dlgFull) return 0;
   if (d.has_more_before != null || d.first_seq != null || Array.isArray(d.records)) {
+    // Server has_more_before governs. Positive seqs are 1-based contiguous so the exact
+    // earlier count is first_seq-1; with prepended fallback seqs (<=0) that arithmetic
+    // no longer counts records -- fall back to "at least one earlier" when server says so.
     if (d.has_more_before === false) return 0;
-    return Math.max(0, (d.first_seq ?? dlgFirstSeq ?? 1) - 1);
+    const fs = d.first_seq ?? dlgFirstSeq;
+    const bySeq = fs != null ? Math.max(0, fs - 1) : 0;
+    return bySeq > 0 ? bySeq : (d.has_more_before ? 1 : 0);
   }
-  if (dlgRecordsMode) return Math.max(0, (dlgFirstSeq || 1) - 1);
+  if (dlgRecordsMode) return dlgFirstSeq > 1 ? dlgFirstSeq - 1 : 0;
   return d.has_more === false ? 0 : Math.max(0, d.offset || 0);
 }
 
@@ -926,19 +931,19 @@ async function loadThread(task, opts = {}) {
     $("#replybar").hidden = false;
     $("#btn-reply").disabled = typeof composerSending !== "undefined" && composerSending.has(name);
   }
-  const fullForRequest = dlgFull, limitForRequest = dlgLimit, beforeSeq = opts.beforeSeq || 0;
+  const fullForRequest = dlgFull, limitForRequest = dlgLimit, beforeSeq = opts.beforeSeq ?? null;
   const seqBeforeFetch = dlgLastSeq, chainStep = opts._chain || 0;
   const fetchMode = dlgFull ? "full" : String(dlgLimit);
-  const modeChanged = dlgData && dlgData._fetchMode !== undefined && dlgData._fetchMode !== fetchMode && !beforeSeq;
+  const modeChanged = dlgData && dlgData._fetchMode !== undefined && dlgData._fetchMode !== fetchMode && beforeSeq == null;
   if (modeChanged) { dlgRecords.clear(); dlgLastSeq = 0; dlgFirstSeq = 0; dlgRecordsMode = false; }
   let query = "/api/dialog?task=" + encodeURIComponent(name);
-  if (beforeSeq) query += "&before=" + beforeSeq + "&limit=" + DLG_RECORDS_PAGE;
+  if (beforeSeq != null) query += "&before=" + beforeSeq + "&limit=" + DLG_RECORDS_PAGE;
   else if (fullForRequest) query += "&full=1&limit=" + DLG_RECORDS_PAGE;
   else if (dlgData && dlgLastSeq > 0 && !modeChanged) query += "&after=" + dlgLastSeq + "&limit=" + DLG_RECORDS_PAGE;
   else query += "&limit=" + limitForRequest;
   if (dialogController && dialogQuery === query) return;
   // since= is the legacy steps-mode revalidation only; records mode polls by after=seq.
-  const revision = !dlgLastSeq && !beforeSeq && dlgData && !dlgRecordsMode && dlgData.requestQuery === query
+  const revision = !dlgLastSeq && beforeSeq == null && dlgData && !dlgRecordsMode && dlgData.requestQuery === query
     ? dlgData.revision || "" : "";
   const requestId = ++dialogRequestId;
   if (dialogController) dialogController.abort();
@@ -968,7 +973,7 @@ async function loadThread(task, opts = {}) {
   const merged = mergeDialogPayload(d, {beforeSeq, replace: fullForRequest || modeChanged || undefined});
   dlgHasMore = dialogEarlierCount(merged) > 0;
   const key = [merged.revision || "", dlgLastSeq, pendingKey, merged.state || "", dlgRecords.size].join(":");
-  if (key === lastLog && !first && !beforeSeq) { dlgData = {...merged, requestQuery: query, _fetchMode: fetchMode}; return; }
+  if (key === lastLog && !first && beforeSeq == null) { dlgData = {...merged, requestQuery: query, _fetchMode: fetchMode}; return; }
   lastLog = key;
   dlgData = {...merged, requestQuery: query, _fetchMode: fetchMode};
   if (dlgData.revision) dlgRevisionHint = dlgData.revision;
@@ -984,7 +989,7 @@ async function loadThread(task, opts = {}) {
   rebuildChat(first ? {forceBottom: true} : opts);
   // r2: page was truncated -> keep fetching immediately until drained (bounded chain;
   // any remainder is picked up by the next poll tick). Only chain on actual progress.
-  if (merged.has_more_after && dlgRecordsMode && !beforeSeq && !fullForRequest &&
+  if (merged.has_more_after && dlgRecordsMode && beforeSeq == null && !fullForRequest &&
       dlgLastSeq > seqBeforeFetch && chainStep < 20)
     return loadThread(task, {...opts, _chain: chainStep + 1});
 }

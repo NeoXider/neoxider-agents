@@ -122,26 +122,63 @@ def clean_items(items):
 
 
 def dialog_items(store, name):
-    """C1 dialog journal (`<state>/<name>.dialog.jsonl`): user/assistant records only."""
+    """C1 dialog journal (`<state>/<name>.dialog.jsonl`): user/assistant records only.
+
+    Pre-upgrade journals start at a resumed send, not the launch: when the first
+    journal user record's source is not "run" (or there is none), prepend the
+    earlier conversation from the raw-log transcript, dropping transcript
+    trailing duplicates of the journal's first user/assistant at the seam."""
     path = store.path(name, ".dialog.jsonl")
     if not path.is_file():
         return None
-    items = []
     try:
         lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
     except OSError:
         return None
+    rows, items = [], []
     for line in lines:
         try:
             row = json.loads(line)
         except ValueError:
             continue
-        if not isinstance(row, dict) or row.get("kind") not in ("user", "assistant"):
+        if not isinstance(row, dict):
+            continue
+        rows.append(row)
+        if row.get("kind") not in ("user", "assistant"):
             continue
         text = row.get("text") or ""
         if str(text).strip():
             items.append(dict(role=row["kind"], text=str(text)))
-    return items
+    first_user_row = next((row for row in rows if row.get("kind") == "user"), None)
+    if first_user_row is not None and first_user_row.get("source") == "run":
+        return items
+    try:
+        transcript_items, _info = tx.task_transcript(store, name)
+    except Exception:
+        return items
+    pre = []
+    for item in transcript_items or []:
+        if not isinstance(item, dict) or item.get("role") not in ("user", "assistant"):
+            continue
+        text = item.get("text") or ""
+        if str(text).strip():
+            pre.append(dict(role=item["role"], text=str(text)))
+    first_user_item = next((item for item in items if item["role"] == "user"), None)
+    first_asst_item = next((item for item in items if item["role"] == "assistant"), None)
+
+    def _same(left, right):
+        return bool(left and right and str(left.get("text") or "").strip()
+                    and str(left.get("text") or "").strip() == str(right.get("text") or "").strip())
+
+    while pre:
+        tail = pre[-1]
+        if tail["role"] == "user" and _same(tail, first_user_item):
+            pre.pop()
+        elif tail["role"] == "assistant" and _same(tail, first_asst_item):
+            pre.pop()
+        else:
+            break
+    return pre + items
 
 
 TODO_PATTERNS = (
