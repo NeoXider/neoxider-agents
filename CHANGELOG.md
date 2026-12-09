@@ -16,6 +16,121 @@ All notable changes to this project are documented here. Format follows
   reported, never deleted; other folders and orphan leftovers are untouched.
   Plan: `PLAN_FOLDER_DELETE_SESSIONS.md`.
 
+### Memory per agent: OpenCode on its shared service by default, opt-in shared servers and lean workers (measured)
+
+Owner (2026-12-09): "each OpenCode agent takes 200-600 MB; hundreds of agents on one PC are in question." Measured
+with 5 identical agents on a small task that uses tools; numbers and method are in `docs/PERFORMANCE.md`. An
+independent audit (round 1) gated the OpenCode default; its findings are fixed below.
+
+- **OpenCode tasks run on the shared OpenCode service by default; `AGENT_OPENCODE_TRANSPORT=client` opts out.**
+  - **How it works.** The task owner talks to the OpenCode background service over its HTTP API instead of
+    spawning an `opencode run` client per task: session and environment, `/api/event` SSE, prompt with delivery
+    `steer`, permission replies, form cancel, interrupt, and reconcile from stored messages. Server events are
+    re-emitted as `opencode run --format json` lines, so the output filter, dialog journal, usage and watchdogs are
+    unchanged.
+  - **Memory.** Per agent 232-250 MB peak becomes 22-26 MB (only the Python owner). Tokens and turn times are the
+    same, measured in same-window pairs on OpenCode 2.4.0 and 2.5.0.
+  - **When the per-task client is used instead:**
+    - always for chat-only turns, `AGENT_OPENCODE_STANDALONE=1` and isolated runtime profiles;
+    - for one turn when the service does not answer, or when its `/api/info` version is outside the supported
+      2.4.x and 2.5.x; the task log then gets one `[server-transport]` line.
+  - **`stop` really stops.** With the per-task client, `stop` killed the client, but the session kept running on
+    the service (still `running` 20 s later). The server transport interrupts the session, which is idle within
+    2 s.
+  - **Never uploaded or sent:** variables whose names look secret (tokens, keys, passwords, credentials, cookies)
+    are not uploaded as session variables. A plain-http server that is not on this machine is refused unless
+    `AGENT_OPENCODE_SERVER_INSECURE=1`.
+  - **New code:** `neoxider_agents/opencode_server.py`, the shared facade `neoxider_agents/inprocess.py`, and the
+    runtime hook `provider.server_launch`.
+  - **Tests:** `tests/test_opencode_server.py` has 42 tests against a fake OpenCode server: SSE drop, a lost
+    outcome event, reconnect limit, error exits, stop during a blocking call, 5xx injection, two concurrent turns,
+    and the version check.
+- **Audit round 2 fixes in the OpenCode transport (gate for the default):**
+  - **N1:** a permission request or form whose lookup or answer failed is kept and retried from the loop, and every
+    probe re-lists pending permissions and forms for the session and its known descendants.
+  - **N2:** a server without the job API (404/405/501) no longer blocks completion; completion checks that keep
+    failing end the turn after 10 minutes with a clear error and interrupt the session.
+  - **N3:** a stop during the prompt POST is honoured once the server admits the prompt: the POST's own thread
+    deletes the queued item and interrupts the session.
+  - **N4:** "ended without a recorded outcome" needs 3 quiet probes over at least 30 s and always interrupts the
+    session. The active map is read precisely: live on 2.5.0 a session is listed `{"type": "running"}` from
+    delivery until its execution ends. A stale listing of our own session after its outcome (no new
+    `execution.started` within 3 s) no longer blocks.
+  - **N5:** probes read only the newest page of stored messages; the full range only at settle time or after a
+    reconnect.
+  - **N6 (checked live on 2.5.0):** the `small_model` pin is inert on the service (no small model in its config, a
+    bogus pin changed nothing); sessions carry their explicit model.
+  - **N7:** AUTH and PAT count as secret words; `AGENT_OPENCODE_SERVER_ENV_PASS` passes named variables.
+  - **N9:** a stream that connects after the turn gave up is closed; an `interrupted` outcome before our prompt's
+    delivery never fails it.
+  - **Other engines:** Codex treats a live but unhealthy app-server as "use `codex exec` this turn" and never kills
+    it (N8). `AGENT_SHARED_SERVER_IN_JOB` is refused once the owner joined its own lifetime job. Lean Claude reads
+    the environment its provider method sees.
+- **Audit round 1 fixes in the OpenCode transport:**
+  - **F1, events lost in a stream gap.** After every reconnect and every 15 s, promotion and outcome are read back
+    from the server: the stored user message keeps the admission id, and the idle record is the outcome. Only the
+    `server.connected` greeting is skipped.
+  - **F2, sessions left running after an error.** Any exit after the prompt that did not see the session finish
+    interrupts it. The reconnect budget resets after quiet periods. A resumed session that is still running an
+    earlier execution is interrupted before the new prompt, so a retry never runs twice.
+  - **F4, slow stop.** Calls and the subscription run on threads that the turn abandons on stop; the interrupt is
+    sent from its own thread within 4 s.
+  - **F5, failed lookups cached.** Failed lookups are retried instead of cached.
+  - **F6, errors read as "done".** A failed check now means "not yet". The live service reports active sessions as
+    objects, which is now handled.
+  - **F11, stub argv.** `command()` always returns the full per-task argv.
+  - **F13, smaller items.** Secret-looking variables are filtered, a plain-http remote server is refused, stop
+    interrupts known descendant sessions, and a late outcome of an earlier execution no longer fails the new prompt.
+- **Codex, `AGENT_CODEX_TRANSPORT=server` (opt-in).**
+  - **How it works.** Turns run as threads of one shared `codex app-server` instead of a `codex exec` per task. It
+    listens on a loopback WebSocket with a capability token, starts once, and is recorded in a 0600 state file;
+    `python -m neoxider_agents.codex_server status|start|stop` manages it.
+  - **Config.** Per-thread config replaces `--ignore-user-config`.
+  - **Audit fixes:**
+    - a dropped WebSocket fails every waiter (F3);
+    - stop is prompt (F4);
+    - the server starts outside the owner's job (F7);
+    - the state file is private (F8);
+    - a failed start kills the whole process tree (F9);
+    - several health probes run before any replacement, and the writer-lock wait is kept on the exec fallback
+      (F12);
+    - secret-looking variables are filtered out (F13).
+  - **Not yet measured live:** Codex usage limits reset on 2026-12-10 at 15:08.
+  - **Tests:** `tests/test_codex_server.py`, 35 tests.
+- **Kimi and Devin, `AGENT_<ENGINE>_TRANSPORT=server|inprocess` (opt-in).**
+  - **How it works.** `server` shares one `<engine> acp` per (engine, model, flags) through a local host
+    (`neoxider_agents/acp_host.py`). `inprocess` drops the per-task Python adapter.
+  - **Measured on Devin with 5 agents:** per agent 159-207 MB drops to 19-26 MB, plus one host of about 200 MB.
+  - **Audit fixes:**
+    - stop is prompt (F4);
+    - the host starts outside the owner's job (F7);
+    - the discovery file is private (F8);
+    - an initialize deadline applies and a failed start kills the engine tree (F9);
+    - each owner gets its own bounded writer queue (F10);
+    - the turn connects lazily, pre-auth input is bounded, redirector pids are accepted, and the idle exit no
+      longer races new owners (F13).
+  - **Tests:** `tests/test_acp_shared.py`, 28 tests.
+- **Shared servers survive a forced stop of the owner that started them.** `neoxider_agents/shared_servers.py`
+  starts them with `CREATE_BREAKAWAY_FROM_JOB` and records them in `~/.claude/neoxider-shared-servers`, and
+  `kill_tree` skips them when it walks an owner's descendants. The owner's lifetime job now allows explicit
+  breakaway. When the enclosing job forbids breakaway, as some agent shells and IDEs do, the turn uses the
+  per-task path. `AGENT_SHARED_SERVER_IN_JOB=1` instead accepts that enclosing job's lifetime. Tests:
+  `tests/test_shared_servers.py`.
+- **Claude Code, `AGENT_CLAUDE_LEAN=1` (opt-in, only MCP changes).**
+  - **What it does.** A lean worker starts only the MCP servers named in `AGENT_CLAUDE_LEAN_MCP` (default none).
+    They are copied from the user's own Claude config for the task directory into a private
+    `--strict-mcp-config` file, and an unknown name fails before launch.
+  - **What it leaves alone.** Settings of every scope, permissions, hooks, plugins and skills stay as they are. The
+    earlier `max` level and the nonessential-traffic variable were dropped, because they removed tools, skills and
+    commands.
+- **Junie (opt-in).**
+  - **`AGENT_JUNIE_LEAN=1`:** caps the JVM (`-XX:+UseSerialGC -Xmx512m -XX:MaxMetaspaceSize=256m`) and reuses
+    `junie list-models` for a day instead of starting a second JVM before every turn. Measured together with
+    `AGENT_JUNIE_LEAN_MCP=none`: per agent 644-829 MB becomes 505-526 MB peak, and turns were not slower in a
+    same-window pair.
+  - **`AGENT_JUNIE_LEAN_MCP=none|names`:** controls MCP servers on its own.
+  - **Tests:** `tests/test_lean_workers.py`.
+
 ## [0.5.0] - 2026-12-09
 
 ### Wave nxa1 (2026-12-09): stable at hundreds of agents, clean workdirs, handoff between harnesses

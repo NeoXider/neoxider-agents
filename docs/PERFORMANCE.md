@@ -1,5 +1,95 @@
 # Performance
 
+## Per-agent memory: shared provider servers and lean workers (2026-12-09)
+
+Question from the owner: an OpenCode agent costs 200-600 MB, so can one PC run hundreds of agents?
+
+**Method.**
+- Each engine was measured with 5 identical agents started together.
+- Every agent got the same small task: read three files, write `SUMMARY.md`, run `git status --short`, and reply
+  `DONE`.
+- A sampler read Windows private bytes (`PrivateUsage`) and CPU time of each task owner's whole process tree every
+  2 s: the owner Python process, the provider and its children.
+- The memory gate ran before each launch, so the 5 launches spread over 6-8 s.
+- Tokens are the provider's own usage numbers.
+- Timing comparisons use pairs: the per-task run and the switched run started at the same moment, so both met the
+  same network and provider latency.
+
+OpenCode tasks now use the shared service by default; `AGENT_OPENCODE_TRANSPORT=client` restores the per-task
+client.
+
+| Engine, switch | Per agent, peak / mean (private MB) | 5 agents, total peak | Shared process | First activity | Turn | Failures |
+|---|---|---|---|---|---|---|
+| OpenCode 2.4.0, per-task client | 232-250 / 206-226 (owner 18-19, `opencode.exe` 211-220) | 1202 MB | background service 1.8-2.3 GB, shared by every OpenCode session on the PC | 21.7-28.3 s | 39.5-81.3 s | 0/5 |
+| OpenCode 2.4.0, shared service (now the default) | 22-23 / 21 (owner only) | 110 MB | the same service | 21.6-28.6 s | 43.0-76.4 s | 0/5 |
+| OpenCode 2.5.0, per-task client | 234-245 / 207-214 | 706 MB | service 1.3-1.6 GB | 28.3-59.0 s | 76.5-168.6 s | 0/5 |
+| OpenCode 2.5.0, shared service (default) | 22-26 / 21 | 66 MB | the same service | 34.4-73.1 s | 73.3-171.7 s | 0/5 |
+| Devin, per-task chain (owner + ACP adapter + `devin acp`) | 159-207 / 98-120 (2 Pythons 32, `devin.exe` 42-60, `node.exe` 65-82) | 735-797 MB | - | 6.0-13.6 s | 13.3-22.8 s | 0/5 |
+| Devin, `AGENT_DEVIN_TRANSPORT=server` | 19-26 / 15-18 | 279-344 MB | one ACP host, 198-224 MB peak (host Python 15, `devin.exe` 46-120, `node.exe` 65-82) | 3.5-12.8 s | 12.3-22.5 s | 0/5 |
+| Devin, `AGENT_DEVIN_TRANSPORT=inprocess` | 130-157 / 74-116 | 702 MB | - | 15.6-25.2 s | 17.3-34.1 s | 0/5 |
+| Claude Code, default (idle worker, see the notes) | 485-508 steady (`claude.exe` 419-441, MCP `node.exe` 64-66) | 2530-2563 MB | - | - | - | - |
+| Claude Code, `AGENT_CLAUDE_LEAN=1` (idle, no MCP servers named) | 421-437 steady (`claude.exe` only) | 2168 MB | - | - | - | - |
+| Junie, default (`junie-lite`, one JVM per turn) | 644-829 / 539-660 (2 Pythons 32, `junie.exe` 473-649, MCP `node.exe` 65) | 3445 MB | - | 55.8-64.8 s | 134.9-288.7 s | 0/5 |
+| Junie, `AGENT_JUNIE_LEAN=1` + `AGENT_JUNIE_LEAN_MCP=none` | 505-526 / 408-423 (`junie.exe` 401-425, no MCP `node.exe`) | 2458 MB | - | 51.7-62.9 s | 120.5-137.6 s | 0/5 |
+| Codex, `AGENT_CODEX_TRANSPORT=server` | owner only (Python, about 20 MB, expected) | not measured yet | `codex app-server` 63 MB idle, about +3.5 MB per loaded thread | - | - | - |
+
+Notes:
+
+- **OpenCode memory.** The sessions, tools, MCP servers and skills run inside the background service in both
+  modes, so the service grows the same way: by about 100-170 MB during a 5-agent run. The service number is noisy
+  because other sessions use it too. The `opencode run` client is the part that goes away, about 210-220 MB per
+  task.
+- **OpenCode timing and tokens.** Starting that client costs about 0.3 s (`opencode run --help`), so the model,
+  not the transport, sets the first-activity time. Tokens per agent were the same in both modes.
+- **100 agents.** They would need about 2.2 GB of owners instead of about 23 GB of owners plus clients; the shared
+  service is needed in both cases.
+- **OpenCode version change.** The service on this machine updated from 2.4.0 to 2.5.0 during the measurements.
+  Tasks that started afterwards correctly fell back to the client, because 2.5 was not yet in the supported
+  range. In 2.5, the endpoints and event payloads the transport uses are unchanged; only event types were added.
+  2.5.0 passed a live smoke and the pair above, and is now supported.
+- **OpenCode fan-out, 20 concurrent agents** (11 on the shared service; the rest started after the 2.5.0 update,
+  on the client):
+  - Each owner received 165-569 type-filtered events for 43-50 events of its own session, about 4 to 12 times as
+    many.
+  - Session lookups: 0.
+  - Owner CPU per turn: 1.2-3.0 s, including Python start-up.
+  - Service CPU grew by 94 s over the 665 s run, together with other users of the service.
+  - 20/20 tasks finished.
+  - Extrapolated to 100 agents, each owner would parse about 2,500 events per turn, about 0.1 s of CPU. A
+    per-session filter in OpenCode, or one relay process per machine, would remove this growth with the square
+    of the agent count if fleets grow much larger.
+- **OpenCode stop.** With the per-task client, `stop` kills the client, but the session keeps running on the
+  service. It was still `running` 20 s later, finishing its shell command and burning tokens. With the shared
+  service, `stop` interrupts the session, and the service reports it idle within 2 s.
+- **OpenCode under load.**
+  - In one run the service took more than 3 s to answer `/api/info`, and one task fell back to its client. The
+    health check now waits up to 15 s (`AGENT_OPENCODE_SERVER_CONNECT_SEC`).
+  - In another run, openrouter.ai DNS failed for about 2.5 minutes. OpenCode retried 6 times in every session,
+    the retries reached the task logs, and all 5 tasks finished.
+- **Devin.**
+  - The `server` rows count the host separately from the first owner, which starts it as a child. `devin.exe`
+    memory grows by about 12 MB per concurrent session.
+  - From a shell whose job forbids breakaway, the shared host is not started and the per-task chain runs, unless
+    `AGENT_SHARED_SERVER_IN_JOB=1` is set.
+  - Kimi was not measured, because `kimi acp` asks for `kimi login` on this machine.
+- **Claude Code.**
+  - The CLI on this machine is logged out, so no model turn could run. The rows show 5 workers started with
+    `--input-format stream-json` and an open stdin: they load settings, plugins, skills and MCP servers, then wait.
+  - Lean mode now changes only MCP servers. It saves the 64 MB `node.exe` of each MCP server not named in
+    `AGENT_CLAUDE_LEAN_MCP`; settings, plugins, hooks and skills are identical (verified on the session `init`
+    event).
+  - Earlier versions of the switch also dropped user settings, hooks and skills, and set
+    `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`. They reached 326-403 MB, but that variable also removed tools
+    (PowerShell, Artifact), skills and slash commands, so it was dropped.
+- **Junie.**
+  - Shell tool children (`powershell.exe`, 33-95 MB) appear in both modes.
+  - An earlier preset also limited the JIT to C1 and shrank the code cache and thread stacks. It saved about 15 MB
+    more per agent, but the shell step of a turn took about 45 s instead of about 16 s, so it was dropped.
+  - Of the memory saved, about 65 MB per agent comes from `AGENT_JUNIE_LEAN_MCP=none`; the rest comes from the JVM
+    cap.
+- **Codex.** Usage limits are exhausted until 2026-12-10 15:08, so no turn was run. The app-server facts were
+  measured on a live server without spending quota.
+
 ## Fleet panel and idle owner polling
 
 The panel reuses settled task summaries while artifact metadata is unchanged. Raw log

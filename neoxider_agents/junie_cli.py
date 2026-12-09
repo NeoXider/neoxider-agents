@@ -13,8 +13,10 @@ earlier steps first, which are skipped by their timestamps.
     python -m neoxider_agents.junie_cli --cwd DIR [--model M] [--effort E] [--session ID] [--chat-only] < prompt
 """
 import argparse
+import hashlib
 import json
 import os
+from pathlib import Path
 import subprocess
 import sys
 from threading import Thread
@@ -49,14 +51,111 @@ def build_argv(base, cwd, model="", effort="", session=""):
 EFFORT_ORDER = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
 
 
-def max_effort(base, model, env=None, timeout=60):
-    """The highest effort `junie list-models` lists for MODEL (owner's rule: maximum thinking by default)."""
+def lean(env=None):
+    """AGENT_JUNIE_LEAN=1: cap the JVM and reuse the model list instead of a second JVM per turn.
+
+    MCP servers are a separate switch (AGENT_JUNIE_LEAN_MCP, see mcp_flags); lean never drops them."""
+    return (os.environ if env is None else env).get("AGENT_JUNIE_LEAN", "").strip().lower() in ("1", "true", "on", "yes")
+
+
+def models_cache_path(base, env=None):
+    env = os.environ if env is None else env
+    root = Path(env.get("AGENT_CLI_LOGS") or Path.home() / ".claude" / "agent-cli-logs")
+    try:
+        info = os.stat(base[0])
+        stamp = "%s-%s" % (info.st_size, info.st_mtime_ns)
+    except (OSError, IndexError):
+        stamp = "unknown"
+    digest = hashlib.sha256(("%s|%s" % (base[0] if base else "", stamp)).encode("utf-8")).hexdigest()[:16]
+    return root / "junie-models" / (digest + ".json")
+
+
+def list_models(base, env=None, timeout=60):
+    """`junie list-models` as JSON; with the lean switch cached per junie binary for a day.
+
+    WHY: the lookup starts a second JVM before every turn (seconds and a few hundred MB, measured)."""
+    path = models_cache_path(base, env) if lean(env) else None
+    try:
+        ttl = float((os.environ if env is None else env).get("AGENT_JUNIE_MODELS_TTL_SEC") or 86400)
+    except ValueError:
+        ttl = 86400.0
+    if path is not None:
+        try:
+            if time.time() - path.stat().st_mtime < ttl:
+                return json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            pass
     try:
         done = subprocess.run(list(base) + ["list-models", "--skip-update-check"], input=b"", capture_output=True,
                               timeout=timeout, env=env, **hidden_options())
         data = json.loads(done.stdout.decode("utf-8", "replace"))
     except (OSError, ValueError, subprocess.SubprocessError):
-        return ""
+        return {}
+    if path is not None and isinstance(data, dict) and data.get("models"):
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            temporary = path.with_name(path.name + ".%s.tmp" % os.getpid())
+            temporary.write_text(json.dumps(data), encoding="utf-8")
+            os.replace(str(temporary), str(path))
+        except OSError:
+            pass
+    return data if isinstance(data, dict) else {}
+
+
+def _read_mcp(path):
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return {}
+    servers = data.get("mcpServers") if isinstance(data, dict) else None
+    return servers if isinstance(servers, dict) else {}
+
+
+def available_mcp_servers(cwd="", env=None):
+    """{name: definition} Junie loads from its default locations: user ~/.junie/mcp/mcp.json, then the
+    project's .junie/mcp/mcp.json (project wins on a name clash)."""
+    env = os.environ if env is None else env
+    home = env.get("USERPROFILE") or env.get("HOME") or str(Path.home())
+    found = dict(_read_mcp(Path(home) / ".junie" / "mcp" / "mcp.json"))
+    if cwd:
+        found.update(_read_mcp(Path(cwd) / ".junie" / "mcp" / "mcp.json"))
+    return found
+
+
+def mcp_flags(cwd="", env=None):
+    """Junie MCP flags for AGENT_JUNIE_LEAN_MCP; [] when unset (every server of the default locations).
+
+    `none` starts no MCP server; `a,b` starts only those, copied from Junie's own config into a private
+    generated location. An unknown name raises ValueError. WHY: each Junie turn otherwise starts its own
+    copy of every configured MCP server (a 65 MB node.exe per task, measured)."""
+    env = os.environ if env is None else env
+    names = [name.strip() for name in str(env.get("AGENT_JUNIE_LEAN_MCP") or "").split(",") if name.strip()]
+    if not names:
+        return []
+    if names == ["none"]:
+        return ["--mcp-default-locations=false"]
+    available = available_mcp_servers(cwd, env)
+    unknown = [name for name in names if name not in available]
+    if unknown:
+        raise ValueError("AGENT_JUNIE_LEAN_MCP names MCP servers Junie does not know here: %s (configured: %s)"
+                         % (", ".join(unknown), ", ".join(sorted(available)) or "none"))
+    text = json.dumps({"mcpServers": {name: available[name] for name in names}}, sort_keys=True)
+    root = Path(env.get("AGENT_CLI_LOGS") or Path.home() / ".claude" / "agent-cli-logs") / "junie-mcp"
+    folder = root / hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+    target = folder / "mcp.json"
+    if not target.is_file():
+        folder.mkdir(parents=True, exist_ok=True)
+        temporary = folder / ("mcp.json.%s.tmp" % os.getpid())
+        fd = os.open(str(temporary), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(text)
+        os.replace(str(temporary), str(target))
+    return ["--mcp-default-locations=false", "--mcp-location=%s" % folder]
+
+
+def max_effort(base, model, env=None, timeout=60):
+    """The highest effort `junie list-models` lists for MODEL (owner's rule: maximum thinking by default)."""
+    data = list_models(base, env, timeout)
     for entry in data.get("models") or []:
         if isinstance(entry, dict) and entry.get("id") == model:
             levels = [level for level in entry.get("efforts") or [] if level in EFFORT_ORDER]
@@ -64,11 +163,21 @@ def max_effort(base, model, env=None, timeout=60):
     return ""
 
 
+# Lean JVM for one-shot Junie turns: serial GC with a bounded heap and metaspace.
+# WHY not C1-only (-XX:TieredStopAtLevel=1) or a small code cache/stack: measured 15 MB less but the shell step
+# of a turn took ~45 s instead of ~16 s.
+LEAN_JVM_OPTIONS = "-XX:+UseSerialGC -Xmx512m -XX:MaxMetaspaceSize=256m"
+
+
 def junie_env(base=None):
     env = dict(os.environ if base is None else base)
     current = env.get("JAVA_TOOL_OPTIONS", "")
     if "stdout.encoding" not in current:
-        env["JAVA_TOOL_OPTIONS"] = (current + " " + UTF8_OPTIONS).strip()
+        current = (current + " " + UTF8_OPTIONS).strip()
+    extra = env.get("AGENT_JUNIE_JVM_OPTS", "").strip() or (LEAN_JVM_OPTIONS if lean(env) else "")
+    if extra and extra not in current:
+        current = (current + " " + extra).strip()
+    env["JAVA_TOOL_OPTIONS"] = current
     return env
 
 
@@ -236,7 +345,12 @@ def main(argv=None):
     if effort and not options.effort:
         emit({"type": "tool_use", "part": {"tool": "junie", "state": {"input": {
             "note": "effort %s (highest listed for %s)" % (effort, options.model)}}}})
-    argv = build_argv(base, options.cwd, options.model, effort, options.session)
+    try:
+        extra = mcp_flags(options.cwd, env)
+    except ValueError as error:
+        emit({"type": "error", "message": "junie: %s" % error})
+        return 1
+    argv = build_argv(base, options.cwd, options.model, effort, options.session) + extra
     return run(argv, options.cwd, prompt, options.session, env, options.chat_only)
 
 

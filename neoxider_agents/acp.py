@@ -13,7 +13,7 @@ import json
 from pathlib import Path
 import subprocess
 import sys
-from threading import Thread
+from threading import Lock, Thread
 
 from neoxider_agents.providers import get_provider, hidden_options
 
@@ -26,7 +26,7 @@ def emit(event):
 
 
 class Adapter:
-    def __init__(self, process, chat_only=False, label="acp"):
+    def __init__(self, process, chat_only=False, label="acp", emitter=None):
         self.process = process
         self.chat_only = chat_only
         self.label = label
@@ -35,11 +35,24 @@ class Adapter:
         self.text = ""
         self.total_chars = 0
         self.last_message = None
+        self.session = ""
+        # An in-process turn passes its own emitter; the CLI adapter prints to stdout.
+        self.emitter = emitter
+        self.write_lock = Lock()
+
+    def out(self, event):
+        (self.emitter or emit)(event)
 
     def send(self, message):
         data = json.dumps(message, ensure_ascii=False).encode("utf-8") + b"\n"
-        self.process.stdin.write(data)
-        self.process.stdin.flush()
+        with self.write_lock:
+            self.process.stdin.write(data)
+            self.process.stdin.flush()
+
+    def cancel(self):
+        """Ask the agent to stop the running prompt (ACP `session/cancel` notification)."""
+        if self.session:
+            self.send({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": self.session}})
 
     def handle(self, message):
         method = message.get("method")
@@ -57,17 +70,17 @@ class Adapter:
                     self.last_message = identity or self.last_message
                     self.text = (self.text + delta)[-TEXT_LIMIT:]
                     self.total_chars += len(delta)
-                    emit({"role": "assistant", "content": delta, "type": "acp.delta"})
+                    self.out({"role": "assistant", "content": delta, "type": "acp.delta"})
             elif kind in ("tool_call", "tool_call_update"):
                 tool_id = update.get("toolCallId")
-                emit({"type": "tool_use", "toolCallId": tool_id,
+                self.out({"type": "tool_use", "toolCallId": tool_id,
                        "update": kind == "tool_call_update",
                        "part": {"tool": update.get("title") or update.get("kind") or "tool",
                                 "toolCallId": tool_id,
                                 "state": {"input": update.get("rawInput") or {}, "status": update.get("status")}}})
             elif kind == "agent_thought_chunk":
                 thought = (update.get("content") or {}).get("text") or ""
-                emit({"type": "thinking", "chars": len(thought)})
+                self.out({"type": "thinking", "chars": len(thought)})
         if method and "id" in message:
             if method == "session/request_permission":
                 # Unattended work answers its own permission prompts; a chat-only run refuses every one.
@@ -90,7 +103,7 @@ class Adapter:
             try:
                 message = json.loads(line.decode("utf-8", "replace"))
             except ValueError:
-                emit({"type": "error", "message": line.decode("utf-8", "replace").strip()})
+                self.out({"type": "error", "message": line.decode("utf-8", "replace").strip()})
                 continue
             if not isinstance(message, dict):
                 continue
@@ -108,6 +121,52 @@ def stderr_pump(process, label):
         sys.stderr.flush()
 
 
+INITIALIZE = {"protocolVersion": 1, "clientInfo": {"name": "neoxider-agents", "version": "2"},
+              "clientCapabilities": {"fs": {"readTextFile": False, "writeTextFile": False}, "terminal": False}}
+
+
+class Cancelled(RuntimeError):
+    """The turn was stopped before the next request went out."""
+
+
+def exchange(adapter, cwd, prompt, session="", label="acp", stopped=None):
+    """initialize, open or resume the session, send PROMPT; returns the prompt result (raises on failure).
+
+    STOPPED (a callable) is asked before every request, so a stop never starts a prompt."""
+    def check():
+        if stopped is not None and stopped():
+            raise Cancelled("%s turn stopped before the prompt" % label)
+
+    check()
+    init = adapter.request("initialize", INITIALIZE)
+    check()
+    params = {"cwd": str(Path(cwd).resolve()), "mcpServers": []}
+    if session:
+        capabilities = init.get("agentCapabilities") or {}
+        if (capabilities.get("sessionCapabilities") or {}).get("resume") is not None:
+            params["sessionId"] = session
+            adapter.session = session
+            adapter.request("session/resume", params)
+        elif capabilities.get("loadSession"):
+            params["sessionId"] = session
+            adapter.session = session
+            adapter.request("session/load", params)
+        else:
+            raise RuntimeError("%s ACP server does not support session resume/load" % label)
+    else:
+        session = adapter.request("session/new", params).get("sessionId")
+    if not session:
+        raise RuntimeError("%s ACP session/new returned no sessionId" % label)
+    adapter.session = session
+    adapter.out({"role": "meta", "type": "session.resume_hint", "session_id": session})
+    check()
+    adapter.prompting = True
+    result = adapter.request("session/prompt", {"sessionId": session, "prompt": [{"type": "text", "text": prompt}]})
+    if adapter.text and adapter.total_chars <= TEXT_LIMIT:
+        adapter.out({"role": "assistant", "content": adapter.text, "type": "acp.final"})
+    return result
+
+
 def run(argv, cwd, prompt, session="", chat_only=False, label="acp", env=None):
     """Exchange PROMPT with the ACP server started by ARGV in CWD; 0 when the turn completed."""
     process = subprocess.Popen(argv, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -116,28 +175,7 @@ def run(argv, cwd, prompt, session="", chat_only=False, label="acp", env=None):
     pump.start()
     adapter = Adapter(process, chat_only, label)
     try:
-        init = adapter.request("initialize", {"protocolVersion": 1, "clientInfo": {"name": "neoxider-agents", "version": "2"},
-                                             "clientCapabilities": {"fs": {"readTextFile": False, "writeTextFile": False}, "terminal": False}})
-        params = {"cwd": str(Path(cwd).resolve()), "mcpServers": []}
-        if session:
-            capabilities = init.get("agentCapabilities") or {}
-            if (capabilities.get("sessionCapabilities") or {}).get("resume") is not None:
-                params["sessionId"] = session
-                adapter.request("session/resume", params)
-            elif capabilities.get("loadSession"):
-                params["sessionId"] = session
-                adapter.request("session/load", params)
-            else:
-                raise RuntimeError("%s ACP server does not support session resume/load" % label)
-        else:
-            session = adapter.request("session/new", params).get("sessionId")
-        if not session:
-            raise RuntimeError("%s ACP session/new returned no sessionId" % label)
-        emit({"role": "meta", "type": "session.resume_hint", "session_id": session})
-        adapter.prompting = True
-        adapter.request("session/prompt", {"sessionId": session, "prompt": [{"type": "text", "text": prompt}]})
-        if adapter.text and adapter.total_chars <= TEXT_LIMIT:
-            emit({"role": "assistant", "content": adapter.text, "type": "acp.final"})
+        exchange(adapter, cwd, prompt, session, label)
         return 0
     except (RuntimeError, OSError, ValueError) as error:
         emit({"type": "error", "message": str(error)})

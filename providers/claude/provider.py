@@ -4,6 +4,7 @@ import math
 import os
 import re
 import shlex
+from pathlib import Path
 from neoxider_agents.providers import BaseProvider, capture, executable
 
 
@@ -38,6 +39,73 @@ def _cached_usage(home):
         return {"source": "claude_cache", "fetched_at": fetched / 1000, "windows": windows} if windows else None
     except (OSError, ValueError, TypeError, AttributeError, OverflowError):
         return None
+
+
+def claude_config_file(env=None):
+    """~/.claude.json, or .claude.json inside CLAUDE_CONFIG_DIR (where Claude Code keeps MCP servers)."""
+    base = (os.environ if env is None else env).get("CLAUDE_CONFIG_DIR")
+    return Path(base) / ".claude.json" if base else Path.home() / ".claude.json"
+
+
+def _read_json(path):
+    try:
+        with open(str(path), encoding="utf-8-sig") as stream:
+            data = json.load(stream)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _same_dir(left, right):
+    try:
+        return os.path.normcase(os.path.abspath(str(left))) == os.path.normcase(os.path.abspath(str(right)))
+    except (TypeError, ValueError):
+        return False
+
+
+def available_mcp_servers(cwd="", env=None):
+    """{name: (scope, definition)} Claude Code would load in CWD: local (per project in ~/.claude.json)
+    overrides project (<cwd>/.mcp.json), which overrides user scope, as in Claude Code itself."""
+    found = {}
+    data = _read_json(claude_config_file(env))
+    for name, item in (data.get("mcpServers") or {}).items():
+        found[name] = ("user", item)
+    if cwd:
+        for name, item in (_read_json(Path(cwd) / ".mcp.json").get("mcpServers") or {}).items():
+            found[name] = ("project", item)
+        for key, project in (data.get("projects") or {}).items():
+            if isinstance(project, dict) and _same_dir(key, cwd):
+                for name, item in (project.get("mcpServers") or {}).items():
+                    found[name] = ("local", item)
+    return found
+
+
+def lean_mcp_config(names_text, cwd="", env=None):
+    """--mcp-config value with only the named servers: inline when empty, else a private generated file.
+
+    WHY a file: server definitions can carry tokens in env/headers, which must not ride on a command line."""
+    names = [name.strip() for name in str(names_text or "").split(",") if name.strip()]
+    if not names or names == ["none"]:
+        return '{"mcpServers":{}}'
+    env = os.environ if env is None else env
+    available = available_mcp_servers(cwd, env)
+    unknown = [name for name in names if name not in available]
+    if unknown:
+        raise ValueError("AGENT_CLAUDE_LEAN_MCP names MCP servers Claude Code does not know here: %s "
+                         "(configured for %s: %s)" % (", ".join(unknown), cwd or "this user",
+                                                      ", ".join(sorted(available)) or "none"))
+    text = json.dumps({"mcpServers": {name: available[name][1] for name in names}}, sort_keys=True)
+    import hashlib
+    root = Path(env.get("AGENT_CLI_LOGS") or Path.home() / ".claude" / "agent-cli-logs") / "claude-mcp"
+    path = root / (hashlib.sha256(text.encode("utf-8")).hexdigest()[:16] + ".json")
+    if not path.is_file():
+        root.mkdir(parents=True, exist_ok=True)
+        temporary = path.with_name(path.name + ".%s.tmp" % os.getpid())
+        fd = os.open(str(temporary), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(text)
+        os.replace(str(temporary), str(path))
+    return str(path)
 
 
 class Provider(BaseProvider):
@@ -75,9 +143,36 @@ class Provider(BaseProvider):
             args += ["--permission-mode", "acceptEdits", "--strict-mcp-config", "--tools", ""]
         else:
             args += shlex.split(os.environ.get("AGENT_CLAUDE_PERMISSION") or "--dangerously-skip-permissions")
+            args += self.lean_args(cwd)
         if os.environ.get("AGENT_STREAM_TEXT") != "0":
             args += ["--output-format", "stream-json", "--include-partial-messages", "--verbose"]
+        # WHY lean does not set CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC (~5% less memory): with it Claude Code
+        # 2.1 also dropped tools (PowerShell, Artifact), skills (design, artifact-diagramming) and slash commands.
         return args, {"PYTHONIOENCODING": "utf-8"}
+
+    @staticmethod
+    def lean_on():
+        return os.environ.get("AGENT_CLAUDE_LEAN", "").strip().lower() not in ("", "0", "off", "false", "no")
+
+    def lean_args(self, cwd=""):
+        """Per-process trimming for worker turns (opt-in AGENT_CLAUDE_LEAN=1), [] when off.
+
+        Claude Code has no shared server, so every task pays for its own claude process plus one process
+        per MCP server it starts. A lean worker starts only the MCP servers named in AGENT_CLAUDE_LEAN_MCP
+        (default none), taken from the user's own Claude config for this directory, through
+        `--strict-mcp-config` and a generated config (AGENT_CLAUDE_MCP_CONFIG gives a file instead).
+        Settings of every scope, permissions, hooks, plugins and skills stay as they are;
+        AGENT_CLAUDE_SETTING_SOURCES restricts setting sources only when set. `--bare` is not used: it
+        refuses OAuth/subscription logins."""
+        if not self.lean_on():
+            return []
+        config = (os.environ.get("AGENT_CLAUDE_MCP_CONFIG", "").strip()
+                  or lean_mcp_config(os.environ.get("AGENT_CLAUDE_LEAN_MCP", ""), cwd, os.environ))
+        args = ["--strict-mcp-config", "--mcp-config", config]
+        sources = os.environ.get("AGENT_CLAUDE_SETTING_SOURCES", "").strip()
+        if sources:
+            args += ["--setting-sources", sources]
+        return args
 
     def doctor(self):
         info = super().doctor()

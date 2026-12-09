@@ -79,6 +79,8 @@ class Provider(BaseProvider):
 
     def command(self, model, effort, cwd, session="", chat_only=False):
         junie_argv()  # a missing CLI fails here, before a task is created
+        from neoxider_agents.junie_cli import mcp_flags
+        mcp_flags(str(cwd), os.environ)  # an unknown AGENT_JUNIE_LEAN_MCP name fails here too
         # The non-interactive CLI, not ACP: Junie's ACP server refuses prompts ("No models are currently
         # available for submission") on accounts without an IDE licence, Junie Lite included.
         args = [sys.executable, "-u", "-m", "neoxider_agents.junie_cli", "--cwd", str(cwd), "--model", model]
