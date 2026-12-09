@@ -67,7 +67,8 @@ class ClaudeLeanTests(unittest.TestCase):
         self.assertEqual(tail[:4], ["--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}', "--output-format"])
         for dropped in ("--setting-sources", "--settings", "--disable-slash-commands", "--bare"):
             self.assertNotIn(dropped, argv)
-        self.assertEqual(env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"], "1")
+        # WHY no CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: it also removed tools, skills and slash commands.
+        self.assertEqual(env, {"PYTHONIOENCODING": "utf-8"})
 
     def test_allowlist_keeps_named_servers_and_drops_the_rest(self):
         argv, _ = self.command({"AGENT_CLAUDE_LEAN": "1", "AGENT_CLAUDE_LEAN_MCP": "unityMCP, localOnly,playwright"})
