@@ -39,7 +39,7 @@ COMMANDS = {
     "config": "get KEY | set KEY VALUE | list (keys: engine, model, effort)",
     "brief": "--outcome TEXT [--owns GLOBS] [--not-touch GLOBS] [--return TEXT] [--context-file FILE]",
     "completion": "[powershell|bash|zsh] [--install] [--profile FILE]", "help": "[COMMAND]"}
-COMMANDS.update({"receipt": "NAME [UUID] [--list] [--ack --evidence TEXT --source assistant] [--json]",
+COMMANDS.update({"receipt": "NAME [UUID] [--list] [--ack --evidence TEXT --source assistant] [--discard UUID] [--json]",
                  "recovery": "NAME [--json] (capture actual evidence for reviewed resume)",
                  "revive": "[NAME|GLOB...] [--state error,stopped] [--stale SECONDS] [--within 6h] [--cooldown SECONDS] [--max-attempts N] [--limit N] [--message TEXT] [--force] [--dry-run] [--json] [--watch [--interval SECONDS]]  (resume settled failed tasks in their saved session)"})
 
@@ -113,7 +113,7 @@ def parse(command, argv):
         operands.update({"--runtime-profile-root": "runtime_profile_root",
                          "--credential-env-keys": "credential_env_keys", "--hard-cost-cap": "hard_cost_cap"})
     if command == "receipt":
-        switches.update(("--list", "--ack", "--json"))
+        switches.update(("--list", "--ack", "--discard", "--json"))
         operands.update({"--evidence": "evidence", "--source": "source"})
     if command == "recovery":
         switches.add("--json")
@@ -298,10 +298,16 @@ def dispatch(command, opts, args, store):
         if not args or len(args) > 2:
             raise ValueError("receipt: needs NAME [UUID]")
         name = store.resolve(args[0])
+        if opts.get("--ack") and opts.get("--discard"):
+            raise ValueError("receipt --ack and --discard are mutually exclusive")
         if opts.get("--list") or len(args) == 1:
             if opts.get("--ack"):
                 raise ValueError("receipt --ack needs UUID and explicit assistant evidence")
+            if opts.get("--discard"):
+                raise ValueError("receipt --discard needs UUID")
             data = store.receipts(name)
+        elif opts.get("--discard"):
+            data = store.discard_message(name, args[1])
         elif opts.get("--ack"):
             data = store.acknowledge_message(name, args[1], source=opts.get("source", "assistant"),
                                              text=opts.get("evidence", ""))

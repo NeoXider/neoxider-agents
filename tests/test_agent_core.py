@@ -166,6 +166,36 @@ class CoreTests(unittest.TestCase):
         self.release(1)
         self.assertIn("PAUSE", self.finish(job))
 
+    def test_receipt_discard_retracts_a_queued_if_running_message(self):
+        # A scheduler notice queued into a turn that is then stopped must be retractable by its
+        # stable message id, or an ordinary send on resume would deliver the stale notice.
+        job = self.start()
+        identifier = "12345678-1234-4234-8234-123456789abc"
+        self.assertIn("queued (#1)", self.okay("send", "task", "--if-running", "--message-id", identifier, "PAUSE"))
+        # A retry after a lost confirmation reuses the id and must not queue a second copy.
+        self.assertIn("queued (#1)", self.okay("send", "task", "--if-running", "--message-id", identifier, "PAUSE"))
+        self.assertEqual(len(self.store.inbox("task")), 1)
+        discarded = json.loads(self.okay("receipt", "task", identifier, "--discard"))
+        self.assertEqual(discarded["state"], "discarded")
+        self.assertEqual(discarded["id"], identifier.replace("-", ""))
+        self.assertFalse(self.store.inbox("task"))
+        # Discarding again is a no-op, not an error.
+        again = json.loads(self.okay("receipt", "task", identifier, "--discard"))
+        self.assertEqual(again["state"], "discarded")
+        self.release(1)
+        self.assertNotIn("PAUSE", self.finish(job))
+        self.assertFalse((self.work / "turn.2.prompt").exists())
+
+    def test_receipt_discard_refuses_a_delivered_message(self):
+        job = self.start()
+        identifier = "12345678-1234-4234-8234-123456789abc"
+        self.assertIn("queued (#1)", self.okay("send", "task", "--if-running", "--message-id", identifier, "PAUSE"))
+        self.release(1)
+        self.assertIn("PAUSE", self.finish(job))
+        result = self.cli("receipt", "task", identifier, "--discard")
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("cannot discard", result.stdout)
+
     def test_atomic_concurrent_ordered_inbox(self):
         job = self.start()
         texts = ["FIRST\n" + "a" * 8192, "SECOND\n" + "b" * 8192]

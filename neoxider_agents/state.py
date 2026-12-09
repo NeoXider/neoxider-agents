@@ -476,6 +476,14 @@ class Store:
         from . import message_receipts
         return message_receipts.acknowledge_locked(self, name, ref, source=source, text=text, note=note)
 
+    def discard_message(self, name, ref):
+        from . import message_receipts
+        return message_receipts.discard(self, name, ref)
+
+    def discard_message_locked(self, name, ref):
+        from . import message_receipts
+        return message_receipts.discard_locked(self, name, ref)
+
     def mark_message_applied(self, name, ref, note=""):
         from . import message_receipts
         return message_receipts.mark_applied(self, name, ref, note=note)
