@@ -28,7 +28,29 @@ class Provider(BaseProvider):
                    "codex-spark": "gpt-5.3-codex-spark"}
         return aliases.get(model, model), effort or ("high" if model in ("high", "5.6-high") else "medium")
 
+    def server_wanted(self, chat_only=False):
+        """True when turns run on the shared codex app-server (opt-in AGENT_CODEX_TRANSPORT=server).
+
+        Chat-only turns (read-only sandbox, attached images) keep `codex exec`."""
+        if os.environ.get("AGENT_CODEX_TRANSPORT", "").strip().lower() != "server":
+            return False
+        return not (chat_only or os.environ.get("AGENT_CHAT_ONLY") == "1")
+
+    def server_launch(self, model, effort, cwd, session="", chat_only=False):
+        """A ServerLaunch on the shared app-server, None when the switch is off.
+
+        Raises codex_server.ServerUnavailable when no server answers and none could be started; the turn
+        runner then falls back to `process_command` (`codex exec`)."""
+        if not self.server_wanted(chat_only):
+            return None
+        from neoxider_agents import codex_server
+        return codex_server.launch(model, effort, cwd, session, os.environ)
+
     def command(self, model, effort, cwd, session="", chat_only=False):
+        return self.process_command(model, effort, cwd, session=session, chat_only=chat_only)
+
+    def process_command(self, model, effort, cwd, session="", chat_only=False):
+        """`codex exec` argv for one turn (the per-task process transport)."""
         import json
         chat_only = chat_only or os.environ.get("AGENT_CHAT_ONLY") == "1"
         args = executable(self.engine) + ["exec"]
@@ -95,6 +117,10 @@ class Provider(BaseProvider):
                 return True if exc.errno in (errno.EACCES, errno.EAGAIN, getattr(errno, "EDEADLK", -1)) else None
 
     def prepare_resume(self, session, cwd):
+        if self.server_wanted():
+            # WHY: the shared app-server keeps the threads it ran loaded and serializes their writers itself;
+            # waiting here for a writer lock that server may hold would stall every resume for 30 minutes.
+            return ""
         # The writer wait keeps its own 30-min ceiling: AGENT_TIMEOUT_SEC is unset/0 (no step cap) by default.
         writer_wait = os.environ.get("AGENT_CODEX_WRITER_WAIT_SEC", "")
         step_timeout = os.environ.get("AGENT_TIMEOUT_SEC", "")
