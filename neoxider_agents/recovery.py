@@ -458,6 +458,55 @@ def _inspect(recovery, task_root, task, profile_root):
         captures[label] = dict(recovery._blob(data), source=str(path))
         return data
 
+    def _blobstore_twin(content):
+        return task_root / "blobstore" / content[:2] / content
+
+    def _is_blobstore_view(path):
+        # reporting.py's non-git baseline keeps <task>.baseline.files/<sha> as a
+        # hardlink view of the shared content-addressed blob store. The view is
+        # derived data (its twin lives outside the retained task prefix and is
+        # hash-verified at preimage capture), so the retained walk skips it
+        # instead of refusing the sanctioned hardlink.
+        if path.parent.name != task + ".baseline.files" or not _SHA.fullmatch(path.name):
+            return False
+        try:
+            info = path.lstat()
+            twin = _blobstore_twin(path.name).stat()
+        except OSError:
+            return False
+        return (info.st_nlink != 1 and (info.st_dev, info.st_ino) == (twin.st_dev, twin.st_ino))
+
+    def _capture_preimage(content, label):
+        view = task_root / (task + ".baseline.files") / content
+        twin = _blobstore_twin(content)
+        try:
+            twin_info = twin.lstat()
+        except OSError:
+            return capture(view, label, True)
+        if not stat.S_ISREG(twin_info.st_mode) or stat.S_ISLNK(twin_info.st_mode):
+            return capture(view, label, True)
+        if budget["files"] >= MAX_FILES or budget["bytes"] >= MAX_TOTAL_BYTES or time.monotonic() - budget["start"] >= MAX_SECONDS:
+            partial.append("snapshot budget exhausted: " + label)
+            return None
+        try:
+            _check(twin.parent)
+            with twin.open("rb") as stream:
+                before = os.fstat(stream.fileno())
+                if (twin_info.st_dev, twin_info.st_ino) != (before.st_dev, before.st_ino):
+                    raise RecoveryError("reference replaced during open")
+                data = stream.read(min(MAX_FILE_BYTES, MAX_TOTAL_BYTES - budget["bytes"]) + 1)
+            if len(data) > MAX_FILE_BYTES:
+                raise RecoveryError("blobstore preimage too large")
+            if _sha(data) != content:
+                raise RecoveryError("blobstore preimage hash mismatch")
+        except (OSError, RecoveryError) as exc:
+            partial.append(label + ": " + str(exc))
+            return None
+        budget["files"] += 1
+        budget["bytes"] += len(data)
+        captures[label] = dict(recovery._blob(data), source=str(twin))
+        return data
+
     def tree(root, prefix, excluded=()):
         _check(root)
         if not root.is_dir():
@@ -477,6 +526,8 @@ def _inspect(recovery, task_root, task, profile_root):
                     dirs.remove(name)
             for name in sorted(files):
                 path = base / name
+                if _is_blobstore_view(path):
+                    continue
                 capture(path, prefix + path.relative_to(root).as_posix())
             if budget["files"] >= MAX_FILES or budget["bytes"] >= MAX_TOTAL_BYTES or time.monotonic() - budget["start"] >= MAX_SECONDS:
                 partial.append("tree traversal budget exhausted: " + prefix)
@@ -622,7 +673,7 @@ def _inspect(recovery, task_root, task, profile_root):
                 if not _SHA.fullmatch(content):
                     blockers.append("unsafe_baseline_preimage")
                 else:
-                    preimage = capture(task_root / (task + ".baseline.files") / content, "preimage/" + name, True)
+                    preimage = _capture_preimage(content, "preimage/" + name)
                     if preimage is not None and _sha(preimage) != before.get("sha256"):
                         blockers.append("baseline_preimage_hash_mismatch")
             if (before or {}).get("sha256") != (after or {}).get("sha256"):

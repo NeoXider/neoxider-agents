@@ -482,7 +482,14 @@ class BoundedBaselineTests(unittest.TestCase):
             start = time.perf_counter()
             self.assertEqual(lifecycle.effective(self.store, 'task', meta), 'stopped')
             self.assertLess(time.perf_counter() - start, .05)
-        self.assertEqual(self.store.path('task', '.meta').read_bytes(), before)
+        # B3 reconcile (merged CORE lifecycle): effective() persists the cheap
+        # dead-owner terminal state once (state/reason only, no snapshot above);
+        # the meta is otherwise untouched.
+        after = self.store.read('task')
+        self.assertEqual(after.get('state'), 'stopped')
+        self.assertEqual(after.get('reason'), 'launcher died')
+        for key in ('core_version', 'pid', 'dir'):
+            self.assertEqual(after.get(key), meta[key], key)
 
     def test_five_orphan_list_status_under_one_second(self):
         big = Path('D:/Temp/baseline-merge/synthetic')

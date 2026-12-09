@@ -202,7 +202,17 @@ class ScaleTests(unittest.TestCase):
         self.assertTrue(self.store.path("spacey", ".log").exists())
         self.assertTrue(self.store.path("spacey", ".baseline.json").exists())
 
+        # --space alone is report-only (root safety fix 28b7035): deletes nothing.
         opts = {"--space": True, "--json": True, "--older-than": "30d"}
+        code, out, _ = self.output(views.clean, self.store, opts)
+        self.assertEqual(code, 0)
+        payload = json.loads(out)
+        self.assertTrue(payload["dry_run"])
+        self.assertEqual(payload["freed"]["baselines"]["bytes"], 0)
+        for suffix in (".log", ".activity.jsonl", ".baseline.json", ".baseline.files"):
+            self.assertTrue(self.store.path("spacey", suffix).exists(), suffix)
+
+        opts = {"--space": True, "--free": True, "--json": True, "--older-than": "30d"}
         code, out, _ = self.output(views.clean, self.store, opts)
         self.assertEqual(code, 0)
         payload = json.loads(out)
@@ -222,7 +232,7 @@ class ScaleTests(unittest.TestCase):
         self.store.path("young-task", ".log").write_bytes(b"Y" * 100)
         self.store.path("young-task", ".baseline.json").write_text('{"files": {}}', encoding="utf-8")
         code, out, _ = self.output(views.clean, self.store,
-                                   {"--space": True, "--json": True, "--older-than": "30d"})
+                                   {"--space": True, "--free": True, "--json": True, "--older-than": "30d"})
         self.assertEqual(code, 0)
         payload = json.loads(out)
         self.assertNotIn("young-task", payload["tasks"])
