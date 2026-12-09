@@ -41,7 +41,49 @@ class Provider(BaseProvider):
                    "lightning": "nemotron-3.5-lightning-free", "nemotron-fast": "nemotron-3.5-lightning-free"}
         return ("opencode/" + aliases[model] if model in aliases else model), effort
 
+    def server_wanted(self, chat_only=False):
+        """True when turns run on the shared OpenCode server (opt-in AGENT_OPENCODE_TRANSPORT=server).
+
+        Chat-only turns keep the per-task client: their agent profile is staged as <cwd>/opencode.json
+        for a fresh client to discover. AGENT_OPENCODE_STANDALONE=1 asks for a private server per run."""
+        if os.environ.get("AGENT_OPENCODE_TRANSPORT", "").strip().lower() != "server":
+            return False
+        if chat_only or os.environ.get("AGENT_CHAT_ONLY") == "1":
+            return False
+        return os.environ.get("AGENT_OPENCODE_STANDALONE") != "1"
+
+    def server_launch(self, model, effort, cwd, session="", chat_only=False):
+        """A ServerLaunch for this turn on the shared server, None when the switch is off.
+
+        Raises opencode_server.ServerUnavailable when no server answers; the turn runner then falls
+        back to `process_command` (whose `opencode run` starts the background service)."""
+        if not self.server_wanted(chat_only):
+            return None
+        from neoxider_agents import opencode_server
+        client = opencode_server.connect(os.environ)
+        return opencode_server.ServerLaunch(client, model, effort, cwd, session, self.environment_overrides(model))
+
+    def environment_overrides(self, model):
+        env = {"AGENT_OPENCODE_WRAPPED": "1"}
+        if (os.environ.get("AGENT_OPENCODE_KEEP_SMALL_MODEL") != "1" and not os.environ.get("OPENCODE_CONFIG_CONTENT")
+                and re.fullmatch(r"[A-Za-z0-9._:/-]+", model or "")):
+            env["OPENCODE_CONFIG_CONTENT"] = '{"small_model":"%s"}' % model
+        return env
+
     def command(self, model, effort, cwd, session="", chat_only=False):
+        if self.server_wanted(chat_only):
+            # WHY: on the server transport this argv only proves the CLI exists (preflight) and is never
+            # spawned; skipping the `run --help` probes saves one opencode.exe start per task owner.
+            args = executable(self.engine) + ["run", "--auto", "--format", "json"]
+            if model:
+                args += ["-m", model + ("#" + effort if effort and "#" not in model else "")]
+            if session:
+                args += ["-s", session]
+            return args, self.environment_overrides(model)
+        return self.process_command(model, effort, cwd, session=session, chat_only=chat_only)
+
+    def process_command(self, model, effort, cwd, session="", chat_only=False):
+        """`opencode run` argv and environment for one turn (the per-task client transport)."""
         chat_only = chat_only or os.environ.get("AGENT_CHAT_ONLY") == "1"
         # Probes ask the binary this launch really runs (an isolated profile pins its own executable).
         base = executable(self.engine)

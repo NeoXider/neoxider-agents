@@ -584,7 +584,20 @@ class Turn:
                 command_kwargs["steer"] = True
             else:
                 steer_mode = False  # provider cannot do stream-json input: one-shot fallback
-        argv, overrides = provider.command(self.model, self.effort, self.directory, **command_kwargs)
+        server, transport_note = None, ""
+        if not profile_root and not steer_mode and callable(getattr(provider, "server_launch", None)):
+            # Opt-in shared-server transport (OpenCode AGENT_OPENCODE_TRANSPORT=server): no provider
+            # process; an unreachable server falls back to the per-task client for this turn.
+            try:
+                server = provider.server_launch(self.model, self.effort, self.directory, **command_kwargs)
+            except Exception as error:
+                server, transport_note = None, "server transport unavailable, using the per-task client: %s" % error
+        if server is not None:
+            argv, overrides = None, server.overrides
+        elif transport_note and callable(getattr(provider, "process_command", None)):
+            argv, overrides = provider.process_command(self.model, self.effort, self.directory, **command_kwargs)
+        else:
+            argv, overrides = provider.command(self.model, self.effort, self.directory, **command_kwargs)
         env = dict(private_env if profile_root else os.environ, PYTHONIOENCODING="utf-8", PYTHONUTF8="1",
                    PWD=self.directory, AGENT_ACTIVITY_FILE=str(self.store.path(self.name, ".activity.jsonl")), AGENT_TASK=self.name)
         env.update(child_lineage(self.name))
@@ -616,7 +629,9 @@ class Turn:
                 self.apply_control_locked(meta)
                 if self.action:
                     return 130, output_filter, self.action, self.reason, self.by
-                if steer_mode:
+                if server is not None:
+                    self.tree = server.start(self.prompt, env)
+                elif steer_mode:
                     self.tree = _spawn_pipe(argv, self.directory, env, terminal=self.terminal)
                     self._steer_enabled = True
                     self._stdin_open = True
@@ -628,7 +643,7 @@ class Turn:
             self.store.update(self.name, steer_channel="1" if self._steer_enabled else "",
                               provider_pid=self.tree.pid, provider_start=self.tree.stamp,
                               job_name=self.tree.job_name, control_event=getattr(control, "name", self.name),
-                              silence_sec=self.silence_sec)
+                              silence_sec=self.silence_sec, transport="server" if server is not None else "")
             if profile_root:
                 self.store.update(self.name, runtime_lease=json.dumps(dict(task=self.name,
                     generation=meta.get("generation"), parent=meta.get("parent", ""),
@@ -650,6 +665,8 @@ class Turn:
             heartbeat = ToolHeartbeat(self.provider.engine, self.tree.pid)
             from .logs import TailWriter, enabled, record_digest
             with TailWriter(self.store.path(self.name, ".log"), enabled(self.store.read(self.name).get("keep_logs", "0"))) as log:
+                if transport_note:
+                    log.write("[opencode-server] %s\n" % transport_note)
                 pump = threading.Thread(target=self._pump, args=(self.tree.process.stdout, log, output_filter), daemon=True)
                 pump.start()
                 interval = 0.1
