@@ -70,6 +70,19 @@ def owner_alive(meta):
     return pid_alive(meta.get("winpid") or meta.get("pid"), meta.get("pid_start", "") if meta.get("core_version") else "")
 
 
+def _written_recently(store, name, seconds=120):
+    """True while the owner heartbeats (N10a): .live.json or .meta touched recently."""
+    now = time.time()
+    for suffix in (".live.json", ".meta"):
+        try:
+            modified = store.path(name, suffix).stat().st_mtime
+        except OSError:
+            continue
+        if now - modified < seconds:
+            return True
+    return False
+
+
 def _reconcile_dead(store, name):
     """Persist a dead core owner's terminal state once, under the meta lock.
 
@@ -84,6 +97,8 @@ def _reconcile_dead(store, name):
             if fresh.get("state") != "running" or owner_alive(fresh):
                 return
             if pid_alive(fresh.get("provider_pid"), fresh.get("provider_start", "")):
+                return
+            if _written_recently(store, name):
                 return
             store.update_locked(name, state="stopped", reason="launcher died")
     except (OSError, ValueError):
@@ -221,6 +236,34 @@ def queued_event(store, name, receipt):
     store.lifecycle_event(name, "queued", dict(receipt_id=receipt["id"], sequence=receipt["sequence"]))
 
 
+def _stop_wait_seconds():
+    """Bound for waiting on a live owner to record its own stop (N5):
+    the stop-snapshot limit plus a margin (~60 s by default)."""
+    override = os.environ.get("AGENT_STOP_WAIT_SEC", "")
+    if override.strip():
+        try:
+            return max(0.1, float(override))
+        except ValueError:
+            pass
+    try:
+        snapshot = float(os.environ.get("AGENT_STOP_SNAPSHOT_SEC", "45"))
+    except ValueError:
+        snapshot = 45.0
+    return snapshot + 15
+
+
+def _force_record_stop(store, name, by, reason):
+    """Record the stop ourselves, unless the owner already recorded its own."""
+    fresh = store.read(name)
+    if fresh.get("state") != "running" and fresh.get("state") != "queued":
+        print(stop_block(store, name, fresh), end="")
+        return 0
+    print(record_stop(store, name, by, reason), end="")
+    store.terminal_event(name)
+    render_md(store, name)
+    return 0
+
+
 def stop(store, name, by="orchestrator", reason="stopped by orchestrator"):
     from .process import kill_tree, signal_task
     valid_name(name)
@@ -233,6 +276,14 @@ def stop(store, name, by="orchestrator", reason="stopped by orchestrator"):
         store.terminal_event(name)
         render_md(store, name)
         return 0
+    if state == "queued":
+        # N14: an admission-queued owner has not started a turn and never polls
+        # control; stop it directly instead of answering "already queued; OK".
+        if meta.get("provider_pid"):
+            kill_tree(meta["provider_pid"], stamp=meta.get("provider_start", ""), job_name=meta.get("job_name", ""))
+        if meta.get("pid"):
+            kill_tree(meta["pid"], winpid=meta.get("winpid", ""), stamp="" if not meta.get("core_version") else meta.get("pid_start", ""))
+        return _force_record_stop(store, name, by, reason)
     if state not in ("running", "idle", "orphaned", "stalled"):
         if state == "stopped":
             print(stop_block(store, name), end="")
@@ -243,7 +294,11 @@ def stop(store, name, by="orchestrator", reason="stopped by orchestrator"):
         with Lock(store.path(name, ".inbox")):
             atomic_write(store.path(name, ".control"), json.dumps(dict(action="stop", by=by, reason=reason, generation=meta.get("generation"))))
             signal_task(meta)
-        # B8: a live owner records its own stop; only force the record when it died.
+        # B8+N5: a live owner normally records its own stop — but bound the wait
+        # (stop-snapshot limit plus margin). On expiry, kill the provider tree
+        # and the owner ourselves and record the stop once (never twice).
+        deadline = time.monotonic() + _stop_wait_seconds()
+        forced = False
         while True:
             data = store.read(name)
             if data.get("state") != "running":
@@ -251,15 +306,22 @@ def stop(store, name, by="orchestrator", reason="stopped by orchestrator"):
                 return 0
             if not owner_alive(data):
                 break
+            if time.monotonic() >= deadline:
+                forced = True
+                break
             Event().wait(0.1)
+        if forced:
+            if meta.get("provider_pid"):
+                kill_tree(meta["provider_pid"], stamp=meta.get("provider_start", ""), job_name=meta.get("job_name", ""))
+            fresh = store.read(name)
+            if owner_alive(fresh):
+                kill_tree(fresh.get("pid"), winpid=fresh.get("winpid", ""), stamp=fresh.get("pid_start", ""))
+            return _force_record_stop(store, name, by, reason)
     if meta.get("provider_pid"):
         kill_tree(meta["provider_pid"], stamp=meta.get("provider_start", ""), job_name=meta.get("job_name", ""))
     elif meta.get("pid"):
         kill_tree(meta["pid"], winpid=meta.get("winpid", ""), stamp="" if not meta.get("core_version") else meta.get("pid_start", ""))
-    print(record_stop(store, name, by, reason), end="")
-    store.terminal_event(name)
-    render_md(store, name)
-    return 0
+    return _force_record_stop(store, name, by, reason)
 
 
 def pending_interrupt(store, name, meta):
@@ -604,13 +666,15 @@ def _leads_to(store, name, parent, limit):
 
 
 def _auto_retry_paths(store, name):
-    """Inbox paths whose single failed attempt (M3) earns one automatic retry.
+    """Inbox paths eligible for the automatic retry at the next turn start (M3).
 
-    Only UNKNOWN receipts attempted exactly once qualify; messages attempted
-    more often stay manual (their text is kept in the inbox either way).
+    At-most-once contract: only messages that were NEVER attempted (queued,
+    no attempt row) qualify. A message whose attempt started but never
+    confirmed may already have been partly applied, so it stays manual
+    (explicit send --flush / restart) with its text kept in the inbox.
     Caller holds the `.inbox` lock.
     """
-    from .message_receipts import UNKNOWN, receipt_locked
+    from .message_receipts import receipt_locked
     paths = []
     for path in store.inbox(name):
         if not path.stem.isdigit():
@@ -619,7 +683,7 @@ def _auto_retry_paths(store, name):
             record = receipt_locked(store, name, int(path.stem))
         except (OSError, ValueError):
             continue
-        if record and record.get("delivery_status") == UNKNOWN and int(record.get("attempts") or 0) == 1:
+        if record and record.get("delivery_status") == "pending" and int(record.get("attempts") or 0) == 0:
             paths.append(path)
     return paths
 

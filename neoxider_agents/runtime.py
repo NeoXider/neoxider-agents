@@ -268,6 +268,11 @@ class Turn:
 
     def apply_control_locked(self, meta):
         if meta.get("state") == "stopped":
+            if meta.get("reason") == "launcher died":
+                # N10c: a reader reconciled this live owner as dead; resume instead
+                # of obeying the persisted reconcile as a stop order.
+                self.store.update(self.name, state="running", reason="")
+                return
             self.action, self.reason, self.by = "stop", meta.get("reason", "stopped by orchestrator"), meta.get("stopped_by", "orchestrator")
             return
         request = consume_control_locked(self.store, self.name, meta.get("generation"))
