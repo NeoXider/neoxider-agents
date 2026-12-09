@@ -35,6 +35,27 @@ independent audit (round 1) gated the OpenCode default; its findings are fixed b
   - **Tests:** `tests/test_opencode_server.py` has 42 tests against a fake OpenCode server: SSE drop, a lost
     outcome event, reconnect limit, error exits, stop during a blocking call, 5xx injection, two concurrent turns,
     and the version check.
+- **Audit round 2 fixes in the OpenCode transport (gate for the default):**
+  - **N1:** a permission request or form whose lookup or answer failed is kept and retried from the loop, and every
+    probe re-lists pending permissions and forms for the session and its known descendants.
+  - **N2:** a server without the job API (404/405/501) no longer blocks completion; completion checks that keep
+    failing end the turn after 10 minutes with a clear error and interrupt the session.
+  - **N3:** a stop during the prompt POST is honoured once the server admits the prompt: the POST's own thread
+    deletes the queued item and interrupts the session.
+  - **N4:** "ended without a recorded outcome" needs 3 quiet probes over at least 30 s and always interrupts the
+    session. The active map is read precisely: live on 2.5.0 a session is listed `{"type": "running"}` from
+    delivery until its execution ends. A stale listing of our own session after its outcome (no new
+    `execution.started` within 3 s) no longer blocks.
+  - **N5:** probes read only the newest page of stored messages; the full range only at settle time or after a
+    reconnect.
+  - **N6 (checked live on 2.5.0):** the `small_model` pin is inert on the service (no small model in its config, a
+    bogus pin changed nothing); sessions carry their explicit model.
+  - **N7:** AUTH and PAT count as secret words; `AGENT_OPENCODE_SERVER_ENV_PASS` passes named variables.
+  - **N9:** a stream that connects after the turn gave up is closed; an `interrupted` outcome before our prompt's
+    delivery never fails it.
+  - **Other engines:** Codex treats a live but unhealthy app-server as "use `codex exec` this turn" and never kills
+    it (N8). `AGENT_SHARED_SERVER_IN_JOB` is refused once the owner joined its own lifetime job. Lean Claude reads
+    the environment its provider method sees.
 - **Audit round 1 fixes in the OpenCode transport:**
   - **F1, events lost in a stream gap.** After every reconnect and every 15 s, promotion and outcome are read back
     from the server: the stored user message keeps the admission id, and the idle record is the outcome. Only the

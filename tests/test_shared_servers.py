@@ -81,11 +81,17 @@ class SharedServerTests(unittest.TestCase):
                 raise PermissionError(5, "Access is denied")
             return Fake()
 
-        with mock.patch.object(shared_servers.subprocess, "Popen", side_effect=popen):
+        from neoxider_agents import windows
+        with mock.patch.object(shared_servers.subprocess, "Popen", side_effect=popen), \
+                mock.patch.object(windows, "_lifetime_job", None):
             with self.assertRaises(shared_servers.DetachRefused) as caught:
                 shared_servers.spawn_detached(["x"], {}, kind="test-server")
             self.assertIn("AGENT_SHARED_SERVER_IN_JOB", str(caught.exception))
             with mock.patch.dict(os.environ, {"AGENT_SHARED_SERVER_IN_JOB": "1"}):
+                with mock.patch.object(windows, "_lifetime_job", object()):
+                    with self.assertRaises(shared_servers.DetachRefused) as caught:
+                        shared_servers.spawn_detached(["x"], {}, kind="test-server")
+                    self.assertIn("lifetime job", str(caught.exception))
                 process = shared_servers.spawn_detached(["x"], {}, kind="test-server")
         self.assertIs(type(process), Fake)
         self.assertTrue(calls[-1] & 0x01000000 == 0 and calls[-1] & subprocess.DETACHED_PROCESS)

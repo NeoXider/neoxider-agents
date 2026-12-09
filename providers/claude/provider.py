@@ -41,9 +41,9 @@ def _cached_usage(home):
         return None
 
 
-def claude_config_file():
+def claude_config_file(env=None):
     """~/.claude.json, or .claude.json inside CLAUDE_CONFIG_DIR (where Claude Code keeps MCP servers)."""
-    base = os.environ.get("CLAUDE_CONFIG_DIR")
+    base = (os.environ if env is None else env).get("CLAUDE_CONFIG_DIR")
     return Path(base) / ".claude.json" if base else Path.home() / ".claude.json"
 
 
@@ -63,11 +63,11 @@ def _same_dir(left, right):
         return False
 
 
-def available_mcp_servers(cwd=""):
+def available_mcp_servers(cwd="", env=None):
     """{name: (scope, definition)} Claude Code would load in CWD: local (per project in ~/.claude.json)
     overrides project (<cwd>/.mcp.json), which overrides user scope, as in Claude Code itself."""
     found = {}
-    data = _read_json(claude_config_file())
+    data = _read_json(claude_config_file(env))
     for name, item in (data.get("mcpServers") or {}).items():
         found[name] = ("user", item)
     if cwd:
@@ -80,14 +80,15 @@ def available_mcp_servers(cwd=""):
     return found
 
 
-def lean_mcp_config(names_text, cwd=""):
+def lean_mcp_config(names_text, cwd="", env=None):
     """--mcp-config value with only the named servers: inline when empty, else a private generated file.
 
     WHY a file: server definitions can carry tokens in env/headers, which must not ride on a command line."""
     names = [name.strip() for name in str(names_text or "").split(",") if name.strip()]
     if not names or names == ["none"]:
         return '{"mcpServers":{}}'
-    available = available_mcp_servers(cwd)
+    env = os.environ if env is None else env
+    available = available_mcp_servers(cwd, env)
     unknown = [name for name in names if name not in available]
     if unknown:
         raise ValueError("AGENT_CLAUDE_LEAN_MCP names MCP servers Claude Code does not know here: %s "
@@ -95,7 +96,7 @@ def lean_mcp_config(names_text, cwd=""):
                                                       ", ".join(sorted(available)) or "none"))
     text = json.dumps({"mcpServers": {name: available[name][1] for name in names}}, sort_keys=True)
     import hashlib
-    root = Path(os.environ.get("AGENT_CLI_LOGS") or Path.home() / ".claude" / "agent-cli-logs") / "claude-mcp"
+    root = Path(env.get("AGENT_CLI_LOGS") or Path.home() / ".claude" / "agent-cli-logs") / "claude-mcp"
     path = root / (hashlib.sha256(text.encode("utf-8")).hexdigest()[:16] + ".json")
     if not path.is_file():
         root.mkdir(parents=True, exist_ok=True)
@@ -166,7 +167,7 @@ class Provider(BaseProvider):
         if not self.lean_on():
             return []
         config = (os.environ.get("AGENT_CLAUDE_MCP_CONFIG", "").strip()
-                  or lean_mcp_config(os.environ.get("AGENT_CLAUDE_LEAN_MCP", ""), cwd))
+                  or lean_mcp_config(os.environ.get("AGENT_CLAUDE_LEAN_MCP", ""), cwd, os.environ))
         args = ["--strict-mcp-config", "--mcp-config", config]
         sources = os.environ.get("AGENT_CLAUDE_SETTING_SOURCES", "").strip()
         if sources:

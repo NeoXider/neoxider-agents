@@ -857,24 +857,24 @@ class AuditHostTests(unittest.TestCase):
         with mock.patch.object(codex_server, "healthy", side_effect=lambda url, timeout=2.0: next(answers)):
             self.assertTrue(codex_server._live(state, probes=5, budget=10.0))
 
-    def test_a_live_but_unhealthy_recorded_server_is_stopped_before_a_new_start(self):
+    def test_a_live_but_unhealthy_recorded_server_is_left_alone_and_the_turn_falls_back(self):
         from neoxider_agents import shared_servers
         from neoxider_agents.process import pid_alive, pid_stamp
         import subprocess
-        stale = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
-        self.addCleanup(lambda: stale.poll() is None and stale.kill())
-        shared_servers.register(stale.pid, "codex-app-server")
+        busy = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
+        self.addCleanup(lambda: busy.poll() is None and busy.kill())
+        shared_servers.register(busy.pid, "codex-app-server")
         state_file = self.folder / "state" / "server.json"
         state_file.parent.mkdir(parents=True)
-        state_file.write_text(json.dumps({"url": "ws://127.0.0.1:1", "token": "old", "pid": stale.pid,
-                                          "pid_start": pid_stamp(stale.pid)}), encoding="utf-8")
+        state_file.write_text(json.dumps({"url": "ws://127.0.0.1:1", "token": "old", "pid": busy.pid,
+                                          "pid_start": pid_stamp(busy.pid)}), encoding="utf-8")
         env = self.env(self.serving_codex(), state_file)
-        with mock.patch.object(codex_server, "_live", side_effect=lambda state, probes=5, budget=10.0:
-                               bool(state) and state.get("pid") != stale.pid and codex_server.healthy(state["url"])):
-            fresh = codex_server.start_server(env)
-        self.addCleanup(codex_server.stop_server, env)
-        self.assertNotEqual(fresh["pid"], stale.pid)
-        self.assertTrue(wait_until(lambda: not pid_alive(stale.pid), 5), "a second server was started over a live one")
+        with mock.patch.object(codex_server, "_live", return_value=False):
+            with self.assertRaises(codex_server.ServerUnavailable) as caught:
+                codex_server.start_server(env)
+        self.assertIn("alive but not answering", str(caught.exception))
+        self.assertTrue(pid_alive(busy.pid), "a busy shared server was killed by another owner")
+        shared_servers.unregister(busy.pid)
 
 
 class AuditResumeTests(unittest.TestCase):

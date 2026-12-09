@@ -521,6 +521,7 @@ class TurnTests(ServerCase):
             server.active = {session: "running"}
             server.jobs = []
             server.push(event("session.execution.succeeded", "ses_sub"))
+            server.push(event("session.execution.started", session))
             time.sleep(0.6)
             # WHY: the store already holds the final answer when the server reports the session idle; a
             # completion check that runs before the stream delivers the last events must still print it.
@@ -724,8 +725,8 @@ class RuntimeTests(ServerCase):
         self.assertIn("no readable version", self.store.path("task", ".log").read_text(encoding="utf-8"))
 
 
-class AuditTests(ServerCase):
-    """Reconnect gaps, error exits, prompt stop and failed lookups (audit round 1: F1, F2, F4, F5, F6, F13)."""
+class TurnHelpers(ServerCase):
+    """Start a turn on the fake server, collect its JSON lines, build stored transcripts."""
 
     def start_turn(self, server, session="", prompt="do it", env=None):
         client = opencode_server.Client(server.url, PASSWORD)
@@ -754,6 +755,10 @@ class AuditTests(ServerCase):
                 {"id": "msg_a1", "type": "assistant", "time": {"created": 5, "completed": 8},
                  "content": [{"type": "text", "text": text}]},
                 {"id": inbox, "type": "user", "time": {"created": 1}}]
+
+
+class AuditTests(TurnHelpers):
+    """Reconnect gaps, error exits, prompt stop and failed lookups (audit round 1: F1, F2, F4, F5, F6, F13)."""
 
     def test_outcome_lost_in_a_stream_gap_is_read_back(self):
         def script(server, session, inbox):
@@ -881,7 +886,9 @@ class AuditTests(ServerCase):
         def script(server, session, inbox):
             server.active = {session: {"type": "running"}}  # the live server reports objects
             server.push(event("session.inbox.delivered", session, inboxID=inbox))
+            server.push(event("session.execution.started", session))
             server.push(event("session.execution.succeeded", session))
+            server.push(event("session.execution.started", session))  # re-run (e.g. a subagent result)
             time.sleep(0.8)
             server.active = {}
             server.push(event("session.text.ended", session, assistantMessageID="m2", ordinal=0, text="late"))
@@ -911,7 +918,8 @@ class AuditTests(ServerCase):
         server = self.fake(script)
         code, _ = self.finish(self.start_turn(server))
         self.assertEqual(code, 0)
-        self.assertEqual([item[1] for item in server.replies], ["per_2"])
+        # WHY both: the request whose lookup failed is retried from the loop, not dropped (audit round 2, N1)
+        self.assertEqual(sorted(item[1] for item in server.replies), ["per_1", "per_2"])
 
     def test_two_concurrent_turns_on_one_server_stay_apart(self):
         def script(server, session, inbox):
@@ -998,6 +1006,202 @@ class AuditTests(ServerCase):
         with mock.patch.dict(os.environ, {"AGENT_OPENCODE_TRANSPORT": "server", "AGENT_OPENCODE_BIN": sys.executable}):
             self.assertEqual(provider.command("openrouter/x", "max", str(self.work), session="ses_1"),
                              provider.process_command("openrouter/x", "max", str(self.work), session="ses_1"))
+
+
+class RoundThreeTests(TurnHelpers):
+    """Audit round 2 findings N1-N5, N7, N9."""
+
+    def test_reply_failure_is_retried_until_answered(self):
+        def script(server, session, inbox):
+            server.push(event("session.inbox.delivered", session, inboxID=inbox))
+            server.fault("POST", "/api/session/%s/permission/" % session, ("status", 503), count=2)
+            server.push({"id": "e1", "type": "permission.asked",
+                         "data": {"id": "per_x", "sessionID": session, "action": "bash", "resources": []}})
+            deadline = time.monotonic() + 5
+            while not server.replies and time.monotonic() < deadline:
+                time.sleep(0.02)
+            server.push(event("session.execution.succeeded", session))
+
+        server = self.fake(script)
+        code, _ = self.finish(self.start_turn(server))
+        self.assertEqual(code, 0)
+        self.assertEqual([item[1] for item in server.replies], ["per_x"])
+
+    def test_missing_job_api_does_not_block_completion(self):
+        def script(server, session, inbox):
+            server.push(event("session.inbox.delivered", session, inboxID=inbox))
+            server.push(event("session.execution.succeeded", session))
+
+        server = self.fake(script)
+        server.fault("GET", "/api/experimental/job", ("status", 404), count=10000)
+        code, _ = self.finish(self.start_turn(server))
+        self.assertEqual(code, 0)
+
+    def test_completion_checks_failing_too_long_fail_and_interrupt(self):
+        def script(server, session, inbox):
+            server.push(event("session.inbox.delivered", session, inboxID=inbox))
+            server.push(event("session.execution.succeeded", session))
+
+        server = self.fake(script)
+        server.fault("GET", "/api/experimental/job", ("status", 500), count=10000)
+        tree = self.start_turn(server)
+        tree.turn.CHECK_FAIL_BUDGET = 0.5
+        code, events = self.finish(tree)
+        self.assertEqual(code, 1)
+        self.assertIn("completion checks kept failing", events[-1]["error"]["message"])
+        self.assertIn(tree.turn.session_id, server.interrupts)
+
+    def test_stop_during_a_slow_prompt_post_removes_the_admitted_prompt(self):
+        server = self.fake(lambda *args: None)
+        original = server.handle
+
+        def handle(handler, method):
+            if method == "POST" and handler.path.endswith("/prompt"):
+                time.sleep(1.0)
+            return original(handler, method)
+
+        server.handle = handle
+        tree = self.start_turn(server)
+        deadline = time.monotonic() + 5
+        while not tree.turn.prompt_sent and time.monotonic() < deadline:
+            time.sleep(0.01)
+        time.sleep(0.2)
+        tree.kill()
+        self.assertEqual(tree.process.wait(5), opencode_server.ABORTED)
+        tree.close()
+        deadline = time.monotonic() + 5
+        while not server.deleted_inbox and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertEqual(len(server.prompts), 1)
+        self.assertEqual(server.deleted_inbox, [(tree.turn.session_id, "msg_inbox1")])
+        last_interrupt = max(i for i, item in enumerate(server.requests) if item[1].endswith("/interrupt"))
+        prompt_at = server.requests.index(("POST", "/api/session/%s/prompt" % tree.turn.session_id))
+        self.assertGreater(last_interrupt, prompt_at, "nothing interrupted the session after the late admission")
+
+    def test_unknown_outcome_waits_the_quiet_window_and_interrupts(self):
+        def script(server, session, inbox):
+            server.messages[session] = [{"id": inbox, "type": "user", "time": {"created": 1}}]
+            server.push(event("session.inbox.delivered", session, inboxID=inbox))
+
+        server = self.fake(script)
+        tree = self.start_turn(server)
+        tree.turn.PROBE_EVERY = 0.1
+        tree.turn.QUIET_WINDOW = 0.8
+        started = time.monotonic()
+        code, events = self.finish(tree)
+        self.assertGreaterEqual(time.monotonic() - started, 0.8)
+        self.assertEqual(code, 1)
+        self.assertIn("without a recorded outcome", events[-1]["error"]["message"])
+        self.assertIn(tree.turn.session_id, server.interrupts)
+
+    def test_short_quiet_spell_then_a_normal_run_is_not_misread(self):
+        def script(server, session, inbox):
+            server.messages[session] = [{"id": inbox, "type": "user", "time": {"created": 1}}]
+            server.push(event("session.inbox.delivered", session, inboxID=inbox))
+            time.sleep(0.6)
+            server.active = {session: {"type": "running"}}
+            server.push(event("session.execution.started", session))
+            time.sleep(0.3)
+            server.active = {}
+            server.push(event("session.execution.succeeded", session))
+
+        server = self.fake(script)
+        tree = self.start_turn(server)
+        tree.turn.PROBE_EVERY = 0.1
+        tree.turn.QUIET_WINDOW = 5.0
+        code, _ = self.finish(tree)
+        self.assertEqual(code, 0)
+        self.assertEqual(server.interrupts, [])
+
+    def test_active_entries_are_read_precisely(self):
+        running = opencode_server.ServerTurn._running
+        self.assertTrue(running({"type": "running"}))
+        self.assertTrue(running("running"))
+        for entry in (None, {}, {"type": "idle"}, {"type": "retry"}, "idle"):
+            self.assertFalse(running(entry), entry)
+
+    def test_stale_own_listing_after_the_outcome_does_not_block(self):
+        def script(server, session, inbox):
+            server.push(event("session.inbox.delivered", session, inboxID=inbox))
+            server.active = {session: {"type": "running"}}  # never cleared by this server
+            server.push(event("session.execution.succeeded", session))
+
+        server = self.fake(script)
+        tree = self.start_turn(server)
+        tree.turn.STALE_GRACE = 0.3
+        code, _ = self.finish(tree)
+        self.assertEqual(code, 0)
+
+    def test_probe_reads_only_the_newest_page(self):
+        def script(server, session, inbox):
+            server.messages[session] = [{"id": inbox, "type": "user", "time": {"created": 1}}]
+            server.push(event("session.inbox.delivered", session, inboxID=inbox))
+            time.sleep(1.0)
+            server.messages[session] = self.stored(inbox)
+            server.push(event("session.execution.succeeded", session))
+
+        server = self.fake(script)
+        seen = []
+        original = server.handle
+
+        def handle(handler, method):
+            if "/message" in handler.path:
+                seen.append(handler.path)
+            return original(handler, method)
+
+        server.handle = handle
+        tree = self.start_turn(server)
+        tree.turn.PROBE_EVERY = 0.1
+        code, _ = self.finish(tree)
+        self.assertEqual(code, 0)
+        probes = [path for path in seen if "limit=20" in path]
+        settles = [path for path in seen if "limit=200" in path]
+        self.assertGreaterEqual(len(probes), 3)
+        self.assertLessEqual(len(settles), 2, "the whole transcript was read on every probe")
+
+    def test_secret_pass_list_and_extra_secret_words(self):
+        variables = opencode_server.session_environment({
+            "GH_TOKEN": "t", "NPM_TOKEN": "t", "GITHUB_PAT": "t", "SERVICE_AUTH": "t", "GIT_AUTHOR_EMAIL": "a@b",
+            "AGENT_OPENCODE_SERVER_ENV_PASS": "gh_token, OTHER"})
+        self.assertEqual(sorted(variables), ["AGENT_OPENCODE_SERVER_ENV_PASS", "GH_TOKEN", "GIT_AUTHOR_EMAIL"])
+
+    def test_a_stream_that_connects_after_the_turn_gave_up_is_closed(self):
+        server = self.fake()
+        client = opencode_server.Client(server.url, PASSWORD)
+        turn = opencode_server.ServerTurn(client, "p/m", "", str(self.work), "", "x", {})
+
+        class Late:
+            closed = False
+
+            def __iter__(self):
+                return iter([{"type": "server.connected"}])
+
+            def close(self):
+                Late.closed = True
+
+        def slow_events(*args, **kwargs):
+            time.sleep(0.5)
+            return Late()
+
+        with mock.patch.object(client, "events", side_effect=slow_events):
+            with self.assertRaises(opencode_server.ServerUnavailable):
+                turn._subscribe(wait=0.2)
+            time.sleep(0.8)
+        self.assertTrue(Late.closed)
+        self.assertNotIsInstance(turn.stream, Late)
+
+    def test_interrupted_before_delivery_never_fails_the_new_prompt(self):
+        def script(server, session, inbox):
+            late = event("session.execution.interrupted", session, reason="user")
+            late["created"] = 5000  # after this prompt's admission (1000): still an earlier execution
+            server.push(late)
+            server.push(event("session.inbox.delivered", session, inboxID=inbox))
+            server.push(event("session.execution.succeeded", session))
+
+        server = self.fake(script)
+        server.sessions["ses_old"] = {"id": "ses_old", "parentID": None}
+        code, _ = self.finish(self.start_turn(server, session="ses_old"))
+        self.assertEqual(code, 0)
 
 
 if __name__ == "__main__":

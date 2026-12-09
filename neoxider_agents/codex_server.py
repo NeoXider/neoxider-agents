@@ -408,8 +408,13 @@ def start_server(env=None, wait=30.0):
         state = read_state(path)
         if _live(state):
             return state
-        # WHY: never leave a recorded server running unseen next to a new one (no stop could reach it).
-        _stop_recorded(state)
+        from .process import pid_alive
+        if state and pid_alive(state.get("pid"), state.get("pid_start", "")):
+            # WHY: a live server that misses its health checks may be busy with every other task's turns;
+            # killing it would end them all. This turn uses `codex exec`; `codex_server stop` ends the server.
+            raise ServerUnavailable("the recorded codex app-server (pid %s) is alive but not answering; this turn "
+                                    "uses codex exec (stop it with `python -m neoxider_agents.codex_server stop`)"
+                                    % state.get("pid"))
         token = secrets.token_urlsafe(32)
         port = _free_port()
         url = "ws://127.0.0.1:%d" % port

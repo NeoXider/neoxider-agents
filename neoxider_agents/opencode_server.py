@@ -96,18 +96,28 @@ def split_model(model, effort=""):
     return ref
 
 
-SECRET_NAME = re.compile(r"(?:^|_)(?:TOKEN|SECRET|PASSWORD|PASSWD|KEY|APIKEY|CREDENTIALS?|COOKIE|PRIVATE)(?:_|$)",
-                         re.IGNORECASE)
+SECRET_NAME = re.compile(r"(?:^|_)(?:TOKEN|SECRET|PASSWORD|PASSWD|KEY|APIKEY|CREDENTIALS?|COOKIE|PRIVATE|AUTH|PAT)"
+                         r"(?:_|$)", re.IGNORECASE)
 
 
 def session_environment(env):
     """The task variables handed to the service session, without secret-looking names.
 
-    `opencode run` uploads its whole environment; here API keys, tokens, passwords, cookies and credentials
-    stay out of the session (the service keeps its own environment for them), so they are never stored
-    as session variables or sent to a remote server."""
-    return {str(key): str(value) for key, value in (env or {}).items()
-            if value is not None and key not in PASSWORD_KEYS and not SECRET_NAME.search(str(key))}
+    `opencode run` uploads its whole environment; here API keys, tokens, passwords, cookies, credentials and
+    auth values stay out of the session (the service keeps its own environment for them), so they are never
+    stored as session variables or sent to a remote server. AGENT_OPENCODE_SERVER_ENV_PASS=NAME,NAME hands
+    named variables over anyway (for example GH_TOKEN when worker shells need it). Names without such a word
+    (DATABASE_URL with a password inside, for one) still go up.
+
+    OPENCODE_CONFIG_CONTENT (the small_model pin) is uploaded like any variable but changes nothing in the
+    service: checked live on 2.5.0, its config has no small_model and a bogus pin did not affect the turn;
+    sessions always carry their own explicit model."""
+    env = env or {}
+    passed = {name.strip().upper() for name in str(env.get("AGENT_OPENCODE_SERVER_ENV_PASS") or "").split(",")
+              if name.strip()}
+    return {str(key): str(value) for key, value in env.items()
+            if value is not None and key not in PASSWORD_KEYS
+            and (str(key).upper() in passed or not SECRET_NAME.search(str(key)))}
 
 
 class Client:
@@ -286,12 +296,20 @@ class ServerTurn:
     CANCEL_TIMEOUT = 2.0
     CANCEL_BUDGET = 4.0
     PROBE_EVERY = 15.0
+    # A delivered prompt counts as finished without a recorded outcome only after this quiet window.
+    QUIET_PROBES = 3
+    QUIET_WINDOW = 30.0
+    # Completion checks that keep failing (server errors) end the turn after this long, interrupting it.
+    CHECK_FAIL_BUDGET = 600.0
+    # Our session still listed running this long after its outcome, with no new execution.started, is stale.
+    STALE_GRACE = 3.0
     MAX_RECONNECTS = 5
 
     def __init__(self, client, model, effort, directory, session, prompt, env, agent="", thinking=False,
                  auto=True, poll=2.0):
         self.client = client
         self.cancel_client = client.clone(timeout=self.CANCEL_TIMEOUT)
+        self.prompt_client = client.clone()  # WHY: abort() interrupts self.client; the admission must still land
         self.model = model
         self.effort = effort
         self.directory = str(Path(directory).resolve()) if directory else os.getcwd()
@@ -310,6 +328,16 @@ class ServerTurn:
         self.prompt_sent = False
         self.settled = False
         self.quiet_probes = 0
+        self.quiet_since = None
+        self.unknown_outcome = False
+        self.check_error = False
+        self.check_failed_since = None
+        self.pending_retry = False
+        self.answered = set()
+        self.retry_items = {}  # requests and forms whose lookup or answer failed, retried from the loop
+        self.orphan_interrupted = False
+        self.rerun = False
+        self.outcome_at = 0.0
         self.stats = {"events": 0, "own": 0, "lookups": 0}
         self.promoted = False
         self.failure = None
@@ -456,6 +484,16 @@ class ServerTurn:
             if model:
                 self._call("POST", "/api/session/%s/model" % sid, {"model": model}, timeout=60)
 
+    @staticmethod
+    def _running(entry):
+        """One entry of /api/session/active means "an execution is running".
+
+        Observed live on 2.5.0: the session is listed as {"type": "running"} from the moment its prompt is
+        delivered (inbox.delivered and execution.started arrive together) until its execution ends, then it
+        is dropped. The 2.4/2.5 schema (SessionActive) allows only "running"; provider retry back-off happens
+        inside the execution (retry is a separate session status), so the entry stays during retries."""
+        return entry == "running" or (isinstance(entry, dict) and entry.get("type") == "running")
+
     def _settle_orphan(self):
         """A resumed session still running an earlier execution (its owner died) is interrupted first,
         so the new prompt never runs next to an unattended copy."""
@@ -463,8 +501,9 @@ class ServerTurn:
             active = self._call("GET", "/api/session/active").get("data") or {}
         except (ServerError, ServerUnavailable):
             return
-        if active.get(self.session_id) is None:
+        if not self._running(active.get(self.session_id)):
             return
+        self.orphan_interrupted = True
         self.note("interrupting a still-running earlier execution of %s before the new prompt" % self.session_id)
         try:
             self._call("POST", "/api/session/%s/interrupt" % urllib.parse.quote(self.session_id), timeout=5)
@@ -473,7 +512,8 @@ class ServerTurn:
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline and not self.aborting.is_set():
             try:
-                if (self._call("GET", "/api/session/active").get("data") or {}).get(self.session_id) is None:
+                if not self._running((self._call("GET", "/api/session/active").get("data") or {})
+                                     .get(self.session_id)):
                     return
             except (ServerError, ServerUnavailable):
                 return
@@ -492,9 +532,11 @@ class ServerTurn:
                 state["error"] = error
                 ready.set()
                 return
+            if state.get("abandoned") or self.aborting.is_set():
+                stream.close()  # the turn stopped waiting for this stream; never attach late
+                ready.set()
+                return
             self.stream = stream
-            if self.aborting.is_set():
-                stream.close()
             try:
                 for event in stream:
                     if not state.get("first"):
@@ -511,8 +553,10 @@ class ServerTurn:
         deadline = time.monotonic() + wait
         while not ready.wait(0.1):
             if self.aborting.is_set():
+                state["abandoned"] = True
                 raise ServerUnavailable("stopped")
             if time.monotonic() > deadline:
+                state["abandoned"] = True
                 raise ServerUnavailable("no event stream greeting within %ds" % wait)
         if "error" in state:
             raise state["error"]
@@ -526,17 +570,13 @@ class ServerTurn:
         self._subscribe()
         if self.aborting.is_set():
             return ABORTED
-        sid = urllib.parse.quote(self.session_id)
         self.prompt_sent = True
-        admission = self._call("POST", "/api/session/%s/prompt" % sid, {"text": self.prompt, "delivery": "steer"},
-                               timeout=60).get("data") or {}
-        self.inbox_id = str(admission.get("id") or "")
-        self.admitted = float(((admission.get("time") or {}).get("created")) or 0)
-        for request in self._list("/api/session/%s/permission" % sid) or []:
-            self._permission(request)
-        for form in self._list("/api/session/%s/form" % sid) or []:
-            self._form(form)
+        self._post_prompt()
+        if not self._pending():
+            self.pending_retry = True
         reconnects, last_drop = 0, 0.0
+        next_pending = time.monotonic() + self.poll
+        full_probe = False
         next_check = None
         next_probe = time.monotonic() + self.PROBE_EVERY
         while True:
@@ -563,22 +603,89 @@ class ServerTurn:
                 time.sleep(min(2.0, 0.25 * reconnects))
                 self._subscribe()
                 next_probe = time.monotonic()  # whatever happened in the gap is read back from the server
+                full_probe = True
                 continue
             if kind:
                 if self._event(event):
                     next_check = now
+            if self.pending_retry and now >= next_pending:
+                next_pending = now + self.poll
+                self.pending_retry = not self._pending()
             if now >= next_probe:
                 next_probe = now + self.PROBE_EVERY
-                if self._probe():
+                if not self._pending():
+                    self.pending_retry = True
+                if self._probe(full=full_probe):
                     next_check = now
-                elif self.quiet_probes == 1:
-                    next_probe = now + min(2.0, self.PROBE_EVERY)  # confirm a quiet session soon
+                full_probe = False
             if next_check is not None and now >= next_check:
+                self.check_error = False
                 state = self._settled()
                 if state is not None:
+                    if self.unknown_outcome:
+                        self._cancel()  # WHY: "no recorded outcome" may be a misread; never leave it running
                     self.settled = True
                     return state
+                if self.check_error:
+                    self.check_failed_since = self.check_failed_since or now
+                    if now - self.check_failed_since > self.CHECK_FAIL_BUDGET:
+                        raise ServerUnavailable("completion checks kept failing for %d s" % self.CHECK_FAIL_BUDGET)
+                else:
+                    self.check_failed_since = None
                 next_check = time.monotonic() + self.poll * 5
+
+    def _post_prompt(self):
+        """Send the prompt; a stop during the POST is honoured once the server has admitted it.
+
+        WHY: the turn abandons a blocking call on stop, but the server may still admit the prompt afterwards;
+        the POST's own thread then deletes the queued item and interrupts the session."""
+        sid = urllib.parse.quote(self.session_id)
+        done, result = threading.Event(), {}
+
+        def work():
+            try:
+                admission = self.prompt_client.call("POST", "/api/session/%s/prompt" % sid,
+                                             {"text": self.prompt, "delivery": "steer"}, timeout=60).get("data") or {}
+                self.inbox_id = str(admission.get("id") or "")
+                self.admitted = float(((admission.get("time") or {}).get("created")) or 0)
+                result["ok"] = True
+            except BaseException as error:  # handed to the waiting turn thread
+                result["error"] = error
+            finally:
+                if self.aborting.is_set() and result.get("ok"):
+                    for method, path in (("DELETE", "/api/session/%s/inbox/%s" % (sid, urllib.parse.quote(self.inbox_id))),
+                                         ("POST", "/api/session/%s/interrupt" % sid)):
+                        try:
+                            self.cancel_client.call(method, path, timeout=self.CANCEL_TIMEOUT)
+                        except (ServerError, ServerUnavailable):
+                            pass
+                done.set()
+
+        threading.Thread(target=work, daemon=True, name="opencode-server-prompt").start()
+        while not done.wait(0.1):
+            if self.aborting.is_set():
+                raise ServerUnavailable("stopped")
+        if "error" in result:
+            raise result["error"]
+
+    def _pending(self):
+        """Answer permission requests and cancel forms still pending for this session and its known
+        descendants; False when a list or a reply failed (retried on the next loop)."""
+        ok = True
+        for (kind, _), item in list(self.retry_items.items()):
+            ok = (self._permission(item) if kind == "permission" else self._form(item)) and ok
+        sessions = [self.session_id] + sorted(key for key, mine in self.ancestry.items()
+                                              if mine and key != self.session_id)
+        for session in sessions:
+            sid = urllib.parse.quote(session)
+            requests = self._list("/api/session/%s/permission" % sid)
+            forms = self._list("/api/session/%s/form" % sid)
+            ok = ok and requests is not None and forms is not None
+            for request in requests or []:
+                ok = self._permission(request) and ok
+            for form in forms or []:
+                ok = self._form(form) and ok
+        return ok
 
     def _list(self, path, query=None):
         """The `data` list, or None when the call failed (an error is not an empty answer)."""
@@ -589,9 +696,8 @@ class ServerTurn:
         return data if isinstance(data, list) else []
 
     def _ours(self, session_id):
-        """True for this turn's session and its descendants (subagent sessions).
-
-        Only answered lookups are cached; a failed lookup is retried on the next event."""
+        """True for this turn's session and its descendants (subagent sessions), False for others, None when a
+        lookup failed (nothing cached; the pending re-list retries it)."""
         if not session_id:
             return False
         seen = []
@@ -603,41 +709,70 @@ class ServerTurn:
                 info = self._call("GET", "/api/session/" + urllib.parse.quote(current)).get("data") or {}
             except ServerError as error:
                 if error.status != 404:
-                    return False
+                    return None
                 info = {}
             except ServerUnavailable:
-                return False
+                return None
             current = info.get("parentID") or ""
         verdict = bool(current) and self.ancestry.get(current, False)
         for item in seen:
             self.ancestry[item] = verdict
         return self.ancestry.get(session_id, False)
 
+    def _retry_later(self, kind, item):
+        self.retry_items[(kind, item.get("id"))] = item
+        self.pending_retry = True
+        return False
+
     def _permission(self, request):
-        if not isinstance(request, dict) or not self._ours(request.get("sessionID")):
-            return
+        """Answer one permission request of ours; False when it must be retried (lookup or reply failed)."""
+        if not isinstance(request, dict) or ("permission", request.get("id")) in self.answered:
+            return True
+        mine = self._ours(request.get("sessionID"))
+        if mine is None:
+            return self._retry_later("permission", request)
+        if not mine:
+            return True
         body = {"decision": "once" if self.auto else "reject"}
         if not self.auto:
             body["message"] = "This non-interactive run cannot ask the user for permission, so the request was rejected."
         try:
             self._call("POST", "/api/session/%s/permission/%s/reply" % (
                 urllib.parse.quote(request["sessionID"]), urllib.parse.quote(str(request.get("id")))), body)
-        except (ServerError, ServerUnavailable, KeyError):
-            pass
+        except ServerError as error:
+            if error.status not in (404, 409):  # already answered or gone
+                return self._retry_later("permission", request)
+        except (ServerUnavailable, KeyError):
+            return self._retry_later("permission", request)
+        self.answered.add(("permission", request.get("id")))
+        self.retry_items.pop(("permission", request.get("id")), None)
+        return True
 
     def _form(self, form):
-        if not isinstance(form, dict) or not self._ours(form.get("sessionID")):
-            return
+        """Cancel one form of ours; False when it must be retried."""
+        if not isinstance(form, dict) or ("form", form.get("id")) in self.answered:
+            return True
+        mine = self._ours(form.get("sessionID"))
+        if mine is None:
+            return self._retry_later("form", form)
+        if not mine:
+            return True
         question = (form.get("metadata") or {}).get("kind") == "question"
         query = {"message": QUESTION_CANCELLED} if question else None
         try:
             self._call("DELETE", "/api/session/%s/form/%s" % (
                 urllib.parse.quote(form["sessionID"]), urllib.parse.quote(str(form.get("id")))), query=query)
-        except (ServerError, ServerUnavailable, KeyError):
-            pass
+        except ServerError as error:
+            if error.status not in (404, 409):
+                return self._retry_later("form", form)
+        except (ServerUnavailable, KeyError):
+            return self._retry_later("form", form)
+        self.answered.add(("form", form.get("id")))
+        self.retry_items.pop(("form", form.get("id")), None)
         if not question and self.failure is None:
             self.failure = {"type": "unknown",
                             "message": "Cancelled a request for input this run cannot answer: %s" % form.get("title")}
+        return True
 
     @staticmethod
     def _outcome(event):
@@ -672,49 +807,88 @@ class ServerTurn:
         self.stats["own"] += 1
         if kind == "session.inbox.delivered" and data.get("inboxID") == self.inbox_id:
             self.promoted = True
-        if outcome and not self.promoted and outcome.get("error") and self.failure is None:
+        if (outcome and not self.promoted and outcome.get("error") and self.failure is None
+                and outcome.get("outcome") != "interrupted"):
+            # WHY: before our prompt is delivered, "interrupted" can only end an earlier execution (for one, the
+            # orphan _settle_orphan stopped); a prompt-level failure ("failed") still fails this turn.
             created = event.get("created")
-            # WHY: a late outcome of an earlier execution (resumed session) is not this prompt's failure.
             if not isinstance(created, (int, float)) or not self.admitted or created >= self.admitted:
                 self.failure = outcome["error"]
+        if self.promoted and kind == "session.execution.started":
+            self.rerun = True  # a (new) execution of our session runs: completion must wait for its outcome
+            self._drop_unknown()
         if outcome and self.promoted:
+            self.rerun = False
+            self.outcome_at = time.monotonic()
+            self._drop_unknown()
             self.outcomes.append(outcome)
         if self.promoted:
             self._translate(event)
         return bool(outcome) and (self.promoted or self.failure is not None)
 
-    def _probe(self):
+    def _probe(self, full=False):
         """Read promotion and outcome back from the server (events lost in a stream gap).
 
-        The stored messages say whether the prompt was delivered and whether its execution ended (idle
-        record). A delivered prompt whose session has not been active on two probes in a row, with no idle
-        record, ended without a recorded outcome (as `opencode run` reports it)."""
-        stored = self._stored_after_prompt()
-        if stored is None:
-            return False
-        found, messages = stored
+        Cheap by default: only the newest page of stored messages, newest first, up to the first idle record
+        (an execution ended) or this turn's prompt (delivered, still running). `full` reads the whole range
+        after the prompt (after a reconnect). A delivered prompt whose session is not running on QUIET_PROBES
+        probes over at least QUIET_WINDOW seconds, with no idle record, ended without a recorded outcome."""
+        found, idle = None, []
+        if full:
+            stored = self._stored_after_prompt()
+            if stored is not None:
+                found = stored[0]
+                idle = [item for item in stored[1] if isinstance(item, dict) and item.get("type") == "idle"]
+        elif self.inbox_id:
+            try:
+                page = self._call("GET", "/api/session/%s/message" % urllib.parse.quote(self.session_id),
+                                  query={"limit": 20, "order": "desc"})
+            except (ServerError, ServerUnavailable):
+                page = None
+            if page is not None:
+                found = False
+                for message in page.get("data") or []:
+                    if not isinstance(message, dict):
+                        continue
+                    if message.get("id") == self.inbox_id:
+                        found = True
+                        break
+                    if message.get("type") == "idle" and not idle:
+                        idle.append(message)
+                if idle and not found:
+                    # An idle record newer than the newest page's start: our prompt is older than the page
+                    # only if it was delivered earlier, which the event or an earlier probe already told us.
+                    found = self.promoted
         if found:
             self.promoted = True
-        idle = [item for item in messages if isinstance(item, dict) and item.get("type") == "idle"]
-        if found and idle:
-            if not self.outcomes:
-                self.outcomes.extend({"outcome": item.get("outcome"), "error": item.get("error")} for item in idle)
-            return True
+            if idle:
+                if not self.outcomes:
+                    self.outcomes.extend({"outcome": item.get("outcome"), "error": item.get("error")} for item in idle)
+                return True
         if not self.promoted or self.outcomes or self.failure is not None:
             return False
         try:
             active = self._call("GET", "/api/session/active").get("data") or {}
         except (ServerError, ServerUnavailable):
             return False
-        if active.get(self.session_id) is not None:
-            self.quiet_probes = 0
+        if self._running(active.get(self.session_id)):
+            self.quiet_probes, self.quiet_since = 0, None
             return False
+        now = time.monotonic()
+        self.quiet_since = self.quiet_since or now
         self.quiet_probes += 1
-        if self.quiet_probes < 2:
+        if self.quiet_probes < self.QUIET_PROBES or now - self.quiet_since < self.QUIET_WINDOW:
             return False
+        self.unknown_outcome = True
         self.outcomes.append({"outcome": "unknown",
                               "error": {"type": "unknown", "message": "Session ended without a recorded outcome"}})
         return True
+
+    def _drop_unknown(self):
+        if self.unknown_outcome:
+            self.outcomes = [item for item in self.outcomes if item.get("outcome") != "unknown"]
+            self.unknown_outcome = False
+            self.quiet_probes, self.quiet_since = 0, None
 
     def _settled(self):
         """Exit code once the prompt and every background job it started have finished, else None.
@@ -729,13 +903,24 @@ class ServerTurn:
                 self._call("POST", "/api/experimental/session/%s/wait" % urllib.parse.quote(self.session_id),
                            timeout=self.poll * 5)
             except ServerUnavailable:
+                self.check_error = True
                 return None
             except ServerError as error:
                 if error.status not in (404, 405, 501):
+                    self.check_error = True
                     return None
-            listed = self._list("/api/experimental/job", {"sessionID": self.session_id, "descendants": "true",
-                                                          "status": "running"})
-            if listed is None:
+            try:
+                listed = self._call("GET", "/api/experimental/job",
+                                    query={"sessionID": self.session_id, "descendants": "true",
+                                           "status": "running"}).get("data")
+                listed = listed if isinstance(listed, list) else []
+            except ServerError as error:
+                if error.status not in (404, 405, 501):
+                    self.check_error = True
+                    return None
+                listed = []  # WHY: no job API on this server; the inbox and active checks below still apply
+            except ServerUnavailable:
+                self.check_error = True
                 return None
             jobs = [job for job in listed
                     if isinstance(job, dict) and float((job.get("time") or {}).get("started") or 0) >= self.admitted]
@@ -748,19 +933,32 @@ class ServerTurn:
                 return None
             for session in list(self.job_sessions):
                 pending = self._list("/api/session/%s/inbox" % urllib.parse.quote(str(session)))
-                if pending is None or pending:
+                if pending is None:
+                    self.check_error = True
+                    return None
+                if pending:
                     return None
             try:
                 active = self._call("GET", "/api/session/active").get("data") or {}
             except (ServerError, ServerUnavailable):
+                self.check_error = True
                 return None
             # WHY: only sessions this turn already knows (its own, subagent children from the job list);
             # resolving every active session of a shared server costs one request per foreign session.
             known = self.job_sessions | {key for key, mine in self.ancestry.items() if mine}
-            if any(state is not None and key in known for key, state in active.items()):
+            # WHY: our own session listed running after its outcome counts only when a new execution started
+            # (subagent result, queued input); otherwise it is a stale listing. Descendants always count.
+            if self._running(active.get(self.session_id)):
+                if self.rerun or self.unknown_outcome:
+                    self._drop_unknown()  # the quiet window was a misread: the session runs after all
+                    return None
+                if time.monotonic() - self.outcome_at < self.STALE_GRACE:
+                    return None  # a re-run's execution.started may still be on its way
+            if any(self._running(state) and key in known and key != self.session_id for key, state in active.items()):
                 return None
         stored = self._stored_after_prompt()
         if stored is None:
+            self.check_error = True
             return None
         found, messages = stored
         if found:
