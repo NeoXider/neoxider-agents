@@ -18,6 +18,7 @@ COMMANDS = {
     "peek": "NAME [-n N] [-f] [--raw]", "watch": "NAME [-n N] [--raw] (follow activity with status)", "log": "[NAME] [-f] [-n N] [-l]",
     "last": "[NAME]", "result": "[NAME] [--json]",
     "transcript": "(NAME | --session PATH_OR_ID [-e claude|codex]) [-n N] [--role all|user|assistant] [--md|--json] [--max-chars N] [--out FILE]  (ordered prompts, follow-ups and answers; hand a session to another agent)",
+    "handoff": "SOURCE --to ENGINE[/MODEL[/EFFORT]] [-t NEW] [-C DIR] [-n 30] [--budget 24000] [--message TEXT] [--stop-source] [--dry-run] [--json] | --session PATH_OR_ID [-e claude|codex] --to ...  (budgeted continuation file + tracked run in destination engine; MODEL may contain slashes, e.g. --to opencode/openrouter/meta/muse-ember-1.1:free/max)",
     "sessions": "[QUERY] [-e neoxider|claude|codex|all] [--since 30d|all] [--project TEXT] [--role all|user|assistant] [--regex] [-n N] [--json]  (list recent sessions, or find where something was discussed)",
     "status": "[NAME|GLOB...] [--active] [--state S,S] [--since 2h] [--here] [--json] [--detail] [--strict]  (several names, a glob or a filter print one table)",
     "list": "[LIMIT]",
@@ -148,6 +149,12 @@ def parse(command, argv):
         switches.update(("--md", "--json"))
         operands.update({"-n": "count", "--role": "role", "--out": "out", "--max-chars": "max_chars",
                          "--session": "session", "-e": "engine", "--engine": "engine"})
+    if command == "handoff":
+        switches.update(("--stop-source", "--dry-run", "--json"))
+        operands.update({"--to": "to", "--session": "session", "--budget": "budget", "--message": "message",
+                         "-n": "count", "-e": "engine", "--engine": "engine", "-m": "model", "--model": "model",
+                         "-f": "effort", "--effort": "effort", "-t": "name", "--task": "name",
+                         "-C": "dir", "--dir": "dir"})
     if command == "swarm":
         operands.update({"--role": "role", "--verdict": "verdict", "--gate": "gate",
                          "--note": "note", "--override": "override", "--route": "route"})
@@ -544,6 +551,10 @@ def main(argv=None):
         if command == "sessions":
             from .sessions import command as sessions_command
             return sessions_command(opts, args)
+        if command == "handoff":
+            from .state import Store
+            from .handoff import command as handoff_command
+            return handoff_command(Store(), opts, args)
         from .state import Store
         store = Store()
         return dispatch(command, opts, args, store)

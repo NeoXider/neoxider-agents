@@ -211,22 +211,32 @@ class SwarmTests(unittest.TestCase):
         empty_plan = json.loads(self.cli("swarm", "plan", "Isolate release checks", "--json"))
         self.assertEqual(json.loads(self.cli("ultra", "plan", "Isolate release checks", "--json")), empty_plan)
         self.assertTrue(empty_plan["advisory"])
-        self.assertEqual(len(empty_plan["roles"]), 5)
+        self.assertEqual([item["role"] for item in empty_plan["roles"]],
+                         ["implementer", "reviewer", "verifier", "skeptic"])
+        self.assertEqual(empty_plan["estimate"]["source"], "measured_fallback")
+        self.assertEqual(empty_plan["estimate"]["tokens_per_worker"], swarm.FALLBACK_TOKENS_PER_WORKER)
+        self.assertEqual(empty_plan["estimate"]["ultra_run_input_tokens"], [114_000_000, 504_000_000])
         self.assertEqual(self.cli("ultra", "score", "--json"), self.cli("swarm", "score", "--json"))
-        self.assertIn("use record, score, map, or plan", self.cli("ultra", "run", "workflow.json", code=1))
+        self.assertIn("not implemented", self.cli("ultra", "run", "workflow.json", code=1))
+        self.assertIn("not implemented", self.cli("ultra", "run", "x", code=1))
+        self.assertIn("not implemented", self.cli("ultra", "status", "run-1", code=1))
+        self.assertIn("not implemented", self.cli("ultra", "plan", "SCRIPT.py", code=1))
         self.assertFalse(list(self.store.root.iterdir()))
 
         self.memory.append(row("memory", role="reviewer", engine="opencode", model="opencode/big-pickle", effort="",
                                note="Good for: finding regressions"), 5)
         before = {path.name: path.read_bytes() for path in self.store.root.iterdir()}
         payload = json.loads(self.cli("swarm", "plan", "Isolate release checks", "--json"))
-        planner, implementer, reviewer, verifier, skeptic = payload["roles"]
+        implementer, reviewer, verifier, skeptic = payload["roles"]
         self.assertEqual(implementer["count"], "N")
         self.assertEqual(reviewer["preferences"], choices)
         self.assertEqual(reviewer["route"]["model"], "opencode/big-pickle")
         self.assertEqual(reviewer["memory"]["good_for"], ["finding regressions"])
-        self.assertEqual([item["route"]["model"] for item in (planner, verifier, skeptic)], ["gpt-5.6-sol"] * 3)
+        self.assertEqual([item["route"]["model"] for item in (verifier, skeptic)], ["gpt-5.6-sol"] * 2)
         self.assertEqual(payload["estimate"]["kind"], "estimate")
+        self.assertEqual(payload["estimate"]["source"], "swarm_memory")
+        self.assertEqual(payload["estimate"]["samples"], 1)
+        self.assertEqual(payload["estimate"]["tokens_per_worker"], 100)
         plain = self.cli("swarm", "plan", "Isolate release checks", "--route", "kimi/kimi-code/k3")
         self.assertIn("implementer × N: kimi/kimi-code/k3/default [override]", plain)
         self.assertIn("15 minutes", plain)

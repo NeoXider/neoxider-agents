@@ -1,6 +1,9 @@
 # Ultra workflow specification (P1)
 
-Status: proposed · 2026-11-18
+Status: **NOT IMPLEMENTED** (proposed design, 2026-11-18) · The `ultra run|plan|status SCRIPT.py`
+commands below do not exist in the CLI; `ultra` is only an alias for `swarm`
+(score/map/plan/record). Manual ultra today = `swarm plan` + tracked `run`/`fan`
+(see `docs/modes/ultra.md`). Everything after this banner is the proposed design.
 
 Ultra runs a saved orchestration script over tracked neoxider CLI workers: Codex,
 Claude Code, OpenCode, Kimi Code and Gemini. The coordinator owns the plan,
