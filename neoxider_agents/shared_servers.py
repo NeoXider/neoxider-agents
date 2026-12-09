@@ -4,7 +4,7 @@ A shared server must outlive the owner that happened to start it and must surviv
 On Windows a forced stop kills the owner's process tree by walking parent pids, and an owner can sit in a
 KILL_ON_JOB_CLOSE job; a server started from it would die with it and take every other task's turn along.
 So shared servers are started only outside the owner's job (CREATE_BREAKAWAY_FROM_JOB; refused -> the caller
-falls back to its per-task path) and are recorded in a per-user registry that `kill_tree` skips when it walks
+falls back to its per-task path, unless AGENT_SHARED_SERVER_IN_JOB=1 accepts the enclosing job's lifetime) and are recorded in a per-user registry that `kill_tree` skips when it walks
 an owner's descendants. Stopping a server on purpose (`stop_server`) kills it as the root of the walk.
 """
 import json
@@ -86,8 +86,13 @@ def spawn_detached(argv, env, log_path=None, cwd=None, kind="server"):
             try:
                 process = subprocess.Popen(argv, creationflags=flags, **options)
             except PermissionError as error:
-                raise DetachRefused("this owner runs in a job that forbids breakaway; a %s started here would die "
-                                    "with it (%s)" % (kind, error)) from error
+                if os.environ.get("AGENT_SHARED_SERVER_IN_JOB") != "1":
+                    raise DetachRefused("this owner runs in a job that forbids breakaway; a %s started here would "
+                                        "die with that job (%s); set AGENT_SHARED_SERVER_IN_JOB=1 when the job is the "
+                                        "shell or IDE that launched the whole fleet" % (kind, error)) from error
+                # WHY opt-in: the server then lives as long as the enclosing job (the agent shell or IDE that
+                # launched the fleet). kill_tree still spares it when one owner is force-stopped.
+                process = subprocess.Popen(argv, creationflags=flags & ~0x01000000, **options)
         else:
             process = subprocess.Popen(argv, start_new_session=True, **options)
     finally:
