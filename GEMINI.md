@@ -40,11 +40,13 @@ $SK = './agent.ps1'
 & $SK run  -e kimi -t <name> -C <dir> "..."  # Kimi Code, Kimi K3 by default
 & $SK run  -e claude -t <name> -C <dir> "..." # -e: codex|claude|kimi|opencode|gemini|devin|junie|glm
 & $SK fan  -t <base> -C <dir> "p1" "p2" ...   # N parallel background tasks (<base>-01, -02, ...)
-& $SK send <name> "<message>"                 # interrupt and resume where supported (reply is an alias)
-& $SK send <name> --queue "<message>"         # deliver after the current turn
+& $SK send <name> "<message>"                 # live task: steer -> interrupt+resume -> queue (reply is an alias)
+& $SK send <name> --queue "<message>"         # force deliver after the current turn
 & $SK send <name> --prompt-file F             # options also work after the task name
-& $SK send <name> --now "<message>"           # interrupt the turn, then resume with the message + inbox
+& $SK send <name> --now "<message>"           # force interrupt+resume (--interrupt alias); errors if impossible
 & $SK send --flush <name> --now [--sequence N] # deliver pending messages or one by number
+& $SK clean --space [--free] [--older-than 30d] [--kinds K,...] [--json] # report sizes; --free deletes
+& $SK workspace tidy DIR [--dry-run]          # move legacy PROGRESS.*.md into .neoxider_agents/progress/
 & $SK stop <name>...                          # stop by name; --all-mine uses current ownership
 & $SK restart <name> ["<message>"]            # resume saved session; --fresh replays original prompt
 & $SK revive ['arb-*'] [--dry-run] [--json]  # resume settled error/stopped tasks in their saved session; --watch repeats
@@ -77,9 +79,11 @@ ID; engine/model/effort = flags, then `AGENT_ENGINE` / `AGENT_MODEL` / `AGENT_EF
 Choosing an explicit different engine skips configured model/effort. Detection prefers installed
 Claude, otherwise the first installed provider. Config lives at
 `%APPDATA%/neoxider-agents/config.json` or `~/.config/neoxider-agents/config.json`;
-`XDG_CONFIG_HOME` is respected and `AGENT_CONFIG` overrides the file. Keys: engine/model/effort.
-The wrapper writes no project files by default. `--progress` / `AGENT_PROGRESS=1` opts into
-`PROGRESS.<task>.md`; `--no-progress` is accepted silently. Output is one start line plus a final
+`XDG_CONFIG_HOME` is respected and `AGENT_CONFIG` overrides the file. Keys: engine/model/effort/
+auto_clean_days/max_running (`AGENT_AUTO_CLEAN_DAYS` / `AGENT_MAX_RUNNING` env override the last two).
+The wrapper writes only the self-ignoring `.neoxider_agents/` folder (`progress/`, `scratch/`,
+`handoff/`, `waves/`, `ledger/`; `.gitignore`=`*`). `--progress` / `AGENT_PROGRESS=1` opts into
+`progress/<task>.md`; `--no-progress` is accepted silently. Output is one start line plus a final
 block; `-v` / `--verbose` restores the stream. Raw logs are a bounded 2 MiB state-directory tail,
 removed by `clean` or after 24 h on the next CLI/GUI state read (`AGENT_LOG_MAX_BYTES`,
 `AGENT_LOG_TTL_HOURS`); TTL pruning is lazy, not a daemon. Default `fan` discards launcher
@@ -109,17 +113,21 @@ workspace; explicit stop/result/diff caches deltas. Dead-owner task/global locks
 lock errors name the holder PID. See [performance limits](docs/PERFORMANCE.md).
 
 **Control running workers.** Prefer `send`/`peek`/`stop`/`restart` over blind waiting.
-A running `send` saves the message atomically. With a saved session, an interruptible
-Python owner immediately schedules a follow-up. `--queue` waits for the current turn.
-A tracked `wait NAME` includes the drain. `reply` has identical behavior.
+A running `send` saves the message atomically, then in order: steer into the live turn
+(claude/glm, `steered (#N)`), interrupt+resume (codex/opencode/kimi/devin,
+`[agent.sh] resuming (#N)`), else queue for turn end (junie/gemini/no session id,
+`queued (#N) task=NAME delivers when the current turn ends`). A plain send never errors for
+engine reasons; `--interrupt`/`--now` forces interrupt (errors if impossible), `--queue` forces
+queue. `AGENT_NO_STEER=1` disables steering. Once enqueued + interrupt requested, send succeeds
+— the receipt is the truth. `send` to an orphaned task kills the orphan tree first; re-running
+a task name with undelivered inbox messages is refused.
+`wait NAME` is observe-only by default (never stops watched tasks; `--own` opts into ownership)
+and includes the drain. `reply` has identical behavior.
 Use `--queue` to let the current work finish. An interrupted tool can leave partial edits.
-The Python owner resumes
-with the pending inbox and any batch interrupted by this request. The CLI prints
-`resuming (#N)` after the owner schedules the follow-up, or returns an error identifying
-the saved message if confirmation times out. On a Python-owned task, queued `-m` and
+On a Python-owned task, queued `-m` and
 `-f` apply on delivery, including with `--now`. The latest explicit value for each
 option in inbox order wins. `stop` is idempotent and
-preserves session, retained results/activity, inbox and any opt-in `PROGRESS.<task>.md`, with state `⏹ stopped`.
+preserves session, retained results/activity, inbox and any opt-in `.neoxider_agents/progress/<task>.md`, with state `⏹ stopped`.
 `restart` defaults to checking `git status/diff` and continuing unfinished work;
 `--fresh` uses the stored original prompt/engine/model/effort/directory in a new session.
 Keep `AGENT_PARENT` consistent for ownership-based `stop --all-mine`/`wait`/`pending`;
@@ -128,8 +136,9 @@ Stop uses process-tree termination and cannot guarantee graceful native cancella
 `list`/`status` show last activity and queued count; `pending` flags stopped tasks and
 `N undelivered message(s)` if the wrapper died. Recover those with `send --flush NAME`
 or `restart NAME`. `clean` protects undelivered inboxes unless `--all`/`--purge` is explicit.
-An immediate send fails explicitly while a session ID is unavailable or on a busy
-non-interruptible Junie or Gemini turn. Use `--queue` explicitly for turn-boundary delivery. All commands accept `--help` without starting work, reject unknown flags,
+A plain immediate send to a live task never fails for engine reasons (no session id or a
+non-interruptible Junie/Gemini turn queues visibly instead); only explicit `--interrupt`/`--now`
+errors when interruption is impossible. All commands accept `--help` without starting work, reject unknown flags,
 and accept options before/after positionals; `--` ends option parsing. Failed send/reply
 preflight preserves the previous state/exit/answer and records `last_send_error`.
 

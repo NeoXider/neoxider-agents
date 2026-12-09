@@ -230,8 +230,9 @@ always wins.
 - **opencode** — works via `--auto`. Free-tier aliases resolve to real ids (`-m free`, `-m ox`, …); raw `provider/model` still passes through. `ollama` and `zai` are disabled in `~/.config/opencode/opencode.json` as of 2026-08-24 — Ollama's cloud DeepSeek 403s without a paid subscription, and the local one is 8B.
 - **gemini** — needs `GEMINI_API_KEY` (Google sign-in is geo-blocked for some accounts); unavailable until a key is set.
 
-**Token economy:** `--terse` (concise output) is on by default; per-task `PROGRESS.<task>.md` is
-opt-in with `--progress`. Add `--no-terse` for exploratory work. The
+**Token economy:** `--terse` (concise output) is on by default; per-task
+`.neoxider_agents/progress/<task>.md` is opt-in with `--progress` (the wrapper writes only that
+self-ignoring `.neoxider_agents/` folder). Add `--no-terse` for exploratory work. The
 biggest lever is still model/effort — drop to `spark`/`haiku`/`-f low` for easy work.
 
 ---
@@ -259,13 +260,18 @@ engine actually execute a shell command, which is the only way to catch an engin
 while every command it runs hangs.
 
 `send --queue` to a running task returns `queued (#N)`. Its wrapper resumes the same session with
-ordered inbox messages after the turn and drains again before completing. Keep one tracked
-`wait NAME` for completion: it includes those follow-up turns. `list`/`status` show queued
+ordered inbox messages after the turn and drains again before completing. A `wait NAME` for
+completion is observe-only (it never stops the watched tasks) and includes those follow-up turns. `list`/`status` show queued
 messages and last activity; `pending` also flags stopped tasks and undelivered inboxes.
 If the wrapper died, `send --flush NAME` or `restart NAME` recovers queued messages.
 
-`send NAME "…"` interrupts the current turn by default where supported and resumes the same
-session with your message and the queue. An interrupted tool can leave partial edits.
+`send NAME "…"` on a live task steers into the turn where supported (claude/glm:
+`steered (#N)`), else interrupts + resumes the same session (codex/opencode/kimi/devin:
+`[agent.sh] resuming (#N)`), else queues for turn end (junie/gemini:
+`queued (#N) task=NAME delivers when the current turn ends`). A plain send never errors for
+engine reasons; `--interrupt`/`--now` forces interrupt (errors if impossible), `--queue` forces
+queue. `wait` is observe-only by default — never stops watched tasks (`--own` to own). An
+interrupted tool can leave partial edits.
 `stop NAME...` is idempotent, retaining session/log/inbox/progress; process-tree termination
 cannot guarantee graceful native cancellation. `stop --all-mine` uses `AGENT_PARENT`, falling
 back to `AGENT_ORCHESTRATOR_ID`; missing ownership is refused. `restart NAME` defaults to an instruction to inspect
@@ -279,7 +285,7 @@ and Gemini and Junie deliver live follow-ups at the turn boundary. Full syntax i
 ## Ledger mode (single hard task, not a fan-out)
 
 `fan` is for splittable work. For ONE hard problem (tricky algorithm, multi-cycle bugfix — where a
-single-shot answer drowns in reasoning), use ledger mode instead: `.ledger/<task>/` with
+single-shot answer drowns in reasoning), use ledger mode instead: `.neoxider_agents/ledger/<task>/` with
 `task.md` (read-only) + `plan.md` + `tasks.json` + append-only `notes.md` + `solution.py`.
 You are the manager: brainstorm worker → up to 10 single-task fresh-context rounds → YOU run the
 public sample tests each round (`test: input/expected/got` into `notes.md`) → `verdict.md` or stop

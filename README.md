@@ -160,13 +160,19 @@ reviewer and verifier gates, and records the evidence. See [Swarm memory and rou
 | Working directory | Current directory | `-C DIR` |
 | Task name | Short prompt slug plus four random characters; collision checked | `-t NAME` |
 | Engine/model/effort | Flags, then `AGENT_ENGINE` / `AGENT_MODEL` / `AGENT_EFFORT`, then config; otherwise installed-engine detection | `config set engine codex`, `config set model MODEL`, `config set effort low` |
-| Project progress file | Off | `--progress` or `AGENT_PROGRESS=1`; `--no-progress` remains accepted |
+| Project progress file | Off | `--progress` or `AGENT_PROGRESS=1` → `.neoxider_agents/progress/<task>.md`; `--no-progress` remains accepted |
+| Auto-clean of settled bulky files | Off | `AGENT_AUTO_CLEAN_DAYS=N` or `config set auto_clean_days N` (0 = off) |
+| Max concurrently running tasks | Unlimited (0) | `AGENT_MAX_RUNNING=N` or `config set max_running N`; excess tasks wait as `state=queued` |
 | Terminal output | One start line and one final block; `ask` is answer only | `-v` / `--verbose` streams output; `--no-terse` changes prompt concision |
 | Raw provider logs | Ephemeral tail, at most 2 MiB per task, expires after 24 hours | `--log` / `AGENT_KEEP_LOGS=1` keeps full logs; `AGENT_LOG_MAX_BYTES` / `AGENT_LOG_TTL_HOURS` |
 | Desktop notifications | Off | `--notify` / `AGENT_NOTIFY=1`, best effort |
 
-The wrapper writes no project files by default. `--progress` asks the worker to maintain
-`PROGRESS.<task>.md` there; provider work can still change the files the task requests.
+The wrapper writes only the self-ignoring `.neoxider_agents/` folder in the working directory
+(its `.gitignore` contains `*`): `progress/<task>.md` (only with `--progress`, which asks the
+worker to maintain it), `scratch/<task>/` (terse runs), `handoff/`, `waves/<wave>/`,
+`ledger/<task>/`. `--no-terse`/`-v` runs get no workspace note and no scratch folder.
+`neoxider workspace tidy DIR [--dry-run]` moves legacy root `PROGRESS.*.md` files into
+`progress/`. Provider work can still change the files the task requests.
 All task state lives under `AGENT_CLI_LOGS` (default `~/.claude/agent-cli-logs`): `.meta`
 (state/session/ownership), `.answer` (final answer), `.activity.jsonl` (compact redacted digest),
 baseline/history/control sidecars, original prompt and `.inbox/` (durable messages). The `.log`
@@ -180,7 +186,8 @@ The provider's own native sessions remain in its normal provider directories.
 | State artifact (prefix = task name) | Purpose / retention |
 |---|---|
 | `.meta`, `.answer`, `.activity.jsonl` | Task state/session ID, clean final or partial answer, compact redacted activity; kept while listed |
-| `.baseline.json`, `.baseline.files/` | Start status/hashes and private text snapshots; at most 2 MiB text per file / 16 MiB per task |
+| `.baseline.json`, `.baseline.files/` | Start status/hashes; git repos reference `HEAD` + temp-index `write-tree` (zero blob copies), non-git dirs use a shared content-addressed blob store GC'd by mtime |
+| `.dialog.jsonl`, `.live.json` | Append-only dialog journal (survives raw-log trimming; the GUI chat reads it) and lock-free heartbeat sidecar (`last_activity`/partial tokens; `.meta` changes only on state transitions) |
 | `.changes.json`, `.history.jsonl` | Frozen final deltas and allowlisted redacted send/stop/restart metadata; history excludes prompts |
 | `.original.prompt`, `.prompt`, `.fan.prompt` | Original/resume/provider input, kept in state rather than provider argv |
 | `.inbox/` | Ordered queued messages, including in-flight messages preserved for recovery |
@@ -192,14 +199,15 @@ The provider's own native sessions remain in its normal provider directories.
 Baseline hashes cover binary/large files, with line counts unavailable beyond snapshot limits.
 The manifest ignores VCS/dependency/cache/build directories (`.git`, `.hg`, `.svn`,
 `node_modules`, `.venv`, `venv`, `__pycache__`, `.pytest_cache`, `.mypy_cache`, `.ruff_cache`,
-`.cache`, `dist`, `build`), `PROGRESS.*.md`, `.agent*` and the configured state subtree.
+`.cache`, `dist`, `build`), `PROGRESS.*.md`, `.neoxider_agents`, `.agent*` and the configured state subtree.
 Declared `--owns` scopes reported file paths. `clean --purge` also removes settled task state;
 undelivered inboxes are protected unless `--all` / `--purge` is explicit.
 
 Config lives in `%APPDATA%/neoxider-agents/config.json` on Windows or
 `$XDG_CONFIG_HOME/neoxider-agents/config.json` or `~/.config/neoxider-agents/config.json` on POSIX.
-`AGENT_CONFIG` selects a different config file. Config keys are `engine`, `model` and `effort`;
-an explicit different engine skips that config's model/effort. Without an engine setting,
+`AGENT_CONFIG` selects a different config file. Config keys are `engine`, `model`, `effort`,
+`auto_clean_days` and `max_running` (the last two also have `AGENT_AUTO_CLEAN_DAYS` /
+`AGENT_MAX_RUNNING` env overrides); an explicit different engine skips that config's model/effort. Without an engine setting,
 local detection prefers installed Claude and otherwise the first installed provider.
 Use `neoxider config list`,
 `neoxider config get engine`, and `neoxider config set engine codex`.
@@ -451,8 +459,8 @@ Both servers refuse to be careless about it:
   explicit `!! TIMEOUT …` line and the task ends as `error` exit 124.
 - **Durable checkpoints.** A markdown snapshot (`<name>.md`) after every step, plus the CLI's own
   resumable sessions: a task survives a reboot, and `agent.sh reply <name> "continue"` picks up
-  where it left off. Each task also keeps its own `PROGRESS.<task>.md` checklist in the working
-  directory only with `--progress` or `AGENT_PROGRESS=1`.
+  where it left off. Each task also keeps its own `.neoxider_agents/progress/<task>.md` checklist
+  only with `--progress` or `AGENT_PROGRESS=1`.
 - **`fan` — parallel batches in one call.** `agent.sh fan -t audit -C dir "p1" "p2" "p3"` launches
   each prompt as its own background task (`audit-01`, `audit-02`, …) and returns immediately.
 - **`doctor` — pre-flight before you fan out.** Which CLIs are installed, login state, and live
@@ -541,18 +549,29 @@ as the operating manual an AI agent reads before using this tool.
 ## Control a running agent
 
 ```text
-agent.sh send NAME [--now] [-C dir] (TEXT | --prompt-file F)
-agent.sh reply NAME [--now] [-C dir] (TEXT | --prompt-file F)
-agent.sh send --flush NAME
+agent.sh send NAME [--interrupt|--now|--queue|--if-running] [-C dir] (TEXT | --prompt-file F)
+agent.sh reply NAME [--interrupt|--now|--queue|--if-running] [-C dir] (TEXT | --prompt-file F)
+agent.sh send --flush NAME [--now [--sequence N]]
 agent.sh stop NAME... | --all-mine
 agent.sh restart NAME [TEXT | --prompt-file F] [--fresh]
 agent.sh peek NAME [-n N] [-f] [--raw]
+agent.sh wait NAME... [--timeout SECONDS] [--poll SECONDS] [--strict] [--own]
+agent.sh clean --space [--older-than 30d] [--kinds K,...] [--json] [--free]
 ```
 
-`send` writes messages atomically to `AGENT_CLI_LOGS/NAME.inbox/`. By default, an interruptible
-Python-owned task with a saved session starts its follow-up immediately. `send --queue` waits
-for the current turn to finish. Junie and Gemini deliver follow-ups at the turn boundary.
-A tracked `wait NAME` includes the drain. `reply` is an alias and accepts `--prompt-file F`.
+`send` writes messages atomically to `AGENT_CLI_LOGS/NAME.inbox/`. For a live task the default
+order is: **steer** into the running turn (claude, glm — prints `steered (#N)`), else
+**interrupt + resume** (codex, opencode, kimi, devin — prints `[agent.sh] resuming (#N)`),
+else **queue** for turn end (junie, gemini, or no session id yet — prints
+`queued (#N) task=NAME delivers when the current turn ends`). A plain send never errors because
+of the engine. Flags: `--interrupt` forces interrupt + resume (errors if impossible), `--now`
+is its alias, `--queue` forces turn-end delivery, `--if-running` queues only into a
+running/idle task (returns 3, sending nothing, when settled). `AGENT_NO_STEER=1` disables
+steering. `reply` is an alias and accepts `--prompt-file F`.
+
+Provider capabilities live in `providers/<engine>/provider.json` and are exposed by the GUI as
+`capabilities` (`gui.py: provider_capabilities()`): `supports_steer` (true: claude, glm),
+`supports_interrupt` (false: junie, gemini; default true), `supports_resume` (default true).
 
 Delivery is durable and at least once: a crash after provider execution but before inbox
 acknowledgement can replay the batch. Inspect partial edits before recovery. The drain is bounded
@@ -568,14 +587,18 @@ bash agent.sh restart fix-readme "Keep the existing edits and finish the tests"
 bash agent.sh wait fix-readme
 ```
 
-Explicit `--now` requires an interruptible Python owner with a saved session. The owner stops the current
+Explicit `--interrupt`/`--now` requires an interruptible Python owner with a saved session; it
+errors when that is impossible (a plain send queues instead). The owner stops the current
 process tree and resumes the same session with the pending inbox and any batch interrupted by
-this request. The CLI reports `resuming (#N)` after the owner schedules the follow-up. If
-confirmation times out, the CLI returns an error identifying the saved message. Queued
+this request. Once the message is durably enqueued and the interrupt requested, `send` reports
+success — the receipt is the source of truth, so a slow owner confirmation is not a failure.
+`send` to an `orphaned` task kills the orphan's provider tree first (never a second provider on
+the same session); re-running an existing task name while its inbox has undelivered messages is
+refused until they are delivered. Queued
 `-m MODEL` and `-f EFFORT` apply on delivery, with or without `--now`. The latest explicit
 value for each option in inbox order wins. An interruption can leave partial edits on disk.
 Plain `stop` preserves the session ID, inbox, log and
-any opt-in `PROGRESS.<task>.md`; repeated stops are harmless. Stop uses process-tree termination and cannot
+any opt-in `.neoxider_agents/progress/<task>.md`; repeated stops are harmless. Stop uses process-tree termination and cannot
 guarantee graceful native cancellation. `stop --all-mine` uses `AGENT_PARENT`, or
 `AGENT_ORCHESTRATOR_ID` when parent ownership is absent; it refuses if no ownership is available.
 Set ownership consistently when launching and controlling tasks. `restart` normally keeps the
@@ -589,7 +612,12 @@ markers, errors, retries and turn usage where the stream provides them. It defau
 `list` and `status` show the last activity and queued count. If a wrapper dies before delivery,
 they and `pending` report `N undelivered message(s)`; use `send --flush NAME` or `restart NAME` to
 recover them. `pending` also flags stopped tasks, and `wait` treats `stopped` as settled with
-exit 130 and `WAIT_DONE rc=130`. `clean` protects an undelivered inbox unless `--all` or `--purge` explicitly overrides it.
+exit 130 and `WAIT_DONE rc=130`. `wait` is observe-only by default and never stops watched
+tasks; `--own` registers the waiter so an owned wait interrupted by a tool timeout stops its
+tree (never use `--own` in team-lead loops). `clean` protects an undelivered inbox unless
+`--all` or `--purge` explicitly overrides it. `clean --space [--older-than 30d]
+[--kinds baselines,raw_logs,activity,leftovers,journals] [--json]` only reports sizes by kind;
+add `--free` to delete (never live tasks or undelivered inboxes; journals only when chosen).
 
 Gemini resumes by the full UUID stored from its headless stream. Resume preflight failures preserve the task's previous state, exit
 and answer and record `last_send_error` in meta. Options work before or after positionals;
@@ -686,7 +714,7 @@ interleaved calls `A1, B1, A2, B2, A3` continue A and B in their own sessions (c
 test, and verified live on `codex/6-luna`: two concurrent first turns, then each second turn was a
 `[reply]` on its own task with its own codex session id and recalled only its own codeword).
 
-API-вызовы отключают инструкции вести `PROGRESS.<task>.md` как при запуске, так и при
+API-вызовы отключают инструкции вести `.neoxider_agents/progress/<task>.md` как при запуске, так и при
 продолжении: текстовый endpoint не должен просить модель менять файлы. Служебные `.log`,
 `.meta` и `.md` самого wrapper сохраняются. Повторное использование сессии само по себе
 не доказывает попадание в кеш: это проверяется по данным провайдера, а `usage` этого API
@@ -700,9 +728,9 @@ API-вызовы отключают инструкции вести `PROGRESS.<t
 
 Any mismatch — edited/rolled-back history, a genuinely different conversation, the first call, or
 a previous session that ended `error`/`stalled` — falls back safely to a fresh run with the full
-history; it never resumes onto a session that might disagree with the caller. `claude`, `codex`,
-`kimi`, and `opencode` support continuation (`provider.json`'s `supports_resume`); `gemini` remains
-`false` and always takes the fresh-run path. opencode resumes the recorded session with `-s`
+history; it never resumes onto a session that might disagree with the caller. Continuation is
+the per-provider capability `supports_resume` (default true; see the capability table above).
+opencode resumes the recorded session with `-s`
 and preserves the selected model and effort via `-m` and `--variant`.
 Verified live: Claude's task log showed one `[run]`
 block followed by a `[reply]` block containing only the new tail, the task count stayed at 1
