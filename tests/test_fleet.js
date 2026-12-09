@@ -185,8 +185,8 @@ async function run(name, test) { await test(); console.log("PASS: " + name); }
     assert.equal(calls[0].url, "/api/task/send");
     assert.equal(calls[0].body.message, "--help");
     assert.equal(calls[0].body.terminal, false);
-    assert.equal(calls[0].body.now, true);
-    assert.deepEqual(Object.keys(calls[0].body).sort(), ["message", "message_id", "now", "task", "terminal"]);
+    assert.ok(!("now" in calls[0].body), "C3: Fleet sends without hardcoded now=true");
+    assert.deepEqual(Object.keys(calls[0].body).sort(), ["message", "message_id", "task", "terminal"]);
     assert.match(calls[0].body.message_id, /^[0-9a-f]{32}$/);
     assert.match(fields["fleet-control-status"].textContent, /fleet.launcher_pending/);
     await ctl.control("stop"); // Done task cannot be stopped from stale button state.

@@ -158,7 +158,11 @@ label.chk.disabled{opacity:.5;cursor:default}
 .task-paths dd{margin:0;overflow-wrap:anywhere}
 .chat-activity{margin:8px 0;padding:7px 10px;border:1px solid var(--line);border-radius:8px;font-size:12px;overflow-wrap:anywhere}
 .chat-activity h3{margin:0;font-size:12px}
+.chat-activity summary{cursor:pointer;color:var(--dim);font-weight:600}
 .chat-activity ul{margin:4px 0 0;padding-left:18px}
+.dlg-step,.dlg-seg{display:contents}
+.msg.user.optimistic.failed .bubble{border-color:var(--err);border-style:solid}
+.msg.user.optimistic.failed .who{color:var(--err)}
 #tabview-bridge.on{overflow:auto}
 .apiwrap{max-width:760px;margin:0 auto;padding:16px;width:100%}
 .apiwrap .subtitle{color:var(--dim);font-size:12px;margin:0 0 10px}

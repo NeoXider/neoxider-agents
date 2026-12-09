@@ -37,6 +37,8 @@ async function apiJson(u, options) {
     surfaceApiError(err);
     throw err;
   }
+  const etag = response.headers.get("etag") || "";
+  if (response.status === 304) return {unchanged: true, _etag: etag};
   const contentType = (response.headers.get("content-type") || "").toLowerCase();
   const text = await response.text();
   let data = null;
@@ -56,6 +58,7 @@ async function apiJson(u, options) {
     surfaceApiError(err);
     throw err;
   }
+  if (etag && !("_etag" in data)) data._etag = etag;
   return data;
 }
 async function jget(u, options) {

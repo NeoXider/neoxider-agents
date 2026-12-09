@@ -100,7 +100,8 @@ assert.ok(!html.includes("1 failed") && !html.includes("print(1)"), "tool output
 assert.ok(html.includes("One test fails; fixing.") && html.includes("sysnote") && html.includes("rate limit"));
 assert.ok(html.includes('class="msg user"') && html.includes("fix the tests"));
 
-// new calls join the same group across intervening assistant text and thinking
+// D4: a tool after intervening text/thinking starts its OWN collapsed card AFTER that text
+// (consecutive-only grouping); the first run keeps its group id/open state.
 context.__later = {...step, blocks: [...step.blocks, {type: "thinking", text: "Working"},
   {type: "tool", name: "write", arg: "result.txt", status: "running"}]};
 run(`$("#chat").listeners.toggle({target: {dataset: {toolGroup: "orch:0"}, isConnected: true, open: true}})`);
@@ -109,7 +110,9 @@ assert.match(html, /<details class="tool-group" data-tool-group="orch:0" open>/)
 assert.equal((html.match(/class="tool /g) || []).length, 4);
 assert.match(html, /tool-group-running/);
 assert.match(html, /tool-group-failed/);
-assert.ok(html.indexOf("result.txt") < html.indexOf("</details>"));
+assert.ok(html.indexOf("One test fails; fixing.") < html.indexOf("result.txt"), "text between tools stays in order, before the later tool");
+assert.ok(html.indexOf("</details>") < html.indexOf("result.txt"), "later tool is outside the first group");
+assert.ok(!/class="tool open/.test(html.slice(html.indexOf("result.txt") - 400)), "single later tool starts collapsed");
 run(`$("#chat").listeners.toggle({target: {dataset: {toolGroup: "orch:0"}, isConnected: true, open: false}})`);
 assert.match(run("renderStep(__task, __later, true)"), /<details class="tool-group" data-tool-group="orch:0">/);
 
@@ -269,7 +272,7 @@ assert.deepEqual(JSON.parse(JSON.stringify(run(`receiptSteps({receipt: null})`))
   assert.equal(url, "/api/task/send");
   assert.equal(sent.message, "ship it");
   assert.match(sent.message_id, /^[0-9a-f]{32}$/);
-  assert.equal(sent.now, true);
+  assert.ok(!("now" in sent), "C3: default send carries no hardcoded now (server picks steer/interrupt/queue)");
   assert.equal(sent.model, "opus");
   const outbox = run(`taskOutbox.get("orch")`);
   assert.equal(outbox.length, 1);
@@ -279,9 +282,14 @@ assert.deepEqual(JSON.parse(JSON.stringify(run(`receiptSteps({receipt: null})`))
     jget = async url => { globalThis.checkedUrl = url; return {unchanged: true}; };
     rememberDialog(__task, {...__payload, revision: "cached-revision", requestQuery: "/api/dialog?task=orch&limit=30"}, 30);`);
   const restoring = run("realLoadThread(__task)");
-  assert.match(elements["#chat"].innerHTML, /and the docs/);
+  // D8: snapshot is minimal (revision hint only, no dialog payload) -- shows loading,
+  // then revalidates with a limit fetch; the stored entry stays small.
+  assert.match(elements["#chat"].innerHTML, /chat\.loading/);
   assert.equal(elements["#replybar"].hidden, true);
+  assert.ok(snapshots.get("agentgui_dialog_v1").length < 1000, "minimal snapshot, no 512 KB payload");
+  assert.ok(!snapshots.get("agentgui_dialog_v1").includes("and the docs"), "dialog payload is not persisted");
   await restoring;
-  assert.match(run("checkedUrl"), /since=cached-revision/);
+  assert.match(run("checkedUrl"), /\/api\/dialog\?task=orch&limit=30/);
+  assert.ok(!run("checkedUrl").includes("cached-revision"), "records mode revalidates by limit/after, not legacy since");
   console.log("test_chat.js: ok");
 })().catch(err => { console.error(err); process.exit(1); });

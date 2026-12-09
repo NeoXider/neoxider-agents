@@ -73,39 +73,26 @@ class ToGitBashPathTests(unittest.TestCase):
 
 
 class EffStateTests(unittest.TestCase):
-    """The GUI uses task liveness and the launcher's recorded watchdog setting."""
+    """GUI state comes from core lifecycle.effective() (B3); pid_alive stays a probe helper."""
 
-    def setUp(self):
-        # default: no pid recorded -> liveness unknown, i.e. the historical mtime-only behaviour
-        self._orig_pid_alive = gui.pid_alive
+    def _eff(self, meta, alive):
+        with mock.patch("neoxider_agents.lifecycle.owner_alive", return_value=alive):
+            return gui.eff_state("some-task", meta)
 
-    def tearDown(self):
-        gui.pid_alive = self._orig_pid_alive
+    def test_running_with_stale_activity_and_dead_owner_is_stalled(self):
+        meta = {"state": "running", "activity_epoch": str(gui.time.time() - gui.STALE_SEC - 1)}
+        self.assertEqual(self._eff(meta, False), "stalled")
 
-    def test_running_with_stale_mtime_and_unknown_pid_becomes_stalled(self):
-        nowt = 1_000_000.0
-        log_mtime = nowt - (gui.STALE_SEC + 1)  # older than STALE_SEC, liveness unknown -> stalled
-        meta = {"state": "running"}
-        self.assertEqual(gui.eff_state(meta, log_mtime, nowt), "stalled")
+    def test_running_with_dead_owner_and_core_version_reconciles_to_stopped(self):
+        self.assertEqual(self._eff({"state": "running", "core_version": "2"}, False), "stopped")
 
-    def test_running_with_dead_pid_is_stalled_even_with_a_fresh_log(self):
-        gui.pid_alive = lambda meta: False
-        nowt = 1_000_000.0
-        self.assertEqual(gui.eff_state({"state": "running"}, nowt - 1, nowt), "stalled")
+    def test_running_with_live_owner_and_silent_log_is_idle(self):
+        meta = {"state": "running", "activity_epoch": str(gui.time.time() - gui.STALE_SEC - 1)}
+        self.assertEqual(self._eff(meta, True), "idle")
 
-    def test_running_with_live_pid_and_silent_log_is_idle_not_stalled(self):
-        gui.pid_alive = lambda meta: True
-        nowt = 1_000_000.0
-        log_mtime = nowt - (gui.STALE_SEC + 1)
-        for silence_sec, expected in (("", "running"), ("0", "running"), ("600", "idle")):
-            with self.subTest(silence_sec=silence_sec):
-                meta = {"state": "running", "silence_sec": silence_sec}
-                self.assertEqual(gui.eff_state(meta, log_mtime, nowt), expected)
-
-    def test_running_with_live_pid_and_fresh_log_is_running(self):
-        gui.pid_alive = lambda meta: True
-        nowt = 1_000_000.0
-        self.assertEqual(gui.eff_state({"state": "running"}, nowt - 3, nowt), "running")
+    def test_running_with_live_owner_and_fresh_log_is_running(self):
+        meta = {"state": "running", "activity_epoch": str(gui.time.time() - 3)}
+        self.assertEqual(self._eff(meta, True), "running")
 
     def test_idle_counts_as_live(self):
         self.assertIn("idle", gui.LIVE_STATES)
@@ -117,8 +104,6 @@ class EffStateTests(unittest.TestCase):
         self.assertIsNone(gui.pid_alive({"winpid": "not-a-number", "pid": "also-not"}))
 
     def test_pid_alive_says_this_very_process_is_alive(self):
-        # os.getpid() is a Windows pid on Windows and a unix pid elsewhere -- which is exactly
-        # what agent.sh records in winpid=/pid= respectively.
         meta = {"winpid": str(os.getpid())} if os.name == "nt" else {"pid": str(os.getpid())}
         self.assertTrue(gui.pid_alive(meta))
 
@@ -126,29 +111,13 @@ class EffStateTests(unittest.TestCase):
         meta = {"winpid": "4294967294"} if os.name == "nt" else {"pid": "4194303"}
         self.assertIs(gui.pid_alive(meta), False)
 
-    def test_running_with_fresh_mtime_stays_running(self):
-        nowt = 1_000_000.0
-        log_mtime = nowt - 5  # well within STALE_SEC
-        meta = {"state": "running"}
-        self.assertEqual(gui.eff_state(meta, log_mtime, nowt), "running")
-
-    def test_running_with_no_log_mtime_stays_running(self):
-        # log_mtime falsy (0/None) -> the "stale" branch's `log_mtime and ...` short-circuits.
-        nowt = 1_000_000.0
-        meta = {"state": "running"}
-        self.assertEqual(gui.eff_state(meta, 0, nowt), "running")
-
     def test_other_states_pass_through_unchanged(self):
-        nowt = 1_000_000.0
-        for st in ("done", "waiting", "error", "stalled", "?"):
+        for st in ("done", "waiting", "error", "stalled", "?", "limited", "silent"):
             with self.subTest(state=st):
-                meta = {"state": st}
-                # even with a very stale mtime, non-"running" states are untouched
-                self.assertEqual(gui.eff_state(meta, nowt - 999999, nowt), st)
+                self.assertEqual(self._eff({"state": st}, False), st)
 
-    def test_missing_state_key_defaults_to_question_mark(self):
-        nowt = 1_000_000.0
-        self.assertEqual(gui.eff_state({}, nowt, nowt), "?")
+    def test_missing_state_key_defaults_to_stalled_in_core(self):
+        self.assertEqual(self._eff({}, False), "stalled")
 
 
 class ActivityEmojiTests(unittest.TestCase):
@@ -313,6 +282,12 @@ class ServeStaticTraversalGuardTests(unittest.TestCase):
     def test_missing_file_within_root_is_404(self):
         fake_self, calls = self._make_fake_handler()
         gui.H._serve_static(fake_self, self.scratch, "does-not-exist.css")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["code"], 404)
+
+    def test_windows_drive_path_is_404_not_500(self):
+        fake_self, calls = self._make_fake_handler()
+        gui.H._serve_static(fake_self, self.scratch, "D:/x")
         self.assertEqual(len(calls), 1)
         self.assertEqual(calls[0]["code"], 404)
 
@@ -669,7 +644,7 @@ class DialogPayloadTests(unittest.TestCase):
         class FakeHandler:
             path = "/api/dialog?task=t4"
             client_address = ("127.0.0.1", 4242)
-            headers = {}
+            headers = {"Host": "127.0.0.1:8765"}
             _reject_unauthorized = gui.H._reject_unauthorized
 
             def _send(self, code, body, ctype="application/json"):
@@ -680,7 +655,10 @@ class DialogPayloadTests(unittest.TestCase):
         self.assertEqual(sent["code"], 200)
         data = json.loads(sent["body"])
         self.assertEqual(data["name"], "t4")
-        self.assertEqual(data["steps"][0]["prompt"], "fix the tests")
+        self.assertEqual(data["records"][0]["kind"], "user")
+        self.assertEqual(data["records"][0]["text"], "fix the tests")
+        self.assertIn("Done, all green.", data["records"][-1]["text"])
+        self.assertIn("supports_interrupt", data["capabilities"])
 
     def test_endpoint_requires_task_param(self):
         sent = {}
@@ -688,7 +666,7 @@ class DialogPayloadTests(unittest.TestCase):
         class FakeHandler:
             path = "/api/dialog"
             client_address = ("127.0.0.1", 4242)
-            headers = {}
+            headers = {"Host": "127.0.0.1:8765"}
             _reject_unauthorized = gui.H._reject_unauthorized
 
             def _send(self, code, body, ctype="application/json"):
@@ -1725,7 +1703,7 @@ class ApiTestRouteRemovedTests(unittest.TestCase):
         class Fake:
             path = "/api/test-api"
             client_address = ("127.0.0.1", 4242)
-            headers = {}
+            headers = {"Host": "127.0.0.1:8765"}
             _reject_unauthorized = gui.H._reject_unauthorized
 
             def _send(self, code, body_, ctype="application/json"):
@@ -1823,6 +1801,14 @@ class TaskControlRouteTests(unittest.TestCase):
             self.assertFalse(terminal)
             self.assertEqual(self.transported[-1], b"--help")
 
+    def test_send_without_now_passes_neither_flag(self):
+        code, result = self._post("/api/task/send", {"task": "task-1", "message": "go"})
+        self.assertEqual(code, 200)
+        args, _terminal = self.spawned[-1]
+        self.assertNotIn("--now", args)
+        self.assertNotIn("--queue", args)
+        self.assertEqual(args[:3], ["send", "task-1", "--message-id"])
+
     def test_stop_uses_wrapper_and_waits_for_its_result(self):
         code, result = self._post("/api/task/stop", {"task": "task-1"})
         self.assertEqual(code, 200)
@@ -1831,6 +1817,7 @@ class TaskControlRouteTests(unittest.TestCase):
         args, kw = self.stopped[0]
         self.assertEqual(args, [gui.BASH, gui.SK, "stop", "task-1"])
         self.assertTrue(kw["capture_output"])
+        self.assertGreaterEqual(kw.get("timeout", 0), 90)  # not killed at 30s mid-recording (B8)
         self.assertEqual(self.spawned, [])
 
     def test_stop_failure_and_launch_failure_are_reported(self):
@@ -1940,7 +1927,9 @@ class RetainedTaskTests(unittest.TestCase):
         self.assertEqual(gui.list_tasks()[0]["title"], "Проверь код и тесты")
 
     def test_retained_activity_is_the_liveness_clock(self):
-        gui.pid_alive = lambda _meta: True
+        _owner_patch = mock.patch("neoxider_agents.lifecycle.owner_alive", return_value=True)
+        _owner_patch.start()
+        self.addCleanup(_owner_patch.stop)
         epoch = gui.time.time() - gui.STALE_SEC - 10
         self.write(".meta", "state=running\nsilence_sec=600\nactivity_epoch=%s\n" % epoch)
         self.assertEqual(gui.task_state("retained")[0], "idle")
@@ -1953,7 +1942,9 @@ class RetainedTaskTests(unittest.TestCase):
                                         "pid_start": "stale identity"}))
 
     def test_recorded_live_activity_and_partial_reply_survive_missing_log(self):
-        gui.pid_alive = lambda _meta: True
+        _owner_patch = mock.patch("neoxider_agents.lifecycle.owner_alive", return_value=True)
+        _owner_patch.start()
+        self.addCleanup(_owner_patch.stop)
         self.write(".meta", "state=running\nengine=opencode\ndir=%s\nactivity_epoch=%s\n"
                    "last_activity=command Reading sources\npartial_result=Working through the sources\n"
                    % (self.scratch, gui.time.time()))
@@ -2054,7 +2045,8 @@ class RetainedGuiDefectProofTests(unittest.TestCase):
              "test_retained_answer_obeys_default_payload_cap"),
             ("title", '\n    path = safe_task_path(name, ".original.prompt")', '\n    path = None',
              "test_prompt_title_survives_pruned_and_rotated_logs"),
-            ("activity", 'epoch = float(meta.get("activity_epoch") or 0)', 'epoch = 0',
+            ("activity", 'return effective(_state_store(), name, meta)',
+             'return effective(_state_store(), name, meta) if meta.get("state") != "running" else "running"',
              "test_retained_activity_is_the_liveness_clock"),
             ("digest", 'if kind in known:', 'if False and kind in known:',
              "test_digest_activity_emoji_survives_pruned_raw_log"),
@@ -2154,6 +2146,15 @@ class GuiSecurityRegressionTests(unittest.TestCase):
             "127.0.0.1", dict(good, **{"Sec-Fetch-Site": "cross-site"})))
         self.assertFalse(gui.tokenless_post_is_same_origin(
             "127.0.0.1", {"Host": "evil.example", "Content-Type": "application/json"}))
+        # DNS-rebinding shapes: a 127. prefix alone is not a loopback IP (QA r3)
+        for host in ("127.evil.com:8765", "127.0.0.1.evil.com:8765", "127.999.0.1:8765"):
+            with self.subTest(host=host):
+                self.assertFalse(gui.loopback_host_allowed({"Host": host}))
+                self.assertFalse(gui.tokenless_post_is_same_origin(
+                    "127.0.0.1", {"Host": host, "Content-Type": "application/json"}))
+        for host in ("127.0.0.1:8765", "[::1]:8765", "localhost:8765"):
+            with self.subTest(host=host):
+                self.assertTrue(gui.loopback_host_allowed({"Host": host}))
 
     def test_task_names_never_escape_logdir_or_become_options(self):
         for bad in ("../victim", r"..\victim", r"C:\victim", r"\\server\share",
@@ -2618,6 +2619,143 @@ class SpawnLineageEnvTests(unittest.TestCase):
         os.environ["AGENT_PARENT"] = "my-orchestrator"
         gui.spawn(["list"])
         self.assertEqual(self.calls[-1][1]["env"]["AGENT_PARENT"], "my-orchestrator")
+
+
+class DialogRecordsTests(unittest.TestCase):
+    """C2 /api/dialog records payload: journal path, fallback path, paging, revision."""
+
+    def setUp(self):
+        self.scratch = tempfile.mkdtemp(prefix="gui-dialog-records-")
+        self._orig = gui.LOGDIR
+        gui.LOGDIR = self.scratch
+        gui._DIALOG_CACHE.clear()
+        gui._RECEIPT_CACHE.clear()
+        gui._TASK_LIST_CACHE = (None, {})
+
+    def tearDown(self):
+        gui.LOGDIR = self._orig
+        gui._DIALOG_CACHE.clear()
+        gui._RECEIPT_CACHE.clear()
+        gui._TASK_LIST_CACHE = (None, {})
+        shutil.rmtree(self.scratch, ignore_errors=True)
+
+    def _write(self, name, suffix, text):
+        with open(os.path.join(self.scratch, name + suffix), "w", encoding="utf-8") as f:
+            f.write(text)
+
+    def _journal_task(self, name="jtask", state="done"):
+        self._write(name, ".meta", "engine=codex\nstate=%s\n" % state)
+        records = [
+            {"seq": 1, "at": 1.0, "turn": 0, "kind": "user", "text": "hello", "source": "run"},
+            {"seq": 2, "at": 2.0, "turn": 0, "kind": "tool", "id": "t2", "name": "read",
+             "arg": "a.py", "status": "running", "exit": None, "duration": None, "update": False},
+            {"seq": 3, "at": 3.0, "turn": 0, "kind": "tool", "id": "t2", "name": "read",
+             "arg": "a.py", "status": "ok", "exit": 0, "duration": 1.2, "update": True},
+            {"seq": 4, "at": 4.0, "turn": 0, "kind": "assistant", "text": "done", "final": True},
+            {"seq": 5, "at": 5.0, "turn": 0, "kind": "turn_end", "state": "done", "exit": 0, "reason": ""},
+        ]
+        self._write(name, ".dialog.jsonl", "".join(json.dumps(r) + "\n" for r in records))
+        return records
+
+    def test_journal_passthrough_after_before_and_default_tail(self):
+        records = self._journal_task()
+        page = gui.dialog_records_payload("jtask")
+        self.assertEqual(page["records"], records)
+        self.assertEqual((page["last_seq"], page["first_seq"], page["has_more_before"]), (5, 1, False))
+        newer = gui.dialog_records_payload("jtask", after=3)
+        self.assertEqual([r["seq"] for r in newer["records"]], [4, 5])
+        older = gui.dialog_records_payload("jtask", before=5, limit=2)
+        self.assertEqual([r["seq"] for r in older["records"]], [3, 4])
+        self.assertEqual((older["first_seq"], older["has_more_before"]), (3, True))
+        tail = gui.dialog_records_payload("jtask", limit=2)
+        self.assertEqual([r["seq"] for r in tail["records"]], [4, 5])
+        self.assertTrue(tail["has_more_before"])
+        # tool update record stays an update addressed by the same id
+        self.assertTrue(page["records"][2]["update"])
+        self.assertEqual(page["records"][1]["id"], page["records"][2]["id"])
+        # legacy-parity fields computed as in dialog_payload
+        self.assertEqual(page["outcome"], {"state": "done", "exit": "", "reason": ""})
+        self.assertEqual((page["engine"], page["model"], page["parent"]), ("codex", "?", ""))
+        self.assertIn("workdir", page["paths"])
+        self.assertEqual(page["activity"], [])
+        self.assertGreater(page["now"], 0)
+        # has_more_after: truncated after-page true, drained page false
+        truncated = gui.dialog_records_payload("jtask", after=1, limit=2)
+        self.assertEqual([r["seq"] for r in truncated["records"]], [2, 3])
+        self.assertTrue(truncated["has_more_after"])
+        drained = gui.dialog_records_payload("jtask", after=3)
+        self.assertEqual([r["seq"] for r in drained["records"]], [4, 5])
+        self.assertFalse(drained["has_more_after"])
+
+    def test_revision_ignores_heartbeat_but_tracks_append_state_pending(self):
+        self._journal_task(state="running")
+        first = gui.dialog_records_payload("jtask")
+        self._write("jtask", ".meta",
+                    "engine=codex\nstate=running\nactivity_epoch=9999999999\n"
+                    "last_activity=command x\npartial_result=frag\ntokens=12345\n")
+        same = gui.dialog_records_payload("jtask")
+        self.assertEqual(same["revision"], first["revision"])  # heartbeat excluded even with parity fields present
+        self.assertIn("outcome", same)
+        self.assertIn("paths", same)
+        self.assertIn("activity", same)
+        self.assertNotEqual(same["activity"], [])  # heartbeat activity is reported, just not revision-feeding
+        with open(os.path.join(self.scratch, "jtask.dialog.jsonl"), "a", encoding="utf-8") as f:
+            f.write(json.dumps({"seq": 6, "at": 6.0, "turn": 1, "kind": "assistant",
+                                "text": "more", "final": True}) + "\n")
+        appended = gui.dialog_records_payload("jtask")
+        self.assertNotEqual(appended["revision"], first["revision"])
+        self._write("jtask", ".meta", "engine=codex\nstate=done\n")
+        self.assertNotEqual(gui.dialog_records_payload("jtask")["revision"], appended["revision"])
+        before_pending = gui.dialog_records_payload("jtask")["revision"]
+        os.makedirs(os.path.join(self.scratch, "jtask.inbox"))
+        with open(os.path.join(self.scratch, "jtask.inbox", "9.msg"), "w", encoding="utf-8") as f:
+            f.write("queued follow")
+        self.assertNotEqual(gui.dialog_records_payload("jtask")["revision"], before_pending)
+
+    def test_pending_excludes_sequence_already_a_user_record(self):
+        self._write("ptask", ".meta", "engine=junie\nstate=done\n")
+        self._write("ptask", ".dialog.jsonl",
+                    json.dumps({"seq": 1, "at": 1.0, "turn": 1, "kind": "user",
+                                "text": "already delivered", "source": "send", "sequence": 7}) + "\n")
+        os.makedirs(os.path.join(self.scratch, "ptask.inbox"))
+        for seq in (7, 8):
+            with open(os.path.join(self.scratch, "ptask.inbox", "%d.msg" % seq), "w", encoding="utf-8") as f:
+                f.write("msg %d" % seq)
+        page = gui.dialog_records_payload("ptask")
+        self.assertEqual([p["sequence"] for p in page["pending"]], [8])
+        self.assertEqual(page["capabilities"], {"supports_interrupt": False,
+                                                "supports_steer": False, "supports_resume": True})
+
+    def test_old_task_without_journal_falls_back_to_raw_log(self):
+        from neoxider_agents.lifecycle import TERSE
+        suffix = TERSE
+        log = ("\n========== [run] 2026-08-12 10:00:00 | engine=codex ==========\n"
+               "> PROMPT:\nfix it" + suffix + "\n---------- output ----------\n"
+               + json.dumps({"type": "tool_use", "part": {"tool": "read",
+                            "state": {"status": "completed", "input": {"file_path": "a.py"},
+                                      "output": "file contents"}}}) + "\n"
+               "---------- output ----------\nAll fixed.\n")
+        self._write("oldtask", ".log", log)
+        self._write("oldtask", ".meta", "engine=codex\nstate=done\n")
+        page = gui.dialog_records_payload("oldtask")
+        kinds = [r["kind"] for r in page["records"]]
+        self.assertEqual(kinds[0], "user")
+        self.assertEqual(page["records"][0]["text"], "fix it")
+        self.assertNotIn("[Style]", json.dumps(page["records"]))
+        tool = next(r for r in page["records"] if r["kind"] == "tool")
+        self.assertEqual(tool["id"], "t%d" % tool["seq"])  # synthesized per C1 t<seq> (no provider id kept here)
+        self.assertEqual(tool.get("result"), "file contents")  # fallback keeps output for the records consumer
+        self.assertEqual(page["records"][-1]["text"].strip(), "All fixed.")
+
+
+class CapabilitiesTests(unittest.TestCase):
+    def test_descriptor_defaults(self):
+        self.assertEqual(gui.provider_capabilities("junie"),
+                         {"supports_interrupt": False, "supports_steer": False, "supports_resume": True})
+        self.assertEqual(gui.provider_capabilities("codex"),
+                         {"supports_interrupt": True, "supports_steer": False, "supports_resume": True})
+        self.assertEqual(gui.provider_capabilities("no-such"),
+                         {"supports_interrupt": True, "supports_steer": False, "supports_resume": True})
 
 
 if __name__ == "__main__":

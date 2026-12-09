@@ -90,19 +90,23 @@ class FleetHTTPTests(unittest.TestCase):
         self.assertEqual(one["delta"]["paths"], ["src/a.py"])
         self.assertFalse(one["controls"]["stop"])
         self.assertTrue(one["controls"]["resume"])
+        self.assertEqual(one["capabilities"], {"supports_interrupt": True,
+                                               "supports_steer": False, "supports_resume": True})
         self.assertIn("script-src 'self'", headers["Content-Security-Policy"])
         query = urlencode(dict(parent="/root/fleet", group="C:/fixture"))
         self.assertEqual([task["name"] for task in self.request("GET", "/api/fleet?" + query)[1]["tasks"]], ["one"])
 
-    def test_quiet_fleet_tasks_use_per_task_silence_watchdog_setting(self):
+    def test_quiet_fleet_tasks_use_core_effective_state(self):
+        # B3: GUI delegates to lifecycle.effective(); a live owner silent past
+        # AGENT_STALE_SEC is idle regardless of the per-task silence_sec legacy field.
         quiet_since = time.time() - gui.STALE_SEC - 1
         self.store.update("watchdog-off", state="running", activity_epoch=quiet_since, silence_sec=0)
         self.store.update("watchdog-on", state="running", activity_epoch=quiet_since, silence_sec=600)
-        with patch.object(gui, "pid_alive", return_value=True):
+        with patch("neoxider_agents.lifecycle.owner_alive", return_value=True):
             code, data, _, _ = self.request("GET", "/api/fleet")
         self.assertEqual(code, 200)
         states = {row["name"]: row["state"] for row in data["tasks"]}
-        self.assertEqual(states["watchdog-off"], "running")
+        self.assertEqual(states["watchdog-off"], "idle")
         self.assertEqual(states["watchdog-on"], "idle")
         self.assertEqual(data["summary"]["active"], 2)
 
@@ -202,17 +206,17 @@ class FleetHTTPTests(unittest.TestCase):
     def test_receipts_show_uuid_and_separate_acceptance_delivery_explicit_ack(self):
         receipt = self.store.enqueue_receipt("one", "Message says acknowledged but is not evidence")
         identifier = receipt["id"]
-        view = gui.fleet_payload()["tasks"][0]["receipts"]
+        view = [t for t in gui.fleet_payload()["tasks"] if t["name"] == "one"][0]["receipts"]
         self.assertEqual(view["status"], "ok")
         self.assertEqual(view["items"][0]["id"], identifier)
         self.assertEqual(view["counts"], dict(accepted=1, delivered=0, acknowledged=0))
         paths = self.store.inbox("one")
         self.store.begin_delivery("one", paths, generation="turn-1", turn=1)
         self.store.finish_delivery("one", paths, generation="turn-1", delivered=True)
-        view = gui.fleet_payload()["tasks"][0]["receipts"]
+        view = [t for t in gui.fleet_payload()["tasks"] if t["name"] == "one"][0]["receipts"]
         self.assertEqual(view["counts"], dict(accepted=1, delivered=1, acknowledged=0))
         self.store.acknowledge_message("one", identifier, source="assistant", text="Explicit acknowledgment")
-        self.assertEqual(gui.fleet_payload()["tasks"][0]["receipts"]["counts"], dict(accepted=1, delivered=1, acknowledged=1))
+        self.assertEqual([t for t in gui.fleet_payload()["tasks"] if t["name"] == "one"][0]["receipts"]["counts"], dict(accepted=1, delivered=1, acknowledged=1))
 
     def test_corrupt_torn_or_unknown_receipts_have_unknown_counts_not_zero(self):
         self.store.enqueue_receipt("one", "private-message")
@@ -220,13 +224,13 @@ class FleetHTTPTests(unittest.TestCase):
         original = path.read_bytes()
         for tail in (b"BROKEN\n", b'{"torn"'):
             path.write_bytes(original + tail)
-            view = gui.fleet_payload()["tasks"][0]["receipts"]
+            view = [t for t in gui.fleet_payload()["tasks"] if t["name"] == "one"][0]["receipts"]
             self.assertEqual(view["status"], "unavailable")
             self.assertIsNone(view["counts"])
             self.assertNotIn("private-message", json.dumps(view))
         path.write_bytes(original)
-        with patch.object(Store, "receipts", return_value=[{"state": "new-schema"}]):
-            self.assertIsNone(gui.fleet_payload()["tasks"][0]["receipts"]["counts"])
+        path.write_bytes(original + b'{"schema": 2, "state": "new-schema"}\n')
+        self.assertIsNone([t for t in gui.fleet_payload()["tasks"] if t["name"] == "one"][0]["receipts"]["counts"])
 
     def test_send_is_launcher_pending_with_exact_uuid_file_transport_and_known_restart(self):
         with patch.object(gui, "spawn") as spawn:
@@ -237,7 +241,10 @@ class FleetHTTPTests(unittest.TestCase):
             self.assertFalse(result["accepted"])
             self.assertRegex(result["message_id"], r"^[0-9a-f]{32}$")
             args = spawn.call_args.args[0]
-            self.assertEqual(args[:5], ["send", "one", "--now", "--message-id", result["message_id"]])
+            # now absent -> neither --now nor --queue (core C3 default decides)
+            self.assertEqual(args[:4], ["send", "one", "--message-id", result["message_id"]])
+            self.assertNotIn("--now", args)
+            self.assertNotIn("--queue", args)
             self.assertEqual(args[-1], "--")
             self.assertIn("--prompt-file", args)
             self.assertNotIn("--help", args)
@@ -245,11 +252,20 @@ class FleetHTTPTests(unittest.TestCase):
             spawn.assert_called_with(["restart", "one"], terminal=False)
             self.assertEqual(self.request("POST", "/api/task/resume", {"task": "one", "terminal": "yes"})[0], 400)
 
-    def test_default_immediate_send_reports_noninterruptible_route_before_launch(self):
+    def test_absent_now_defers_to_core_and_explicit_now_keeps_blocker(self):
         self.store.update("one", state="running", core_version=2, engine="gemini", session="saved")
-        with patch.object(gui, "pid_alive", return_value=True), patch.object(gui, "spawn") as spawn:
+        with patch("neoxider_agents.lifecycle.owner_alive", return_value=True), patch.object(gui, "spawn") as spawn:
             body = {"task": "one", "message": "Follow-up"}
+            # absent now: no blocker pre-check, neither flag (core queues on no-interrupt engines)
             status, result, _, _ = self.request("POST", "/api/task/send", body)
+            self.assertEqual(status, 200)
+            args = spawn.call_args.args[0]
+            self.assertEqual(args[:3], ["send", "one", "--message-id"])
+            self.assertNotIn("--now", args)
+            self.assertNotIn("--queue", args)
+            spawn.reset_mock()
+            # explicit now=true: immediate blocker still reports 409 before launch
+            status, result, _, _ = self.request("POST", "/api/task/send", dict(body, now=True))
             self.assertEqual(status, 409)
             self.assertIn("cannot interrupt", result["error"])
             spawn.assert_not_called()
@@ -286,13 +302,13 @@ class FleetHTTPTests(unittest.TestCase):
         with patch.object(gui, "spawn") as spawn:
             response = self.request("POST", "/api/task/flush", {"task": "one", "sequence": 3})
             self.assertEqual(response[0], 200)
-            spawn.assert_called_once_with(["send", "one", "--flush", "--now", "--pending-only", "--sequence", "3"])
+            spawn.assert_called_once_with(["send", "one", "--flush", "--pending-only", "--sequence", "3"])
             self.assertEqual(self.request("POST", "/api/task/flush", {"task": "one", "sequence": True})[0], 400)
         with patch.object(gui, "task_state", return_value=("running", {})), \
                 patch.object(gui.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as run:
             response = self.request("POST", "/api/task/flush", {"task": "one"})
             self.assertEqual(response[:2], (200, {"ok": True, "status": "resuming"}))
-            self.assertEqual(run.call_args.args[0][-6:], ["send", "one", "--flush", "--now", "--pending-only", "--if-running"])
+            self.assertEqual(run.call_args.args[0][-5:], ["send", "one", "--flush", "--pending-only", "--if-running"])
 
     def test_summary_and_event_json_are_byte_bounded_without_skipping_events(self):
         for index in range(6):
@@ -375,10 +391,98 @@ class FleetHTTPTests(unittest.TestCase):
         for task in ("one", "two"):
             self.store.update(task, state="running", pid=os.getpid(), winpid=os.getpid(), owns="src/**",
                               changed_names="src/a.py", delta_known=1, files=1)
-        tasks = gui.fleet_payload()["tasks"]
-        self.assertEqual(tasks[0]["declared_overlap"], ["two"])
-        self.assertIn("unverified", tasks[0]["conflicts"][0]["note"])
+        tasks = {row["name"]: row for row in gui.fleet_payload()["tasks"]}
+        self.assertEqual(tasks["one"]["declared_overlap"], ["two"])
+        self.assertIn("unverified", tasks["one"]["conflicts"][0]["note"])
         self.assertIn("do not prove", gui.fleet_payload()["attribution"])
+
+
+    def test_get_host_allowlist_in_tokenless_mode(self):
+        port = self.server.server_port
+        self.assertEqual(self.request("GET", "/api/fleet", headers={"Host": "evil.example"})[0], 403)
+        self.assertEqual(self.request("GET", "/api/fleet",
+                                      headers={"Host": "127.0.0.1:%d" % port})[0], 200)
+        self.assertEqual(self.request("GET", "/api/fleet", headers={"Host": "localhost"})[0], 200)
+        self.assertEqual(self.request("GET", "/api/fleet",
+                                      headers={"Host": "localhost:%d" % port})[0], 200)
+        self.assertEqual(self.request("GET", "/api/fleet",
+                                      headers={"Host": "[::1]:%d" % port})[0], 200)
+
+    def test_dns_rebinding_host_shapes_rejected_get_and_post(self):
+        port = self.server.server_port
+        for host in ("127.evil.com:%d" % port, "127.0.0.1.evil.com:%d" % port):
+            with self.subTest(host=host):
+                self.assertEqual(self.request("GET", "/api/fleet", headers={"Host": host})[0], 403)
+                self.assertEqual(self.request("POST", "/api/task/events/ack",
+                                              {"task": "one", "consumer": "gui-test",
+                                               "cursor": {"task": "one", "seq": 1}},
+                                              headers={"Host": host})[0], 403)
+
+    def test_early_rejected_post_with_body_gets_clean_response(self):
+        code, data, _, _ = self.request("POST", "/api/task/events/ack", raw=b"x" * 8192,
+                                        headers={"Origin": "https://evil.example"})
+        self.assertEqual(code, 403)
+        self.assertIn("error", data)
+        # server still healthy on a fresh connection afterwards
+        self.assertEqual(self.request("GET", "/api/fleet")[0], 200)
+
+    def test_tasks_pagination_and_etag(self):
+        code, page1, _, _ = self.request("GET", "/api/tasks?limit=1&offset=0")
+        self.assertEqual(code, 200)
+        self.assertEqual(len(page1["tasks"]), 1)
+        self.assertTrue(page1["has_more_older"])
+        self.assertEqual(page1["next_offset"], 1)
+        self.assertGreaterEqual(page1["total_tasks"], 2)
+        code, page2, _, _ = self.request("GET", "/api/tasks?limit=1&offset=1")
+        self.assertEqual(code, 200)
+        self.assertFalse(page2["has_more_older"])
+        self.assertIsNone(page2["next_offset"])
+        self.assertEqual({page1["tasks"][0]["name"], page2["tasks"][0]["name"]}, {"one", "two"})
+        self.assertIsNotNone(page1["older_than"])
+        self.assertTrue(page1["has_older"])
+        via_cursor = self.request("GET", "/api/tasks?limit=1&older_than=%s" % page1["older_than"])[1]
+        self.assertEqual(via_cursor["tasks"][0]["name"], page2["tasks"][0]["name"])
+        self.assertEqual(self.request("GET", "/api/tasks?limit=-1")[0], 400)
+        connection = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=5)
+        try:
+            connection.request("GET", "/api/tasks")
+            response = connection.getresponse()
+            etag = response.getheader("ETag")
+            response.read()
+            self.assertTrue(etag)
+            connection.request("GET", "/api/tasks", headers={"If-None-Match": etag})
+            second = connection.getresponse()
+            self.assertEqual(second.status, 304)
+            self.assertEqual(second.read(), b"")
+        finally:
+            connection.close()
+
+    def test_fleet_scan_uncapped_live_first_and_big_meta(self):
+        root = Path(self.scratch.name)
+        for index in range(2005):
+            (root / ("filler-%04d.txt" % index)).write_text("x", encoding="utf-8")
+        (root / "aaa-big.meta").write_text(
+            "engine=codex\nstate=done\npad=%s\n" % ("x" * 100000), encoding="utf-8")
+        (root / "zzz-live.meta").write_text(
+            "engine=codex\nstate=running\npid=%s\n" % os.getpid(), encoding="utf-8")
+        with patch("neoxider_agents.lifecycle.owner_alive",
+                   side_effect=lambda meta: meta.get("pid") == str(os.getpid())):
+            payload = gui.fleet_payload(limit=200)
+        names = [row["name"] for row in payload["tasks"]]
+        self.assertEqual(names[0], "zzz-live")  # live-first, not alphabetical/mtime slice
+        self.assertIn("aaa-big", names)  # >64 KiB meta not dropped
+
+    def test_receipt_view_cached_by_journal_stamp(self):
+        self.store.enqueue_receipt("one", "cached receipt")
+        with patch.object(gui._message_receipts, "rows", wraps=gui._message_receipts.rows) as rows_mock:
+            gui.fleet_payload()
+            calls = rows_mock.call_count
+            self.assertGreater(calls, 0)
+            gui.fleet_payload()
+            self.assertEqual(rows_mock.call_count, calls)  # unchanged stamp: no re-read
+            self.store.enqueue_receipt("one", "second receipt")
+            gui.fleet_payload()
+            self.assertGreater(rows_mock.call_count, calls)
 
 
 class SpawnResourceTests(unittest.TestCase):

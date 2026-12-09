@@ -17,9 +17,16 @@ let shownThoughts = new Set(), fullTools = new Set(), fullPrompts = new Set();
 const expandedToolGroups = new Set();
 let dlgPreviewTask = null, dlgComposerTask = "", dialogQuery = "", lastChatHeader = "";
 const DLG_STORAGE_KEY = "agentgui_dialog_v1";
-const DLG_STORAGE_BUDGET = 512 * 1024; // UTF-16 code units, shared across the tab's snapshots
 const dlgScope = document.documentElement.dataset.dialogScope;
-let lastLiveSnapshot = {name: "", at: 0};
+/* D8: sessionStorage keeps only minimal UI state (task + revision/seq hints), written at most
+   once per 30 s per task -- never the dialog payload itself (was up to 512 KB every 5 s). */
+const dlgSnapshotAt = new Map();
+let dlgLastSeq = 0, dlgFirstSeq = 0, dlgRevisionHint = "";
+const dlgRecords = new Map(); // seq -> C1 record (records mode), keyed DOM source
+let dlgRecordsMode = false, dlgCapabilities = null, dlgStickBottom = true, dlgActivityOpen = false;
+const dlgOptimistic = []; // {id, task, text, phase, afterSeq, afterStep}
+let dlgStepCache = new Map(); // stepKey -> {node, head, agent, who, segs: Map}
+const DLG_RECORDS_PAGE = 200;
 
 function dialogSnapshots() {
   try {
@@ -30,28 +37,25 @@ function dialogSnapshots() {
 }
 
 function dialogSnapshot(name) {
-  return dialogSnapshots().find(entry => entry.task?.name === name && entry.data?.name === name &&
-    Array.isArray(entry.data.steps) && typeof entry.data.revision === "string" &&
+  return dialogSnapshots().find(entry => entry.task?.name === name &&
+    typeof entry.revision === "string" && entry.revision &&
     Number.isInteger(entry.limit) && entry.limit >= DLG_PAGE && entry.limit <= 1000);
 }
 
 function rememberDialog(task, data, limit) {
-  if (!dlgScope || !data.revision) return;
+  if (!dlgScope || !data.revision || !task?.name) return;
+  const now = Date.now();
+  if (now - (dlgSnapshotAt.get(task.name) || 0) < 30000) return; // throttled minimal write
+  dlgSnapshotAt.set(task.name, now);
   try {
-    const live = isLive(data.state);
-    const now = Date.now();
-    if (live && lastLiveSnapshot.name === task.name && now - lastLiveSnapshot.at < 5000) return;
-    if (live) lastLiveSnapshot = {name: task.name, at: now};
-    const prefix = '{"scope":' + JSON.stringify(dlgScope) + ',"entries":[';
-    const entry = JSON.stringify({task, data, limit, full: dlgFull});
-    let snapshot = prefix + entry;
-    if (snapshot.length + 2 > DLG_STORAGE_BUDGET) return;
-    for (const previous of dialogSnapshots().filter(item => item.task?.name !== task.name).slice(0, 5)) {
-      const item = JSON.stringify(previous);
-      if (snapshot.length + item.length + 3 > DLG_STORAGE_BUDGET) break;
-      snapshot += "," + item;
-    }
-    sessionStorage.setItem(DLG_STORAGE_KEY, snapshot + "]}");
+    const entry = {task: {name: task.name, state: task.state, engine: task.engine, parent: task.parent,
+        dir: task.dir, paths: task.paths, model: task.model, model_resolved: task.model_resolved,
+        effort: task.effort, files: task.files, title: task.title},
+      revision: data.revision, lastSeq: dlgLastSeq || data.last_seq || 0, limit, full: dlgFull, at: now};
+    const rest = dialogSnapshots().filter(item => item.task?.name !== task.name).slice(0, 5)
+      .map(item => ({task: item.task, revision: item.revision,
+        lastSeq: item.lastSeq || 0, limit: item.limit, full: !!item.full, at: item.at || 0}));
+    sessionStorage.setItem(DLG_STORAGE_KEY, JSON.stringify({scope: dlgScope, entries: [entry, ...rest]}));
   } catch (_) { /* quota/private mode */ }
 }
 
@@ -185,12 +189,16 @@ function renderToolGroup(tools, id) {
   </details>`;
 }
 
-/* Consecutive thinking blocks share one thin marker; the text is in the DOM only when shown. */
-function renderThinking(texts, id) {
+/* Consecutive thinking blocks share one thin marker; the text is in the DOM only when shown.
+   Records-mode thinking carries no text (C1: marker + char count only). */
+function renderThinking(texts, id, chars = 0) {
   const shown = showThinking || shownThoughts.has(id);
+  const count = chars || texts.reduce((n, s) => n + String(s || "").length, 0);
+  const label = t(shown ? "chat.thinking_shown" : "chat.thinking_hidden") + (count ? ` (${count})` : "");
+  const body = texts.filter(Boolean).join("\n\n");
   return `<div class="think${shown ? " shown" : ""}" data-thid="${esc(id)}">
-    <button class="think-h" type="button" data-toggle-think aria-expanded="${shown}">💭 ${esc(t(shown ? "chat.thinking_shown" : "chat.thinking_hidden"))}</button>
-    ${shown ? `<div class="think-b">${esc(texts.join("\n\n"))}</div>` : ""}</div>`;
+    <button class="think-h" type="button" data-toggle-think aria-expanded="${shown}">💭 ${esc(label)}</button>
+    ${shown && body ? `<div class="think-b">${esc(body)}</div>` : ""}</div>`;
 }
 
 function renderPrompt(st, task) {
@@ -202,53 +210,165 @@ function renderPrompt(st, task) {
     ${long ? `<button class="linkbtn" data-full-prompt="${esc(id)}">${esc(t("chat.show_all").replace("{n}", st.prompt.length.toLocaleString()))}</button>` : ""}</div>`;
 }
 
+function toolBlockId(b) {
+  return b.id || b.tool_id || b.call_id || b.toolCallId || b.callId || "";
+}
+
+/* D3b: repeated updates for one tool call id fold into the first occurrence (position kept),
+   never a second row. */
+function mergeToolUpdates(blocks) {
+  const out = [], byId = new Map();
+  for (const b of blocks || []) {
+    if (b.type !== "tool") { out.push(b); continue; }
+    const tid = toolBlockId(b);
+    if (tid && byId.has(tid)) {
+      const prev = byId.get(tid);
+      for (const [k, v] of Object.entries(b)) if (v !== undefined && v !== null && v !== "") prev[k] = v;
+      continue;
+    }
+    const copy = {...b};
+    out.push(copy);
+    if (tid) byId.set(tid, copy);
+  }
+  return out;
+}
+
+/* Agent-side segments of one step, in order. D4: only CONSECUTIVE tools group (single tool =
+   one collapsed card); any text/system/thinking between tools breaks the run, order preserved. */
+function stepAgentSegments(task, st, isLastLive) {
+  const segs = [];
+  const blocks = mergeToolUpdates(st.blocks || []);
+  let thoughts = [], thoughtId = "", thoughtChars = 0, toolRun = [], groupOrdinal = 0;
+  const flushThinking = () => {
+    if (!thoughts.length) return;
+    flushTools(); // earlier tools precede this thinking segment
+    segs.push({key: "think:" + thoughtId, html: renderThinking(thoughts, thoughtId, thoughtChars)});
+    thoughts = []; thoughtChars = 0; thoughtId = "";
+  };
+  const flushTools = () => {
+    if (!toolRun.length) return;
+    if (toolRun.length === 1) {
+      const [tool, id] = toolRun[0];
+      segs.push({key: "tool:" + (toolBlockId(tool) || id), html: renderTool(tool, id)});
+    } else {
+      const gid = groupOrdinal === 0 ? `${task.name}:${st.i}` : `${task.name}:${st.i}:g${groupOrdinal}`;
+      segs.push({key: "tools:" + toolRun.map(([tool, id]) => toolBlockId(tool) || id).join("|"),
+        html: renderToolGroup(toolRun, gid)});
+    }
+    groupOrdinal++; toolRun = [];
+  };
+  blocks.forEach((b, j) => {
+    const id = `${task.name}:${st.i}:${j}`;
+    if (b.type === "thinking") {
+      if (!thoughts.length) thoughtId = id;
+      thoughts.push(b.text || "");
+      thoughtChars += b.chars || 0;
+      return;
+    }
+    if (b.type === "tool") {
+      flushThinking(); // thinking between tools breaks the run
+      // a call that never reported back in a step that is over did not "keep running"
+      const shown = b.status === "running" && !isLastLive ? Object.assign({}, b, {status: ""}) : b;
+      dlgBlocks.set(id, shown);
+      toolRun.push([shown, id]);
+    } else if (b.type === "system") {
+      flushThinking();
+      flushTools();
+      segs.push({key: "sys:" + j, html: `<div class="sysnote" role="note">⚠ ${esc(b.text)}</div>`});
+    } else {
+      flushThinking(); flushTools();
+      const trunc = b.truncated ? `<button class="linkbtn" data-show-whole>… ${esc(t("chat.truncated"))}</button>` : "";
+      segs.push({key: "text:" + j, html: `<div class="bubble">${md(b.text, id, b.truncated)}</div>${trunc}`});
+    }
+  });
+  flushThinking(); flushTools();
+  return segs;
+}
+
 function renderStep(task, st, isLastLive) {
   const dur = isLastLive && st.epoch
     ? `<span class="dur" data-t0live="${st.epoch}">${esc(st.duration || "")}</span>`
     : (st.duration ? `<span class="dur">${esc(st.duration)}</span>` : "");
   let h = `<div class="step-sep" role="separator"><span>${esc(st.kind)}${st.ts ? " · " + esc(st.ts) : ""}</span>${dur}</div>`;
   if (st.prompt) h += renderPrompt(st, task);
-  const agent = [], tools = [];
-  let thoughts = [], thoughtId = "", toolGroupIndex = -1;
-  const flush = () => {
-    if (thoughts.length) agent.push(renderThinking(thoughts, thoughtId));
-    thoughts = [];
-  };
-  for (let j = 0; j < st.blocks.length; j++) {
-    const b = st.blocks[j], id = `${task.name}:${st.i}:${j}`;
-    if (b.type === "thinking") {
-      if (!thoughts.length) thoughtId = id;
-      thoughts.push(b.text || "");
-      continue;
-    }
-    flush();
-    if (b.type === "tool") {
-      // a call that never reported back in a step that is over did not "keep running"
-      const shown = b.status === "running" && !isLastLive ? Object.assign({}, b, {status: ""}) : b;
-      dlgBlocks.set(id, shown);
-      if (!tools.length) {
-        toolGroupIndex = agent.length;
-        agent.push("");
-      }
-      tools.push([shown, id]);
-    } else if (b.type === "system") {
-      agent.push(`<div class="sysnote" role="note">⚠ ${esc(b.text)}</div>`);
-    } else {
-      const trunc = b.truncated ? `<button class="linkbtn" data-show-whole>… ${esc(t("chat.truncated"))}</button>` : "";
-      agent.push(`<div class="bubble">${md(b.text, id, b.truncated)}</div>${trunc}`);
-    }
-  }
-  flush();
-  if (tools.length) agent[toolGroupIndex] = renderToolGroup(tools, `${task.name}:${st.i}`);
-  if (agent.length) h += `<div class="msg agent"><div class="who">${esc(t("chat.assistant"))}</div>${agent.join("")}</div>`;
+  const segs = stepAgentSegments(task, st, isLastLive);
+  if (segs.length) h += `<div class="msg agent"><div class="who">${esc(t("chat.assistant"))}</div>${segs.map(s => s.html).join("")}</div>`;
   return h;
 }
 
-function renderPending(pending) {
-  if (!pending || !pending.length) return "";
+function normDlgText(s) { return String(s || "").replace(/\s+/g, " ").trim(); }
+
+/* D3a: a pending entry whose sequence already appears as a user record/step is hidden
+   (the real bubble owns it). Old steps carry no sequence: fall back to exact text match
+   only when no step carries a sequence at all. */
+function filterPending(pending, steps) {
+  if (!pending || !pending.length) return [];
+  const seqs = new Set(), texts = new Set();
+  let anySeq = false;
+  for (const st of steps || []) {
+    for (const v of [st.user_sequence, st.sequence, st.prompt_sequence]) if (v != null) { seqs.add(v); anySeq = true; }
+    if (st.prompt) texts.add(normDlgText(st.prompt));
+  }
+  return pending.filter(p =>
+    !(p.sequence != null && seqs.has(p.sequence)) &&
+    !(!anySeq && p.text && texts.has(normDlgText(p.text))));
+}
+
+function renderPending(pending, steps) {
+  pending = filterPending(pending, steps);
+  if (!pending.length) return "";
   return pending.map(p => `<div class="msg user pending">
       <div class="who">${esc(t(p.delivery_status === "unknown" ? "composer.unknown" : p.inflight ? "chat.pending_inflight" : "chat.pending"))} · #${esc(p.sequence)}${p.id ? " · " + esc(p.id.slice(0, 8)) : ""}${p.receipt_state ? " · " + esc(p.receipt_state) : ""}</div>
       <div class="bubble">${md(p.text)}${p.truncated ? "…" : ""}</div></div>`).join("");
+}
+
+/* D5/D3a optimistic user bubbles (composer.js): shown instantly, reconciled away once the
+   real user record/step (or the pending bubble carrying the same receipt id) owns the text. */
+function renderOptimistic(entry) {
+  const failed = entry.phase === "failed";
+  const label = failed ? t("composer.send_failed_retry")
+    : entry.phase === "queued" ? t("chat.pending") : t("composer.sending");
+  return `<div class="msg user pending optimistic${failed ? " failed" : ""}" data-optimistic="${esc(entry.id)}">
+      <div class="who">${esc(label)}${entry.id ? " · " + esc(entry.id.slice(0, 8)) : ""}</div>
+      <div class="bubble">${md(entry.text)}</div></div>`;
+}
+
+function optimisticVisible(taskName, steps, pending) {
+  return dlgOptimistic.filter(entry => {
+    if (entry.task !== taskName || entry.phase === "failed") return entry.task === taskName;
+    if ((pending || []).some(p => p.id && p.id === entry.id)) return false;
+    return !(steps || []).some(st => {
+      if (!st.prompt || normDlgText(st.prompt) !== normDlgText(entry.text)) return false;
+      if (st.seq != null && entry.afterSeq) return st.seq > entry.afterSeq;
+      if (st.i != null && entry.afterStep != null) return st.i > entry.afterStep;
+      return entry.afterSeq === 0 && entry.afterStep == null ? false : true;
+    });
+  });
+}
+
+function pruneOptimistic(taskName, steps, pending) {
+  const keep = new Set(optimisticVisible(taskName, steps, pending));
+  for (let i = dlgOptimistic.length - 1; i >= 0; i--)
+    if (dlgOptimistic[i].task === taskName && !keep.has(dlgOptimistic[i])) dlgOptimistic.splice(i, 1);
+}
+
+function addOptimisticBubble(task, text, id) {
+  for (let i = dlgOptimistic.length - 1; i >= 0; i--)
+    if (dlgOptimistic[i].task === task && dlgOptimistic[i].phase === "failed" &&
+        normDlgText(dlgOptimistic[i].text) === normDlgText(text)) dlgOptimistic.splice(i, 1);
+  const steps = dlgData?.steps || [];
+  const entry = {id, task, text, phase: "sending", afterSeq: dlgLastSeq || 0,
+    afterStep: steps.length ? steps[steps.length - 1].i ?? steps.length - 1 : -1};
+  dlgOptimistic.push(entry);
+  if (dlgTask === task && dlgData) rebuildChat({});
+  return entry;
+}
+
+function settleOptimisticBubble(task, id, phase) {
+  const entry = dlgOptimistic.find(e => e.task === task && e.id === id);
+  if (entry) entry.phase = phase;
+  if (dlgTask === task && dlgData) rebuildChat({});
+  return entry;
 }
 
 function renderOutcome(o) {
@@ -257,6 +377,118 @@ function renderOutcome(o) {
   if (o.exit !== "" && o.exit !== undefined && o.exit !== null) parts.push(t("chat.exit_code").replace("{code}", o.exit));
   if (o.reason) parts.push(o.reason);
   return `<div class="sysnote outcome ${stateClass(o.state)}" role="note">${esc(parts.join(" · "))}</div>`;
+}
+
+/* ---- C1 records -> steps shape (records mode), incremental merge, history-regress guard ---- */
+function dialogWouldRegress(prevMax, incomingMax) {
+  return +incomingMax > 0 && +prevMax > 0 && +incomingMax < +prevMax;
+}
+
+function recordsToSteps(records) {
+  const sorted = [...records].sort((a, b) => (a.seq || 0) - (b.seq || 0));
+  const steps = [], byTurn = new Map();
+  let cur = null, outcome = null;
+  const openStep = rec => {
+    cur = {i: rec.turn != null ? rec.turn : steps.length, kind: "run", prompt: "", prompt_label: "",
+      blocks: [], ts: "", epoch: rec.at || null, duration: "", seq: rec.seq || 0, last_seq: rec.seq || 0};
+    steps.push(cur);
+    if (rec.turn != null) byTurn.set(rec.turn, cur);
+    return cur;
+  };
+  for (const rec of sorted) {
+    if (rec.turn != null && byTurn.has(rec.turn)) cur = byTurn.get(rec.turn);
+    else if (!cur || rec.kind === "user") openStep(rec);
+    if (rec.seq) { cur.seq = cur.seq || rec.seq; cur.last_seq = Math.max(cur.last_seq || 0, rec.seq); }
+    if (rec.kind === "user") {
+      if (cur.prompt || cur.blocks.length) openStep(rec);
+      cur.turn = rec.turn; cur.prompt = rec.text || "";
+      cur.user_sequence = rec.sequence;
+      cur.kind = rec.turn ? "reply" : "run";
+      cur.prompt_label = rec.turn ? "ANSWER" : "PROMPT";
+      if (rec.source === "run") { cur.kind = "run"; cur.prompt_label = "PROMPT"; }
+      if (rec.turn != null) byTurn.set(rec.turn, cur);
+    } else if (rec.kind === "assistant") {
+      cur.blocks.push({type: "text", text: rec.text || "", seq: rec.seq, final: !!rec.final});
+    } else if (rec.kind === "tool") {
+      const tid = rec.id || ("t" + rec.seq);
+      let b = cur.blocks.find(x => x.type === "tool" && toolBlockId(x) === tid);
+      if (!b) { b = {type: "tool", id: tid, name: "", arg: "", result: "", status: "", code: null, duration: ""}; cur.blocks.push(b); }
+      if (rec.name) b.name = rec.name;
+      if (rec.arg) b.arg = rec.arg;
+      if (rec.result || rec.output) b.result = rec.result || rec.output;
+      if (rec.status) b.status = rec.status;
+      if (rec.exit !== undefined && rec.exit !== null) b.code = rec.exit;
+      if (rec.duration !== undefined && rec.duration !== null) b.duration = typeof rec.duration === "number" ? fmtDur(rec.duration) : rec.duration;
+    } else if (rec.kind === "thinking") {
+      cur.blocks.push({type: "thinking", text: rec.text || "", chars: rec.chars || 0});
+    } else if (rec.kind === "system") {
+      cur.blocks.push({type: "system", text: rec.text || ""});
+    } else if (rec.kind === "turn_end") {
+      outcome = {state: rec.state || "", exit: rec.exit ?? "", reason: rec.reason || ""};
+      cur._turnDone = true;
+    }
+  }
+  for (const st of steps) { delete st._turnDone; delete st.turn; }
+  return {steps, outcome};
+}
+
+function maxStepSeq(steps) {
+  let n = 0;
+  for (const st of steps || []) n = Math.max(n, st.last_seq || st.seq || 0);
+  return n;
+}
+
+/* Merge one /api/dialog payload into dlgData. Records payloads append by seq into dlgRecords
+   (older-page payloads prepend); steps payloads (old/fallback server) replace the window.
+   A payload whose tail seq is behind what is rendered is ignored for records/steps
+   (history-regress guard) but may still refresh state/pending/capabilities. */
+function mergeDialogPayload(d, opts = {}) {
+  const prev = dlgData && dlgData.name === d.name ? dlgData : null;
+  let steps = prev?.steps || [], outcome = d.outcome ?? prev?.outcome ?? null;
+  if (Array.isArray(d.records)) {
+    dlgRecordsMode = true;
+    const incomingMax = d.records.reduce((n, r) => Math.max(n, r.seq || 0), 0);
+    const regressed = !opts.beforeSeq && dialogWouldRegress(dlgLastSeq, incomingMax) && dlgRecords.size;
+    let returnedMax = incomingMax;
+    if (!regressed) {
+      if (opts.replace) dlgRecords.clear();
+      let synth = dlgLastSeq;
+      for (const rec of d.records) {
+        const r = rec.seq ? rec : {...rec, seq: ++synth};
+        if (!rec.seq) returnedMax = Math.max(returnedMax, synth);
+        dlgRecords.set(r.seq, r);
+      }
+      const converted = recordsToSteps([...dlgRecords.values()]);
+      steps = converted.steps;
+      if (converted.outcome && d.outcome == null) outcome = converted.outcome;
+    }
+    // r2: d.last_seq is the journal HEAD. Advancing the cursor to it when the page was
+    // truncated (has_more_after) would skip the middle -- advance only to the last
+    // RETURNED record; loadThread chains the next fetch to drain the remainder.
+    if (!regressed && !opts.beforeSeq) dlgLastSeq = Math.max(dlgLastSeq, returnedMax);
+    if (d.first_seq != null) dlgFirstSeq = dlgRecords.size ? Math.min(...dlgRecords.keys()) : d.first_seq;
+    else if (dlgRecords.size) dlgFirstSeq = Math.min(...dlgRecords.keys());
+  } else if (Array.isArray(d.steps)) {
+    const prevMax = prev ? maxStepSeq(prev.steps) || (prev.steps.length ? prev.steps[prev.steps.length - 1].i : 0) : 0;
+    const incMax = maxStepSeq(d.steps) || (d.steps.length ? d.steps[d.steps.length - 1].i : 0);
+    const regressed = !opts.beforeSeq && prevMax > 0 && incMax > 0 && incMax < prevMax && dlgRecordsMode === false && prev?.steps?.length && d.steps.length;
+    if (!regressed) {
+      steps = d.steps;
+      if (d.last_seq != null) dlgLastSeq = d.last_seq;
+    }
+  }
+  const merged = {...prev, ...d, steps, outcome, pending: d.pending ?? prev?.pending ?? [],
+    capabilities: d.capabilities ?? prev?.capabilities ?? null,
+    state: d.state ?? prev?.state, records: undefined};
+  merged.has_more_after = !!d.has_more_after;
+  if (dlgRecordsMode) {
+    merged.offset = dlgFirstSeq > 0 ? dlgFirstSeq - 1 : (d.offset || 0);
+    merged.has_more = d.has_more_before != null ? !!d.has_more_before : (dlgFirstSeq > 1 || !!d.has_more);
+    merged.total_steps = d.total_steps ?? steps.length;
+  }
+  if (merged.capabilities) dlgCapabilities = merged.capabilities;
+  pruneOptimistic(d.name, steps, merged.pending);
+  return merged;
 }
 
 /* ---- interaction (delegated on #chat: survives every rebuild) ---- */
@@ -294,18 +526,25 @@ function showWholeDialog() {
   else if (SEL) clearDeletedSelection();
 }
 function loadEarlier() {
-  if (!dlgHasMore || dlgLoadingEarlier || dlgFull || dlgLimit >= 1000) return;
+  if (!dlgHasMore || dlgLoadingEarlier || dlgFull) return;
   const task = SEL ? CURRENT_TASKS.get(SEL) : null;
   if (!task) return;
   dlgLoadingEarlier = true;
-  dlgLimit = Math.min(dlgLimit + DLG_PAGE, 1000);
-  lastLog = "";
   const btn = $("#chat [data-load-earlier]");
   if (btn) btn.innerHTML = spin(t("chat.loading"));
+  if (dlgRecordsMode && dlgFirstSeq > 0) {
+    loadThread(task, {keepPosition: true, beforeSeq: dlgFirstSeq}).finally(() => { dlgLoadingEarlier = false; });
+    return;
+  }
+  if (dlgLimit >= 1000) { dlgLoadingEarlier = false; return; }
+  dlgLimit = Math.min(dlgLimit + DLG_PAGE, 1000);
+  lastLog = "";
   loadThread(task, {keepPosition: true}).finally(() => { dlgLoadingEarlier = false; });
 }
 
 $("#chat").addEventListener("toggle", event => {
+  if (event.target.classList?.contains?.("chat-activity") && event.target.isConnected)
+    dlgActivityOpen = !!event.target.open;
   const group = event.target.dataset?.toolGroup;
   if (group && event.target.isConnected) {
     if (event.target.open) expandedToolGroups.add(group);
@@ -344,14 +583,16 @@ function chatNearBottom(box) {
 }
 $("#chat").addEventListener("scroll", () => {
   const box = $("#chat");
-  if (chatNearBottom(box)) $("#chat-jump").hidden = true;
+  dlgStickBottom = chatNearBottom(box); // D8: only stick while the reader is at the bottom
+  if (dlgStickBottom) { $("#chat-jump").hidden = true; box.dataset.userScrolled = "0"; }
   if (box.scrollTop < 40 && dlgHasMore && !dlgLoadingEarlier && box.dataset.userScrolled === "1") loadEarlier();
 }, {passive: true});
 ["wheel", "touchmove", "keydown"].forEach(kind =>
-  $("#chat").addEventListener(kind, () => { $("#chat").dataset.userScrolled = "1"; }, {passive: true}));
+  $("#chat").addEventListener(kind, () => { $("#chat").dataset.userScrolled = "1"; dlgStickBottom = false; }, {passive: true}));
 $("#chat-jump").addEventListener("click", () => {
   const box = $("#chat");
   box.scrollTop = box.scrollHeight;
+  dlgStickBottom = true;
   $("#chat-jump").hidden = true;
 });
 
@@ -364,47 +605,151 @@ setInterval(() => {
   });
 }, 1000);
 
-function chatHtml(task, d) {
+function activityHtml(d) {
+  const rows = d.activity.slice().reverse().map(row => {
+    const when = new Date(row.epoch * 1000);
+    const time = Number.isFinite(when.getTime()) ? `<time datetime="${esc(when.toISOString())}">${esc(when.toLocaleString())}</time>` : "";
+    return `<li>${time} ${esc(row.detail)}</li>`;
+  }).join("");
+  return `<details class="chat-activity"${dlgActivityOpen ? " open" : ""}><summary>${esc(t("chat.activity_log"))} (${d.activity.length})</summary><ul>${rows}</ul></details>`;
+}
+
+/* D3c: the saved reply fragment is dropped once the same text already renders as a step
+   text bubble (the live bubble that becomes the final node) -- never shown twice. */
+function partialIsDuplicatesStep(d) {
+  if (!d.partial_reply) return false;
+  const cand = normDlgText(d.partial_reply);
+  if (!cand) return true;
+  return (d.steps || []).some(st => (st.blocks || []).some(b =>
+    b.type === "text" && normDlgText(b.text) && (normDlgText(b.text).includes(cand) || cand.includes(normDlgText(b.text)))));
+}
+
+/* Ordered top-level blocks for reconciliation. Step blocks carry their step for segment
+   building; everything else is an html block keyed so its node survives polls. */
+function chatBlocks(task, d) {
   dlgBlocks = new Map();
-  const live = isLive(d.state);
-  let html = "";
+  const live = isLive(d.state), blocks = [];
+  const optimistic = optimisticVisible(task.name, d.steps, d.pending);
   if (d.has_more && !dlgFull) {
-    html += `<div class="earlier">${dlgLimit < 1000 ? `<button class="mini" data-load-earlier>${esc(t("chat.load_earlier").replace("{n}", d.offset))}</button>` : ""}
-      <button class="mini ghost" data-show-whole>${esc(t("chat.show_whole").replace("{n}", d.total_steps))}</button></div>`;
+    blocks.push({key: "earlier", html: `<div class="earlier">${dlgLimit < 1000 || dlgRecordsMode ? `<button class="mini" data-load-earlier>${esc(t("chat.load_earlier").replace("{n}", d.offset))}</button>` : ""}
+      <button class="mini ghost" data-show-whole>${esc(t("chat.show_whole").replace("{n}", d.total_steps))}</button></div>`});
   }
-  html += d.steps.length
-    ? d.steps.map(st => renderStep(task, st, live && st.i === d.steps[d.steps.length - 1].i)).join("")
-    : "";
-  if (d.partial_reply) html += `<div class="msg agent"><div class="who">${esc(t("chat.saved_reply_fragment"))}</div>
-    <div class="bubble">${md(d.partial_reply)}</div></div>`;
-  if (d.activity?.length) {
-    html += `<section class="chat-activity"><h3>${esc(t("chat.activity_log"))}</h3><ul>${d.activity.slice().reverse().map(row => {
-      const when = new Date(row.epoch * 1000);
-      const time = Number.isFinite(when.getTime()) ? `<time datetime="${esc(when.toISOString())}">${esc(when.toLocaleString())}</time>` : "";
-      return `<li>${time} ${esc(row.detail)}</li>`;
-    }).join("")}</ul></section>`;
+  const last = d.steps[d.steps.length - 1];
+  for (const st of d.steps) blocks.push({key: "step:" + (st.seq ?? st.i), step: st, lastLive: live && st === last});
+  if (d.partial_reply && !partialIsDuplicatesStep(d))
+    blocks.push({key: "partial", html: `<div class="msg agent"><div class="who">${esc(t("chat.saved_reply_fragment"))}</div><div class="bubble">${md(d.partial_reply)}</div></div>`});
+  if (d.activity?.length) blocks.push({key: "activity", html: activityHtml(d)});
+  if (!d.steps.length && !d.partial_reply && !d.activity?.length)
+    blocks.push({key: "empty", html: `<div class="empty">${esc(t(live ? "chat.waiting_first" : "chat.empty_thread"))}</div>`});
+  if (live && d.steps.length) blocks.push({key: "typing", html: `<div class="typing" aria-live="polite">${spin(t("chat.agent_working"))}</div>`});
+  for (const p of filterPending(d.pending, d.steps))
+    blocks.push({key: "pending:" + (p.id || p.sequence), html: renderPending([p], d.steps)});
+  for (const e of optimistic) blocks.push({key: "optimistic:" + e.id, html: renderOptimistic(e)});
+  if (!live && renderOutcome(d.outcome)) blocks.push({key: "outcome", html: renderOutcome(d.outcome)});
+  return blocks;
+}
+
+function chatHtml(task, d) {
+  return chatBlocks(task, d).map(b => b.step ? renderStep(task, b.step, b.lastLive) : b.html).join("");
+}
+
+/* ---- keyed DOM reconciliation (D2): unchanged blocks keep their exact node; changed blocks
+   keep their wrapper node and only swap innerHTML; new blocks are inserted in place. ---- */
+function dlgDomOk(box) {
+  return !!(box && typeof box.appendChild === "function" && box.childNodes != null &&
+    typeof document.createElement === "function");
+}
+function reconcileChildren(parent, nodes) {
+  const kids = parent.childNodes;
+  let index = 0;
+  for (const node of nodes) {
+    const current = kids[index];
+    if (current !== node) parent.insertBefore(node, current || null);
+    index++;
   }
-  if (!d.steps.length && !d.partial_reply && !d.activity?.length) {
-    html += `<div class="empty">${esc(t(live ? "chat.waiting_first" : "chat.empty_thread"))}</div>`;
+  while (kids.length > nodes.length) kids[kids.length - 1].remove();
+}
+function makeNode(cls, key) {
+  const node = document.createElement("div");
+  if (cls) node.className = cls;
+  if (key) node.dataset.dlgKey = key;
+  return node;
+}
+function buildStepNode(task, st, isLastLive) {
+  const key = "step:" + (st.seq ?? st.i);
+  let entry = dlgStepCache.get(key);
+  if (!entry) {
+    entry = {node: makeNode("dlg-step", key), head: makeNode("dlg-seg"), agent: null, who: null, segs: new Map()};
+    dlgStepCache.set(key, entry);
+    entry.node.appendChild(entry.head);
   }
-  if (live && d.steps.length) html += `<div class="typing" aria-live="polite">${spin(t("chat.agent_working"))}</div>`;
-  html += renderPending(d.pending);
-  if (!live) html += renderOutcome(d.outcome);
-  return html;
+  const dur = isLastLive && st.epoch
+    ? `<span class="dur" data-t0live="${st.epoch}">${esc(st.duration || "")}</span>`
+    : (st.duration ? `<span class="dur">${esc(st.duration)}</span>` : "");
+  const headHtml = `<div class="step-sep" role="separator"><span>${esc(st.kind)}${st.ts ? " · " + esc(st.ts) : ""}</span>${dur}</div>` +
+    (st.prompt ? renderPrompt(st, task) : "");
+  if (entry.head._dlgHtml !== headHtml) { entry.head.innerHTML = headHtml; entry.head._dlgHtml = headHtml; }
+  const segs = stepAgentSegments(task, st, isLastLive);
+  if (segs.length) {
+    if (!entry.agent) {
+      entry.agent = makeNode("msg agent");
+      entry.who = makeNode("who");
+      entry.who.innerHTML = esc(t("chat.assistant"));
+      entry.agent.appendChild(entry.who);
+      entry.node.appendChild(entry.agent);
+    }
+    const nodes = [];
+    for (const seg of segs) {
+      let wrap = entry.segs.get(seg.key);
+      if (!wrap) { wrap = makeNode("dlg-seg", seg.key); entry.segs.set(seg.key, wrap); }
+      if (wrap._dlgHtml !== seg.html) { wrap.innerHTML = seg.html; wrap._dlgHtml = seg.html; }
+      nodes.push(wrap);
+    }
+    const wanted = new Set(nodes);
+    for (const [k, wrap] of entry.segs) if (!wanted.has(wrap)) { wrap.remove(); entry.segs.delete(k); }
+    const kids = entry.agent.childNodes;
+    nodes.forEach((node, i) => {
+      const current = kids[i + 1];
+      if (current !== node) entry.agent.insertBefore(node, current || null);
+    });
+  } else if (entry.agent) {
+    entry.agent.remove(); entry.agent = null; entry.who = null; entry.segs.clear();
+  }
+  return entry.node;
+}
+
+function reconcileChat(task, d, box) {
+  const blocks = chatBlocks(task, d);
+  const nodes = [], seen = new Set();
+  for (const b of blocks) {
+    let node;
+    if (b.step) node = buildStepNode(task, b.step, b.lastLive);
+    else {
+      node = [...box.childNodes].find(n => n.dataset?.dlgKey === b.key && !n.classList?.contains?.("dlg-step")) ||
+        makeNode("dlg-seg", b.key);
+      if (node._dlgHtml !== b.html) { node.innerHTML = b.html; node._dlgHtml = b.html; }
+    }
+    nodes.push(node); seen.add(node);
+  }
+  const wantedKeys = new Set(blocks.map(b => b.key));
+  dlgStepCache.forEach((entry, k) => { if (!wantedKeys.has(k)) dlgStepCache.delete(k); });
+  reconcileChildren(box, nodes);
 }
 
 function rebuildChat(opts) {
   const task = CURRENT_TASKS.get(SEL) || dlgPreviewTask;
   if (!task || !dlgData || dlgData.name !== task.name) return;
   const box = $("#chat");
-  const near = chatNearBottom(box);
+  if (chatNearBottom(box)) dlgStickBottom = true;
   const prevHeight = box.scrollHeight, prevTop = box.scrollTop;
-  box.innerHTML = chatHtml(task, dlgData);
-  if (opts && opts.keepPosition) box.scrollTop = prevTop + (box.scrollHeight - prevHeight);
-  else if (opts && opts.forceBottom) box.scrollTop = box.scrollHeight;
-  else if (near && !(opts && opts.passive)) box.scrollTop = box.scrollHeight;
-  else if (opts && opts.passive) box.scrollTop = prevTop;
-  else $("#chat-jump").hidden = false;
+  if (dlgDomOk(box)) reconcileChat(task, dlgData, box);
+  else box.innerHTML = chatHtml(task, dlgData);
+  const newHeight = box.scrollHeight;
+  if (opts && opts.forceBottom) { box.scrollTop = newHeight; dlgStickBottom = true; $("#chat-jump").hidden = true; }
+  else if (opts && opts.keepPosition) box.scrollTop = Math.max(0, prevTop + (newHeight - prevHeight)); // anchor restore on prepend
+  else if (opts && opts.passive) box.scrollTop = dlgStickBottom ? newHeight : Math.min(prevTop, Math.max(0, newHeight - box.clientHeight));
+  else if (dlgStickBottom) box.scrollTop = newHeight;
+  else { box.scrollTop = prevTop; if (newHeight > prevHeight) $("#chat-jump").hidden = false; }
 }
 
 function taskRunSettings(task) {
@@ -457,19 +802,28 @@ $("#chead").addEventListener("click", event => {
   if (el.dataset.goto) return select(el.dataset.goto);
 });
 
-async function loadThread(task, opts) {
+function resetDialogState() {
+  dlgData = null; dlgLastSeq = 0; dlgFirstSeq = 0; dlgRevisionHint = "";
+  dlgRecords.clear(); dlgRecordsMode = false; dlgCapabilities = null;
+  dlgStepCache = new Map(); dlgStickBottom = true; dlgActivityOpen = false;
+}
+
+async function loadThread(task, opts = {}) {
   const name = task.name;
   if (dlgTask !== task.name) {
     const cached = dialogSnapshot(name);
-    dlgTask = name; dlgFull = cached?.full === true; dlgLimit = cached?.limit || DLG_PAGE; dlgData = cached?.data || null;
+    dlgTask = name; dlgFull = cached?.full === true; dlgLimit = cached?.limit || DLG_PAGE;
+    resetDialogState();
+    dlgRevisionHint = cached?.revision || "";
     dlgPreviewTask = task;
-    lastLog = cached?.data.revision || "";
-    dlgHasMore = !!dlgData?.has_more;
+    lastLog = "";
+    dlgHasMore = false;
     $("#chat").dataset.userScrolled = "0";
     $("#chat-jump").hidden = true;
     $("#replybar").hidden = true;
-    if (dlgData) rebuildChat({forceBottom: true});
-    else $("#chat").innerHTML = `<div class="empty">${spin(t("chat.loading"))}</div>`;
+    const box = $("#chat");
+    while (box.childNodes?.length) box.childNodes[box.childNodes.length - 1].remove();
+    box.innerHTML = `<div class="empty">${spin(t("chat.loading"))}</div>`;
   }
   renderChatHeader(task);
   if (CURRENT_TASKS.has(name)) {
@@ -481,11 +835,20 @@ async function loadThread(task, opts) {
     $("#replybar").hidden = false;
     $("#btn-reply").disabled = typeof composerSending !== "undefined" && composerSending.has(name);
   }
-  const fullForRequest = dlgFull, limitForRequest = dlgLimit;
-  const query = "/api/dialog?task=" + encodeURIComponent(name) +
-    (fullForRequest ? "&full=1" : "&limit=" + limitForRequest);
+  const fullForRequest = dlgFull, limitForRequest = dlgLimit, beforeSeq = opts.beforeSeq || 0;
+  const seqBeforeFetch = dlgLastSeq, chainStep = opts._chain || 0;
+  const fetchMode = dlgFull ? "full" : String(dlgLimit);
+  const modeChanged = dlgData && dlgData._fetchMode !== undefined && dlgData._fetchMode !== fetchMode && !beforeSeq;
+  if (modeChanged) { dlgRecords.clear(); dlgLastSeq = 0; dlgFirstSeq = 0; dlgRecordsMode = false; }
+  let query = "/api/dialog?task=" + encodeURIComponent(name);
+  if (beforeSeq) query += "&before=" + beforeSeq + "&limit=" + DLG_RECORDS_PAGE;
+  else if (fullForRequest) query += "&full=1&limit=" + DLG_RECORDS_PAGE;
+  else if (dlgData && dlgLastSeq > 0 && !modeChanged) query += "&after=" + dlgLastSeq + "&limit=" + DLG_RECORDS_PAGE;
+  else query += "&limit=" + limitForRequest;
   if (dialogController && dialogQuery === query) return;
-  const revision = dlgData?.revision && dlgData.requestQuery === query ? dlgData.revision : "";
+  // since= is the legacy steps-mode revalidation only; records mode polls by after=seq.
+  const revision = !dlgLastSeq && !beforeSeq && dlgData && !dlgRecordsMode && dlgData.requestQuery === query
+    ? dlgData.revision || "" : "";
   const requestId = ++dialogRequestId;
   if (dialogController) dialogController.abort();
   const controller = new AbortController();
@@ -509,19 +872,30 @@ async function loadThread(task, opts) {
       fullForRequest !== dlgFull || limitForRequest !== dlgLimit) return;
   clockSkew = (d.now || Date.now() / 1000) - Date.now() / 1000;
   if (d.unchanged) return;
-  dlgHasMore = !!d.has_more;
+  dlgHasMore = d.has_more_before != null ? !!d.has_more_before : (d.first_seq ? d.first_seq > 1 : !!d.has_more);
   const pendingKey = (d.pending || []).map(p => p.sequence + "/" + (p.receipt_state || "") + (p.inflight ? "i" : "")).join(",");
-  const key = d.revision || [d.mtime, d.log_size, d.state, d.offset, d.total_steps, dlgFull, dlgLimit, pendingKey].join(":");
-  if (key === lastLog) return;
   const first = !dlgData;
+  const merged = mergeDialogPayload(d, {beforeSeq, replace: fullForRequest || modeChanged || undefined});
+  const key = [merged.revision || "", dlgLastSeq, pendingKey, merged.state || "", dlgRecords.size].join(":");
+  if (key === lastLog && !first && !beforeSeq) { dlgData = {...merged, requestQuery: query, _fetchMode: fetchMode}; return; }
   lastLog = key;
-  dlgData = {...d, requestQuery: query};
+  dlgData = {...merged, requestQuery: query, _fetchMode: fetchMode};
+  if (dlgData.revision) dlgRevisionHint = dlgData.revision;
   const currentTask = CURRENT_TASKS.get(name) || task;
-  const updatedTask = {...currentTask, paths: d.paths || currentTask.paths};
+  const updatedTask = {...currentTask, paths: d.paths || currentTask.paths,
+    engine: d.engine || currentTask.engine, model: d.model || currentTask.model,
+    parent: d.parent ?? currentTask.parent,
+    capabilities: d.capabilities || currentTask.capabilities};
   dlgPreviewTask = updatedTask;
   renderChatHeader(updatedTask);
+  if (typeof updateComposer === "function" && CURRENT_TASKS.has(name)) updateComposer(updatedTask);
   rememberDialog(updatedTask, dlgData, dlgLimit);
   rebuildChat(first ? {forceBottom: true} : opts);
+  // r2: page was truncated -> keep fetching immediately until drained (bounded chain;
+  // any remainder is picked up by the next poll tick). Only chain on actual progress.
+  if (merged.has_more_after && dlgRecordsMode && !beforeSeq && !fullForRequest &&
+      dlgLastSeq > seqBeforeFetch && chainStep < 20)
+    return loadThread(task, {...opts, _chain: chainStep + 1});
 }
 
 showThinking = (() => { try { return localStorage.getItem("agentgui_show_thinking") === "1"; } catch (_) { return false; } })();
