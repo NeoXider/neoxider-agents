@@ -624,7 +624,9 @@ class Turn:
                     self.tree = spawn(argv, str(prompt_path), self.directory, env, terminal=self.terminal)
             for sig in signals:
                 signal.signal(sig, self._signal)
-            self.store.update(self.name, provider_pid=self.tree.pid, provider_start=self.tree.stamp,
+            # WHY: steer_channel tells `send` that this turn really has an open stream-json stdin.
+            self.store.update(self.name, steer_channel="1" if self._steer_enabled else "",
+                              provider_pid=self.tree.pid, provider_start=self.tree.stamp,
                               job_name=self.tree.job_name, control_event=getattr(control, "name", self.name),
                               silence_sec=self.silence_sec)
             if profile_root:
@@ -734,6 +736,11 @@ class Turn:
             return code, output_filter, self.action, self.reason, self.by
         finally:
             unstage_files(staged)
+            if self._steer_enabled:
+                try:
+                    self.store.update(self.name, steer_channel="")
+                except (OSError, ValueError):
+                    pass
             try:
                 self.finish_steer()
                 self._release_steered()

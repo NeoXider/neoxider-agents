@@ -449,15 +449,17 @@ class SendSemanticsTests(unittest.TestCase):
 
     # C3 r2 steer: gating helper (live turn + descriptor + opt-out).
     def test_steer_wanted_gating(self):
+        # The sender steers only into a turn the owner started with an open stream-json stdin.
         provider = type("P", (), {"engine": "fixture", "supports_steer": True})()
-        self.assertTrue(lifecycle._steer_wanted(provider, "running"))
-        self.assertFalse(lifecycle._steer_wanted(provider, "idle"))
+        channel = {"steer_channel": "1"}
+        self.assertTrue(lifecycle._steer_wanted(provider, "running", channel))
+        self.assertFalse(lifecycle._steer_wanted(provider, "running", {}))
+        self.assertFalse(lifecycle._steer_wanted(provider, "running"))
+        self.assertFalse(lifecycle._steer_wanted(provider, "idle", channel))
         with patch.dict(os.environ, {"AGENT_NO_STEER": "1"}):
-            self.assertFalse(lifecycle._steer_wanted(provider, "running"))
+            self.assertFalse(lifecycle._steer_wanted(provider, "running", channel))
         provider.supports_steer = False
-        provider.engine = "nointerrupt"
-        with patch.dict(os.environ, {"AGENT_PROVIDER_DIR": self.providers.as_posix()}):
-            self.assertFalse(lifecycle._steer_wanted(provider, "running"))
+        self.assertFalse(lifecycle._steer_wanted(provider, "running", channel))
 
     def _seed_running(self):
         self.store.update("task", state="running", core_version="2", engine="fixture", session="ses_saved",

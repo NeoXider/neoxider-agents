@@ -440,7 +440,7 @@ def send(store, ref, text, opts):
             queued_fallback = False
             # C3 order: steer first (live input channel), then interrupt, then queue.
             steer_attempt = (not flush and not explicit_now and now
-                             and _steer_wanted(provider, state))
+                             and _steer_wanted(provider, state, meta))
             if now and not steer_attempt:
                 blocker = immediate_send_blocker(store, name, meta, provider, sequence=selected)
                 if blocker:
@@ -737,17 +737,15 @@ def _dialog_kwargs(resume, delivered):
     return kwargs
 
 
-def _steer_wanted(provider, state):
-    """C3 steer-first eligibility: live turn, descriptor allows, not opted out."""
-    if os.environ.get("AGENT_NO_STEER") == "1" or state != "running":
+def _steer_wanted(provider, state, meta=None):
+    """C3 steer-first eligibility. The owner's current turn must have an open stream-json stdin
+    (`steer_channel=1`, written by runtime.Turn when AGENT_STEER=1 started it), so the sender never
+    waits on a turn without a steering channel; AGENT_NO_STEER=1 opts the sender out."""
+    if state != "running" or os.environ.get("AGENT_NO_STEER") == "1":
         return False
-    try:
-        from .providers import provider_info
-        if provider_info().get(provider.engine, {}).get("supports_steer"):
-            return True
-    except Exception:
-        pass
-    return bool(getattr(provider, "supports_steer", False))
+    if getattr(provider, "supports_steer", False) is not True:
+        return False
+    return (meta or {}).get("steer_channel") == "1"
 
 
 def _append_steer(store, name, text, sequence):
