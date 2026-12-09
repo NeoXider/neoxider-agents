@@ -60,6 +60,7 @@
       </select>
     </div>
     <div id="tree" role="tree" aria-label="subagent tree"></div>
+    <button class="mini ghost" id="btn-tasks-older" hidden data-i18n="tree.load_older">load older tasks</button>
   </div>
   <div class="resizer" id="rez-left"></div>
 
@@ -114,6 +115,23 @@
     <div class="box">
       <h3 id="lim-title" data-i18n="limits.title">Limits</h3>
       <div id="limits"><span class="empty"><span class="spinner"></span> <span data-i18n="limits.loading">loading…</span></span></div>
+    </div>
+    <div class="box" id="storage-box">
+      <h3><span data-i18n="storage.title">Storage</span><button class="mini icon" id="btn-storage-refresh" style="margin-left:8px" title="refresh">⟳</button></h3>
+      <div id="storage-body"><span class="empty" data-i18n="storage.loading">loading…</span></div>
+      <div style="display:flex;gap:8px;margin-top:8px;align-items:center">
+        <button class="mini" id="btn-storage-free" data-i18n="storage.free">Free space</button>
+        <button class="mini danger" id="btn-storage-confirm" hidden data-i18n="storage.confirm_free">Free now</button>
+      </div>
+      <p class="subtitle" id="storage-preview" hidden role="status"></p>
+      <div class="fld" style="margin-top:10px">
+        <label data-i18n="storage.autoclean">Auto-clean settled tasks older than (days; 0 = off)</label>
+        <div style="display:flex;gap:8px;align-items:center">
+          <input id="storage-days" type="number" min="0" value="0" style="width:80px">
+          <button class="mini" id="btn-storage-autoclean" data-i18n="storage.autoclean_save">Save</button>
+        </div>
+        <p class="subtitle" id="storage-autoclean-state" role="status"></p>
+      </div>
     </div>
   </div>
 </main>
@@ -188,6 +206,30 @@
     <button class="mini" id="btn-doctor-deep" data-i18n-title="doctor.deep" title="run deep checks" data-i18n="doctor.deep">deep check</button>
     <button class="mini" data-close-modal="m-doc">✕</button></h2>
   <div id="doc"><span class="spinner"></span> <span data-i18n="doctor.loading">running doctor…</span></div>
+</div></div>
+
+<!-- task handoff (transfer) modal -->
+<div class="modal" id="m-handoff"><div class="card" style="width:520px">
+  <h2>⇄ <span data-i18n="handoff.title">Transfer task</span><span class="sp"></span>
+    <button class="mini" data-close-modal="m-handoff">✕</button></h2>
+  <div class="fld" style="display:flex;gap:8px">
+    <div style="flex:1"><label data-i18n="form.provider">provider</label><select id="ho-engine"></select></div>
+    <div style="flex:1"><label data-i18n="form.model">model</label><select id="ho-model"></select></div>
+    <div style="flex:1"><label data-i18n="form.effort">effort</label><select id="ho-effort"></select></div>
+  </div>
+  <div class="fld" style="display:flex;gap:8px">
+    <div style="width:140px"><label data-i18n="handoff.messages">messages to include</label><input id="ho-messages" type="number" min="1" value="30"></div>
+    <div style="flex:1"><label data-i18n="handoff.name">new task name (optional)</label><input id="ho-name"></div>
+  </div>
+  <div class="fld"><label data-i18n="handoff.message">extra instruction (optional)</label><textarea id="ho-message" rows="3"></textarea></div>
+  <div class="fld" id="ho-stop-wrap" hidden>
+    <label class="chk"><input type="checkbox" id="ho-stop"> <span data-i18n="handoff.stop_source">stop the source first</span></label>
+    <p class="subtitle" id="ho-stop-hint" hidden></p>
+  </div>
+  <p class="errtext" id="ho-error" role="alert"></p>
+  <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:10px">
+    <button class="primary" id="btn-ho-submit" data-i18n="handoff.submit">Transfer</button>
+  </div>
 </div></div>
 
 <!-- toast history modal -->

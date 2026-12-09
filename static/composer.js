@@ -34,7 +34,8 @@ function outboxFor(task) {
 
 function recordOutbox(task, submission, text) {
   const list = outboxFor(task);
-  const entry = {id: submission.id, task, submission, preview: text.replace(/\s+/g, " ").trim().slice(0, 90),
+  const entry = {id: submission.id, task, submission, text,
+    preview: text.replace(/\s+/g, " ").trim().slice(0, 90),
     at: Date.now(), phase: "sending", receipt: null, error: ""};
   list.push(entry);
   while (list.length > OUTBOX_CAP) list.shift();
@@ -47,9 +48,17 @@ async function pollOutboxEntry(entry, get) {
     if (result.task !== entry.task || result.message_id !== entry.id || result.status !== "ok" ||
         (result.receipt && result.receipt.id !== entry.id)) throw new Error("Receipt evidence unavailable");
     entry.receipt = result.receipt;
+    if (result.receipt?.accepted && entry.phase !== "failed") {
+      // Durable acceptance: the composer copy (kept until now) can go, the optimistic
+      // bubble settles to queued and is replaced by the pending/real bubble.
+      if (typeof settleOptimisticBubble === "function") settleOptimisticBubble(entry.task, entry.id, "queued");
+      if (SEL === entry.task && $("#answer").value === entry.text) { $("#answer").value = ""; autosizeComposer(); }
+    }
     if (result.submission_error && !result.receipt?.delivered) {
       entry.phase = "failed";
       entry.error = result.submission_error;
+      if (typeof settleOptimisticBubble === "function") settleOptimisticBubble(entry.task, entry.id, "failed");
+      if (SEL === entry.task && !$("#answer").value) { $("#answer").value = entry.text; autosizeComposer(); }
     } else if (result.receipt) entry.phase = "receipt";
   } catch (_) {
     entry.receipt = null;
@@ -69,7 +78,9 @@ function renderOutbox(task) {
       `<span class="rstep ${s.on ? "on" : ""}" title="${esc(t("fleet." + s.key))}">${s.on ? "●" : "○"} ${esc(t("composer.r_" + s.key))}</span>`).join("");
     const phase = e.phase === "failed" ? `<span class="rstep err">${esc(e.error || t("toast.reply_not_sent"))}</span>`
       : !e.receipt ? `<span class="rstep">${e.phase === "sending" ? spin() + " " + esc(t("composer.sending")) : esc(t(e.phase === "unknown" ? "composer.unknown" : "fleet.launcher_pending"))}</span>` : "";
-    return `<div class="obx-row" data-mid="${esc(e.id)}"><span class="obx-text" title="${esc(e.preview)}">${esc(e.preview)}</span>
+    const bubbleOwnsText = typeof dlgOptimistic !== "undefined" &&
+      dlgOptimistic.some(o => o.id === e.id && o.phase !== "failed");
+    return `<div class="obx-row" data-mid="${esc(e.id)}">${bubbleOwnsText ? "" : `<span class="obx-text" title="${esc(e.preview)}">${esc(e.preview)}</span>`}
       <span class="mono obx-id" title="${esc(e.id)}">${esc(e.id.slice(0, 8))}</span>${phase}${e.receipt ? steps : ""}</div>`;
   }).join("");
 }
@@ -181,8 +192,13 @@ function updateComposer(task) {
   queue.disabled = !live;
   if (!live) queue.checked = false;
   const sendNow = live && !queue.checked;
+  const caps = (typeof dlgCapabilities !== "undefined" && dlgCapabilities) || task.capabilities || {};
   $("#answer").placeholder = t(live ? (sendNow ? "composer.ph_now" : "composer.ph_queue") : "composer.ph_resume");
-  $("#btn-reply").textContent = t(sendNow ? "composer.send_now" : live ? "composer.send_after_turn" : "chat.send_message");
+  const sendKey = !live ? "chat.send_message" : !sendNow ? "composer.send_after_turn"
+    : caps.supports_steer ? "composer.send_plain"
+    : caps.supports_interrupt ? "composer.send_interrupt" : "composer.send_delivers_after";
+  $("#btn-reply").textContent = t(sendKey);
+  $("#btn-reply").title = t(sendKey);
 }
 
 async function sendReply() {
@@ -198,8 +214,11 @@ async function sendReply() {
   btn.disabled = true;
   const submission = beginMessageSubmission(task);
   const entry = recordOutbox(task, submission, text);
-  const choice = {now: !(liveTask && $("#r-queue").checked), terminal: $("#r-term").checked,
-    model: $("#r-model").value, effort: $("#r-effort").value};
+  // C3 default: send immediately and let the server/core pick steer/interrupt/queue;
+  // the queue checkbox is the only explicit opt-out (now:false). No hardcoded now:true.
+  const choice = {terminal: $("#r-term").checked, model: $("#r-model").value, effort: $("#r-effort").value};
+  if (liveTask && $("#r-queue").checked) choice.now = false;
+  if (typeof addOptimisticBubble === "function") addOptimisticBubble(task, text, submission.id);
   renderOutbox(task);
   try {
     const r = await jpost("/api/task/send", buildSendRequest(task, text, choice, submission));
@@ -207,13 +226,23 @@ async function sendReply() {
     if (r.message_id !== submission.id) throw new Error("Submission outcome unknown; poll the UUID without resending");
     submission.phase = "started";
     entry.phase = "started";
-    if (SEL === task && $("#answer").value === text) $("#answer").value = "";
-    autosizeComposer();
+    // HTTP 200 / launcher start is NOT acceptance: keep the full composer text until the
+    // send is durably accepted (explicit accepted:true here, or the receipt poll).
+    const accepted = r.accepted === true || (r.ok === true && r.accepted === undefined && !("launcher_started" in r));
+    if (accepted) {
+      if (typeof settleOptimisticBubble === "function") settleOptimisticBubble(task, submission.id, "queued");
+      if (SEL === task && $("#answer").value === text) { $("#answer").value = ""; autosizeComposer(); }
+    }
     setTimeout(refresh, 600);
     setTimeout(pollOutbox, 1500);
   } catch (err) {
     entry.phase = "failed";
     entry.error = apiErrorMessage(err);
+    if (typeof settleOptimisticBubble === "function") settleOptimisticBubble(task, submission.id, "failed");
+    if (SEL === task && (!$("#answer").value || $("#answer").value === text)) {
+      $("#answer").value = text; // full text restored for retry; failed bubble stays visible
+      autosizeComposer();
+    }
     err.reported = true;
     toast("error", t("toast.reply_not_sent"), entry.error);
   } finally {

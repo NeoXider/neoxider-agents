@@ -3,6 +3,20 @@
 function createMessageId() {
   return Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, "0")).join("");
 }
+/* B19: one stable consumer id per browser profile (persisted); regenerated only when
+   storage is unavailable or the stored value is invalid. */
+const FLEET_CONSUMER_KEY = "agentgui_fleet_consumer";
+function stableConsumerId() {
+  try {
+    const saved = localStorage.getItem(FLEET_CONSUMER_KEY);
+    if (saved && /^gui-[0-9a-f]{32}$/.test(saved)) return saved;
+    const fresh = "gui-" + createMessageId();
+    localStorage.setItem(FLEET_CONSUMER_KEY, fresh);
+    return fresh;
+  } catch (_) {
+    return "gui-" + createMessageId();
+  }
+}
 const taskSubmissions = new Map();
 function beginMessageSubmission(task) {
   const entry = {task, id: createMessageId(), phase: "unknown", receipt: null};
@@ -52,9 +66,7 @@ class FleetController {
     this.controlling = false;
     this.epoch = 0;
     this.viewEpoch = 0;
-    // getRandomValues also works on authenticated LAN HTTP; randomUUID is secure-context-only.
-    this.consumer = "gui-" + Array.from(crypto.getRandomValues(new Uint8Array(16)),
-      byte => byte.toString(16).padStart(2, "0")).join("");
+    this.consumer = stableConsumerId();
   }
   el(id) { return this.root.querySelector("#" + id); }
   node(tag, text, cls) {
@@ -201,7 +213,9 @@ class FleetController {
     }
     this.el("fleet-controls").replaceChildren(...controls);
     const sendButton = this.el("fleet-send");
-    sendButton.textContent = this.label("send_now");
+    const caps = (task && task.capabilities) || {};
+    sendButton.textContent = this.label(caps.supports_steer ? "send_plain"
+      : caps.supports_interrupt ? "send_interrupt" : "send_delivers_after");
     sendButton.disabled = !task || !this.current || this.controlling || !task.controls?.send;
     this.el("fleet-message").disabled = !task || !this.current;
     const receipt = task && task.receipts;
@@ -257,7 +271,7 @@ class FleetController {
       submission = beginMessageSubmission(name);
       body.message_id = submission.id;
       body.terminal = false;
-      body.now = true;
+      // C3: no hardcoded now -- the server picks steer/interrupt/queue per capabilities.
     }
     if (action === "resume") body.terminal = false;
     this.controlling = true;

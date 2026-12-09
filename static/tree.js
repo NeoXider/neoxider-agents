@@ -154,12 +154,37 @@ $("#active-task-list").addEventListener("click", event => {
   select(name);
 });
 
-async function refresh() {
+let tasksETag = "", tasksOlderCursor = "", tasksHasOlder = false, tasksNextOffset = null;
+async function refresh(opts = {}) {
   if (_refreshing) { _refreshQueued = true; return; }
   _refreshing = true;
   try {
-  const d = await jget("/api/tasks");
-  latestTaskList = d;
+  const olderThan = opts.olderThan || "";
+  const headers = {};
+  if (tasksETag && !olderThan) headers["If-None-Match"] = tasksETag;
+  const olderQuery = olderThan
+    ? "?older_than=" + encodeURIComponent(olderThan) + (tasksNextOffset != null ? "&offset=" + tasksNextOffset : "") : "";
+  const d = await jget("/api/tasks" + olderQuery,
+    Object.keys(headers).length ? {headers} : undefined);
+  if (d.unchanged && !olderThan) return; // S6: ETag hit -- keep the rendered list untouched
+  if (d._etag && !olderThan) tasksETag = d._etag;
+  if (olderThan) {
+    const known = new Set((latestTaskList?.tasks || []).map(t => t.name));
+    const merged = [...(latestTaskList?.tasks || []), ...(d.tasks || []).filter(t => !known.has(t.name))];
+    d.tasks = merged;
+    tasksOlderCursor = d.older_than || d.next_cursor || tasksOlderCursor;
+    tasksNextOffset = d.next_offset ?? null;
+    tasksHasOlder = !!(d.has_older || d.has_more_older || tasksOlderCursor || tasksNextOffset != null);
+    latestTaskList = {...latestTaskList, ...d, tasks: merged};
+  } else {
+    latestTaskList = d;
+    tasksOlderCursor = d.older_than || d.next_cursor || "";
+    tasksNextOffset = d.next_offset ?? null;
+    tasksHasOlder = !!(d.has_older || d.has_more_older || tasksOlderCursor || tasksNextOffset != null);
+  }
+  if (olderThan) { d.engines = d.engines || ENGINES; d.cwd = d.cwd || CWD; d.providers = d.providers || PROVIDERS; d.projects = d.projects || latestTaskList?.projects; }
+  const olderBtn = document.querySelector("#btn-tasks-older");
+  if (olderBtn) olderBtn.hidden = !tasksHasOlder;
   ENGINES = d.engines;
   CWD = d.cwd;
   PROVIDERS = d.providers || {};
@@ -175,7 +200,7 @@ async function refresh() {
     syncModels();
   }
   if (!$("#f-dir").value) $("#f-dir").value = activeDir;
-  notifyTransitions(d.tasks);
+  if (!olderThan) notifyTransitions(d.tasks);
   renderActiveTasks(d.tasks);
   renderTree(d);
   if (SEL) {
@@ -435,5 +460,6 @@ $("#tree-state").addEventListener("change", event => {
   treeStateFilter = event.target.value;
   rerenderTree();
 });
+$("#btn-tasks-older")?.addEventListener("click", () => refresh({olderThan: tasksOlderCursor || String(tasksNextOffset ?? "")}));
 $("#btn-tree-expand").addEventListener("click", () => setAllNodes(true));
 $("#btn-tree-collapse").addEventListener("click", () => setAllNodes(false));
