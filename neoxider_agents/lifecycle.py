@@ -758,13 +758,16 @@ def _execute(store, name, opts, provider, model, effort, session, prompt, resume
     store.update(name, failure_json="", partial_result="")
     store.lifecycle_event(name, "born", dict(state="running", engine=provider.engine, session=session))
     begin_snapshot(store, name, opts["dir"])
-    if progress_on:
-        # Workspace folder is created only for progress runs (a default run creates no
-        # project files); a read-only workdir must never fail the task.
+    scratch_on = not resume and not (opts.get("--no-terse") or opts.get("--verbose"))
+    if progress_on or scratch_on:
+        # WHY: the worker is told to use .neoxider_agents/scratch/<task>/ (scratch_note) and agents do,
+        # so the folder must already carry its "*" .gitignore; --no-terse/--verbose runs get no note
+        # and no folder. A read-only workdir must never fail the task.
         try:
             from .workspace import ensure as workspace_ensure
             root = workspace_ensure(opts["dir"])
-            (root / "progress").mkdir(parents=True, exist_ok=True)
+            if progress_on:
+                (root / "progress").mkdir(parents=True, exist_ok=True)
             (root / "scratch" / name).mkdir(parents=True, exist_ok=True)
         except OSError:
             pass

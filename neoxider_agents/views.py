@@ -785,7 +785,9 @@ def _task_kind_paths(store, name, leftover_paths):
 
 
 def _clean_space(store, opts):
-    dry = bool(opts.get("-n") or opts.get("--dry-run"))
+    # WHY: `--space` is a report; freeing files needs an explicit `--free` (the GUI storage panel
+    # loads the report on every open, and a report must never delete anything).
+    dry = not opts.get("--free") or bool(opts.get("-n") or opts.get("--dry-run"))
     days = _parse_older_than(opts)
     cutoff = time.time() - days * 86400
     chosen_raw = opts.get("--kinds") or opts.get("kinds") or "baselines,raw_logs,activity,leftovers"

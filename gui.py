@@ -1740,7 +1740,8 @@ def _older_than_arg(value):
 
 def storage_space(older_arg=None):
     """GET /api/storage: PERF `clean --space --json` report, returned as-is."""
-    args = ["clean", "--space", "--json", "--older-than", older_arg or "0d"]
+    # WHY: a report only; `clean --space` deletes nothing without --free, and --dry-run says so twice.
+    args = ["clean", "--space", "--json", "--dry-run", "--older-than", older_arg or "0d"]
     code, parsed, tail = _run_cli_json(args)
     if code == 0:
         return 200, parsed
@@ -1764,8 +1765,7 @@ def storage_free(data):
     except ValueError as exc:
         return 400, {"error": str(exc)}
     args = ["clean", "--space", "--json"]
-    if dry_run:
-        args.append("--dry-run")
+    args.append("--dry-run" if dry_run else "--free")
     if kinds_csv:
         args += ["--kinds", kinds_csv]
     args += ["--older-than", older_arg or "0d"]  # panel default: all settled, not PERF's 30d

@@ -92,11 +92,24 @@ class StorageTests(unittest.TestCase):
         self.assertEqual((result["state"], result["exit_code"]), ("done", 0))
 
     def test_default_run_adds_no_project_files(self):
+        # run_task passes --no-terse: the prompt arrives verbatim and nothing appears in the workdir.
         (self.work / "existing.txt").write_text("unchanged")
         before = {p.name: p.read_bytes() for p in self.work.iterdir()}
         self.run_task()
         self.assertEqual(before, {p.name: p.read_bytes() for p in self.work.iterdir()})
         self.assertNotIn("[Progress protocol]", (self.capture / "prompt-1.txt").read_text(encoding="utf-8"))
+
+    def test_terse_run_gets_only_the_self_ignoring_workspace_folder(self):
+        (self.work / "existing.txt").write_text("unchanged")
+        before = {p.name: p.read_bytes() for p in self.work.iterdir()}
+        result = self.cli("run", "-e", "fixture", "-t", "task", "HELLO")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        after = {p.name: p.read_bytes() for p in self.work.iterdir() if p.name != ".neoxider_agents"}
+        self.assertEqual(before, after)
+        self.assertEqual((self.work / ".neoxider_agents/.gitignore").read_text(encoding="utf-8"), "*\n")
+        self.assertTrue((self.work / ".neoxider_agents/scratch/task").is_dir())
+        self.assertFalse((self.work / ".neoxider_agents/progress").exists())
+        self.assertIn(".neoxider_agents/scratch/task/", (self.capture / "prompt-1.txt").read_text(encoding="utf-8"))
 
     def test_progress_opt_in(self):
         result = self.run_task("--progress")
