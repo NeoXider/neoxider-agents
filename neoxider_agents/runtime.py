@@ -126,8 +126,29 @@ def child_lineage(name):
     """
     return {"AGENT_PARENT": name, "AGENT_TASK": name}
 
+_ERRORISH = ("error", "failed", "failure", "429", "rate_limit", "rate limit", "quota", "unauthorized",
+             "forbidden", "overloaded", "reconnecting", "api_retry", "agent_provider_error",
+             "timed out", "timeout", "billing", "usage limit", "context window", "payment",
+             "exceeded", "auth", "invalid", "not found", "server_error", "502", "503", "504", "500", "401", "403")
+
+
+def _errorish(line, event):
+    """Cheap guard: only error/stderr-shaped lines reach classify_failure."""
+    if isinstance(event, dict):
+        tag = event.get("type") or ""
+        if tag in ("error", "turn.failed", "retry", "retrying") or "error" in event or event.get("is_error"):
+            return True
+        if tag == "system" and event.get("subtype") == "api_retry":
+            return True
+        if tag == "result" and event.get("status") == "error":
+            return True
+    lowered = line.lower()
+    return any(marker in lowered for marker in _ERRORISH)
+
+
 class Turn:
-    def __init__(self, store, name, provider, model, effort, directory, session, prompt, terminal=False):
+    def __init__(self, store, name, provider, model, effort, directory, session, prompt, terminal=False,
+                 dialog_source=None, dialog_sequence=None):
         self.store, self.name = store, name
         self.provider, self.model, self.effort = provider, model, effort
         self.directory, self.session, self.prompt = directory, session, prompt
@@ -147,6 +168,11 @@ class Turn:
         self.failure = None
         self.wake = threading.Event()
         self.last_meta_time = 0
+        self.last_live_time = 0
+        self.dialog = None
+        self.dialog_source = dialog_source
+        self.dialog_sequence = dialog_sequence
+        self._live_filter = None
         self.parent_pid = int(os.environ.get("AGENT_LAUNCHER_PID") or os.getppid())
         if os.name == "nt" and not os.environ.get("AGENT_LAUNCHER_PID"):
             from .windows import processes
@@ -178,6 +204,47 @@ class Turn:
             with Lock(self.store.path(self.name, ".inbox")):
                 self.apply_control_locked(self.store.read(self.name))
 
+    def _ensure_dialog(self):
+        if self.dialog is None:
+            from .dialog import DialogJournal
+            self.dialog = DialogJournal(self.store, self.name)
+        return self.dialog
+
+    def _write_live(self, output_filter=None, activity=None, force=False):
+        """Heartbeat fields to NAME.live.json: no lock, no fsync, >=1s cadence.
+
+        .meta is rewritten only on state transitions (session spawn, terminal
+        state); readers merge this sidecar (Store.live) while a task runs.
+        """
+        now = time.monotonic()
+        if not force and now - self.last_live_time < 1.0:
+            return False
+        self.last_live_time = now
+        from activity import redact
+        filt = output_filter or self._live_filter
+        partial = ""
+        tokens = {}
+        if filt is not None:
+            partial = redact(" ".join(filt.last_assistant[-1200:].split()))
+            tokens = dict(getattr(filt, "usage", {}) or {})
+        data = {"activity_epoch": time.time(),
+                "last_activity": redact(" ".join(str(activity if activity is not None else self.last_activity).split()))[:500],
+                "partial_result": partial, "tokens": tokens}
+        if filt is not None and getattr(filt, "cost", None) is not None:
+            data["cost_usd"] = filt.cost
+        path = self.store.path(self.name, ".live.json")
+        temporary = path.with_name(path.name + ".tmp.%s" % os.getpid())
+        try:
+            temporary.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+            os.replace(str(temporary), str(path))
+        except OSError:
+            try:
+                temporary.unlink()
+            except OSError:
+                pass
+            return False
+        return True
+
     def _pump(self, stream, log, output_filter):
         pending = b""
         while True:
@@ -199,10 +266,20 @@ class Turn:
         from .diagnostics import classify_failure
         if self.provider.engine in ("codex", "opencode", "kimi", "devin", "junie", "claude", "glm", "gemini") and line.lstrip().startswith("{"):
             log.write(line)
-        fragments = output_filter.feed(line)
+        # Parse JSON once here and hand the object to the filter (which also
+        # exposes it as last_event for the dialog journal).
+        stripped = line.strip()
+        event, parsed = None, False
+        if stripped[:1] in ('{', '[', '"', '-') or stripped[:1].isdigit() or stripped in ("true", "false", "null"):
+            try:
+                event, parsed = json.loads(stripped), True
+            except ValueError:
+                event, parsed = None, False
+        fragments = output_filter.feed(line, event if parsed else None)
         # Codex's parser owns the retry/terminal distinction. In particular, a
         # Reconnecting 5/5 notice still announces an attempt, not its outcome.
-        if self.provider.engine != "codex" or output_filter.provider_error:
+        # Only error-shaped lines pay for failure classification.
+        if (self.provider.engine != "codex" or output_filter.provider_error) and _errorish(line, event if parsed else None):
             report = classify_failure(line, source="provider_stream", trusted=True)
             if report.blocking:
                 self.failure = report
@@ -217,17 +294,18 @@ class Turn:
             kind, detail = output_filter.events[-1]
             self.last_activity = "%s %s" % (kind, detail)
             log.write("[agent-activity] " + self.last_activity + "\n")
-        log.flush()
-        from activity import redact
+        try:
+            self._ensure_dialog().feed(output_filter.last_event, line)
+        except Exception:
+            pass  # the dialog journal must never break a provider turn
         sid = output_filter.session
         if sid and sid != self.session:
             self.session = sid
             self.store.update(self.name, session=sid)
-        # Filter activity sidecar is redacted and decoded in-process.
-        if time.monotonic() - self.last_meta_time >= 0.5:
-            self.store.update(self.name, activity_epoch=time.time(), last_activity=redact(" ".join(self.last_activity.split()))[:500],
-                              partial_result=redact(" ".join(output_filter.last_assistant[-1200:].split())))
-            self.last_meta_time = time.monotonic()
+        # Heartbeat fields go to the .live.json sidecar (redacted, throttled
+        # to 1s), never through the locked/fsynced .meta rewrite.
+        self._live_filter = output_filter
+        self._write_live(output_filter)
 
     def run(self):
         from .process import spawn, ControlSignal, pid_stamp, pid_alive
@@ -263,6 +341,11 @@ class Turn:
         code = 0
         control = ControlSignal(self.name)
         try:
+            try:
+                self._ensure_dialog().begin_turn(self.prompt, source=self.dialog_source,
+                                                   sequence=self.dialog_sequence)
+            except Exception:
+                pass  # the dialog journal must never break a provider turn
             with Lock(self.store.path(self.name, ".inbox")):
                 meta = self.store.read(self.name)
                 self.apply_control_locked(meta)
@@ -309,7 +392,8 @@ class Turn:
                         record_digest(self.store.path(self.name, ".activity.jsonl"), "tool", activity, self.provider.engine)
                         log.write("[agent-activity] " + activity + "\n")
                         log.flush()
-                        self.store.update(self.name, activity_epoch=time.time(), last_activity=activity)
+                        self._live_filter = output_filter
+                        self._write_live(output_filter, activity=activity)
                     # The wall-clock and no-output watchdogs are opt-in.
                     silence = self.silence_sec
                     if timeout and elapsed >= timeout:
@@ -353,6 +437,22 @@ class Turn:
                 code = self.tree.process.returncode or 0
             return code, output_filter, self.action, self.reason, self.by
         finally:
+            if self.dialog is not None and os.environ.get("AGENT_DIALOG_TURN_END", "1") != "0":
+                try:
+                    dialog_exit = code or (130 if self.action == "stop" else 0)
+                    if dialog_exit == 126:
+                        dialog_state = "limited"
+                    elif self.action == "stop":
+                        dialog_state = "stopped"
+                    elif self.action == "failure" or dialog_exit:
+                        dialog_state = "error"
+                    else:
+                        dialog_state = "done"
+                    self.dialog.turn_end(dialog_state, dialog_exit,
+                                         self.reason or ("provider exited %s" % dialog_exit if dialog_exit else ""))
+                    self._write_live(output_filter, force=True)
+                except Exception:
+                    pass  # the dialog journal must never break turn teardown
             if self.tree:
                 self.tree.close()
             control.close()

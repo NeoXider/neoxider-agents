@@ -23,42 +23,65 @@ def cap_bytes():
 
 
 class TailWriter:
-    """One shared writer for the pump/watchdog; trim before exceeding the cap."""
+    """One buffered writer per turn for the pump/watchdog; trim before exceeding the cap.
+
+    Writes accumulate in the buffered stream (logical size tracked in memory)
+    and reach the file on flush: at most every 2 s during a turn, on an
+    explicit flush(), and at close (turn end). ``size`` always reports the
+    logical (post-flush) size.
+    """
+    FLUSH_INTERVAL = 2.0
+
     def __init__(self, path, keep=False):
         self.path, self.keep = Path(path), keep
         self.cap = cap_bytes()
         self.lock = threading.RLock()
         self.stream = None
+        self.size = 0
+        self._last_flush = 0.0
 
     def __enter__(self):
         fd = os.open(str(self.path), os.O_RDWR | os.O_APPEND | os.O_CREAT, 0o600)
         self.stream = os.fdopen(fd, "a+b")
+        self.stream.seek(0, 2)
+        self.size = self.stream.tell()
+        self._last_flush = time.monotonic()
         return self
 
     def write(self, text):
         data = text.encode("utf-8")
         with self.lock:
-            self.stream.seek(0, 2)
-            size = self.stream.tell()
-            if not self.keep and size + len(data) > self.cap:
+            if not self.keep and self.size + len(data) > self.cap:
+                self.stream.flush()
                 # Half-cap slack avoids rewriting the tail on every subsequent line.
                 retained = max(0, self.cap // 2 - len(data))
-                self.stream.seek(max(0, size - retained))
+                self.stream.seek(max(0, self.size - retained))
                 previous = self.stream.read(retained) if retained else b""
                 data = (previous + data)[-self.cap:]
                 while data and data[0] & 0xC0 == 0x80:
                     data = data[1:]
                 self.stream.seek(0)
                 self.stream.truncate()
+                self.size = 0
             self.stream.write(data)
-            self.stream.flush()
+            self.size += len(data)
+            now = time.monotonic()
+            if now - self._last_flush >= self.FLUSH_INTERVAL:
+                self.stream.flush()
+                self._last_flush = now
 
     def flush(self):
         with self.lock:
-            self.stream.flush()
+            if self.stream is not None:
+                self.stream.flush()
+                self._last_flush = time.monotonic()
 
     def __exit__(self, *unused):
-        self.stream.close()
+        try:
+            self.flush()
+        finally:
+            if self.stream is not None:
+                self.stream.close()
 
 
 def retention_seconds():
@@ -121,13 +144,12 @@ def prune_task(store, name, meta=None, force=False, dry=False, errors=None):
 
 
 def record_digest(path, kind, detail, engine="", stamp=None):
-    from activity import compact
+    from activity import activity_writer
     # Store only the small redacted digest, never provider payloads or reasoning.
-    row = dict(recorded_at=stamp or time.time(), engine=engine, kind=kind,
-               detail=compact(detail, 240))
+    # The shared ActivityWriter keeps the fd open and coalesces same-kind
+    # deltas to at most one row per second (kind changes write immediately).
     try:
-        with Path(path).open("a", encoding="utf-8", newline="\n") as out:
-            out.write(json.dumps(row, ensure_ascii=False) + "\n")
+        activity_writer(path).write_digest(kind, detail, engine, stamp)
     except OSError:
         pass
 

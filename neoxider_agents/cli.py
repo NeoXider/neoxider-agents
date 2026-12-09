@@ -23,8 +23,8 @@ COMMANDS = {
     "list": "[LIMIT]",
     "top": "[NAME|GLOB...] [--active] [--state S,S] [--since 2h] [--here] [--once] [--json] [--interval SECONDS]", "dashboard": "(alias for top)",
     "diff": "NAME [--stat|--names] (changes since the task baseline)",
-    "pending": "[--strict]", "wait": "[NAME|GLOB...] [--timeout SECONDS] [--poll SECONDS] [--strict]",
-    "clean": "[--all] [--purge] [-n|--dry-run]", "prune": "[--all] [--purge] [-n|--dry-run]",
+    "pending": "[--strict]", "wait": "[NAME|GLOB...] [--timeout SECONDS] [--poll SECONDS] [--strict] [--own]",
+    "clean": "[--all] [--purge] [-n|--dry-run] [--space] [--json] [--older-than 30d] [--kinds K,...]", "prune": "[--all] [--purge] [-n|--dry-run]",
     "doctor": "[--deep|--json]", "provider-info": "ENGINE",
     "limits": "[-e ENGINE] [--probe [--force]] [--json]  (usage left on a provider without spending it: codex from its session logs, claude from the rate_limit_event in its task logs, other engines only their last recorded refusal; no -e lists codex, claude and opencode; --probe (codex only) spends one call after the recorded reset or once the refusal is older than AGENT_LIMITS_RECHECK_MIN, --force probes now)",
     "install": "ENGINE... [--method npm|script] [--force] [-n|--dry-run]  (install an agent CLI by its vendor's route)",
@@ -162,11 +162,12 @@ def parse(command, argv):
         switches.add("--all-mine")
     if command == "wait":
         operands.update({"--timeout": "timeout", "--poll": "poll"})
-        switches.add("--strict")
+        switches.update(("--strict", "--own"))
     if command == "pending":
         switches.add("--strict")
     if command in ("clean", "prune"):
-        switches.update(("--all", "--purge", "-n", "--dry-run"))
+        switches.update(("--all", "--purge", "-n", "--dry-run", "--space", "--json"))
+        operands.update({"--older-than": "older_than", "--kinds": "kinds"})
     if command == "doctor":
         switches.update(("--deep", "--json"))
     if command == "limits":
@@ -344,7 +345,7 @@ def dispatch(command, opts, args, store):
         if command == "wait":
             poll = integer(opts.get("poll", os.environ.get("AGENT_WAIT_POLL", 5)), "wait: --poll", 5)
             from . import selection
-            return views.wait(store, selection.expand(store, args), integer(opts.get("timeout", os.environ.get("AGENT_WAIT_TIMEOUT", 0)), "wait: --timeout"), max(0.1, poll), strict=bool(opts.get("--strict")))
+            return views.wait(store, selection.expand(store, args), integer(opts.get("timeout", os.environ.get("AGENT_WAIT_TIMEOUT", 0)), "wait: --timeout"), max(0.1, poll), strict=bool(opts.get("--strict")), own=bool(opts.get("--own")))
         return views.clean(store, opts)
     if command == "status":
         from . import selection

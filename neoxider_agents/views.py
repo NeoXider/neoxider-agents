@@ -1,6 +1,8 @@
 """Fast task views and wait: no subprocess polling and bounded transcript reads."""
+import json
 import os
 import re
+import shutil
 import sys
 import time
 import uuid
@@ -12,6 +14,16 @@ from .reporting import stop_block
 from .providers import limit_line, parse_limit_reset
 
 ICONS = {"running": "▶", "idle": "▷", "done": "✔", "waiting": "⏳", "error": "✖", "stalled": "⚠", "limited": "⛔", "silent": "◌", "stopped": "⏹", "orphaned": "⚠"}
+
+
+def _maybe_auto_clean(store):
+    maybe = getattr(store, "maybe_auto_clean", None)
+    if maybe is None:
+        return
+    try:
+        maybe()
+    except Exception:
+        pass
 
 
 def activity_text(store, name, meta):
@@ -52,6 +64,7 @@ def failure_cause(store, name, meta, state=None):
 
 
 def task_list(store, limit=20):
+    _maybe_auto_clean(store)
     rows = store.scan()
     if limit:
         rows = rows[:limit]
@@ -76,6 +89,7 @@ def task_list(store, limit=20):
 
 
 def status(store, name):
+    _maybe_auto_clean(store)
     meta = store.read(name)
     if not meta:
         raise ValueError("no such task: " + name)
@@ -120,12 +134,13 @@ def status_many(store, patterns, opts):
     """One table for several tasks: names, globs and filters; --detail appends each full status."""
     import json
     from . import selection, ux_tracking
+    _maybe_auto_clean(store)
     names, unmatched = selection.select(store, patterns, opts)
     if patterns and not names:
         raise ValueError("no task matches " + ", ".join("'%s'" % item for item in patterns))
     for item in unmatched:
         print("[agent.sh] no task matches '%s'" % item, file=sys.stderr)
-    rows = ux_tracking.dashboard_data(store, names)
+    rows = ux_tracking.dashboard_data(store, names, fast=bool(opts.get("--active")))
     rows.sort(key=lambda row: row["state"] not in selection.ACTIVE_STATES)
     if opts.get("--json"):
         print(json.dumps(rows, ensure_ascii=False))
@@ -188,9 +203,16 @@ def pending(store, strict=False):
     return 3 if count and strict else 0
 
 
-def wait(store, names, timeout=0, poll=5, strict=False):
+def wait(store, names, timeout=0, poll=5, strict=False, own=False):
+    """Observe tasks until they settle. Observe-only by default (B2): no
+    wait_pid is registered, so killing this waiter can never stop a watched
+    task through the runtime's wait_pid check. With own=True the waiter
+    registers wait_pid (the runtime stops the owned tree when an owned
+    waiter dies abruptly); interrupt/cleanup here only clears wait_pid.
+    """
     if not names:
-        names = [name for name, meta, _ in store.scan() if mine(meta) and effective(store, name, meta) in ("running", "idle")]
+        entries = store.active_tasks() if hasattr(store, "active_tasks") else store.scan()
+        names = [name for name, meta, _ in entries if mine(meta) and effective(store, name, meta) in ("running", "idle")]
     for name in names:
         valid_name(name)
     if not names:
@@ -199,27 +221,20 @@ def wait(store, names, timeout=0, poll=5, strict=False):
     from .process import pid_stamp
     token = uuid.uuid4().hex
     watched = []
-    for name in names:
-        meta = store.read(name)
-        if not (meta.get("core_version") and meta.get("detached") == "1" and meta.get("state") == "running"):
-            continue
-        with Lock(store.path(name, ".waiter")):
+    if own:
+        for name in names:
             meta = store.read(name)
-            if meta.get("core_version") and meta.get("detached") == "1" and meta.get("state") == "running":
-                store.update(name, wait_pid=os.getpid(), wait_start=pid_stamp(os.getpid()), wait_token=token)
-                watched.append(name)
+            if not (meta.get("core_version") and meta.get("detached") == "1" and meta.get("state") == "running"):
+                continue
+            with Lock(store.path(name, ".waiter")):
+                meta = store.read(name)
+                if meta.get("core_version") and meta.get("detached") == "1" and meta.get("state") == "running":
+                    store.update(name, wait_pid=os.getpid(), wait_start=pid_stamp(os.getpid()), wait_token=token)
+                    watched.append(name)
     try:
-        return _wait(store, names, timeout, poll, strict)
-    except BaseException:
-        from .lifecycle import stop
-        for name in watched:
-            if store.read(name).get("wait_token") == token:
-                try:
-                    stop(store, name, "user", "launcher stopped")
-                except (OSError, ValueError):
-                    pass
-        raise
+        return _wait(store, names, timeout, poll, strict, own=own)
     finally:
+        # B2: cleanup only ever clears our wait registration — never stop.
         for name in watched:
             try:
                 with Lock(store.path(name, ".waiter")):
@@ -229,7 +244,7 @@ def wait(store, names, timeout=0, poll=5, strict=False):
                 pass
 
 
-def _wait(store, names, timeout, poll, strict=False):
+def _wait(store, names, timeout, poll, strict=False, own=False):
     from .runtime import pipe_closed
     started = time.monotonic()
     settled = set()
@@ -239,10 +254,8 @@ def _wait(store, names, timeout, poll, strict=False):
     sleeper = Event()
     while len(settled) < len(names):
         if pipe_closed():
-            from .lifecycle import stop
-            for name in names:
-                if store.read(name).get("wait_pid") == str(os.getpid()):
-                    stop(store, name, "user", "launcher stopped")
+            # B2: a broken output pipe ends the wait locally; it never stops
+            # a watched task (an owned waiter's death is the runtime's call).
             return 130
         for name in names:
             if name in settled:
@@ -339,9 +352,10 @@ def _stalled(store, names):
             continue
         if rows is None:
             rows = _process_rows()
-        if os.name == "nt" and not rows:
-            # WHY: under heavy load the process query can time out; without the table a waiting build looks hung,
-            # and stopping the worker then is worse than reporting a stall one poll later.
+        if not rows:
+            # WHY (B13): without a process table (POSIX, or the native snapshot
+            # failed under load) a waiting build looks hung; never nudge/stop
+            # a worker on missing evidence — report nothing this poll.
             continue
         job = _running_job(store, name, store.read(name), rows)
         if job and silent < job_limit:
@@ -463,22 +477,32 @@ def _daemon_job(store, name, rows):
     return ""
 
 
+_PROCESS_CACHE = {"at": 0.0, "rows": []}
+_PROCESS_CACHE_SEC = 45
+
+
 def _process_rows():
-    """Windows process table rows {p, pp, n, c, t} (pid, parent pid, name, command line, creation epoch), or []."""
+    """Process table rows {p, pp, n, c, t} (pid, parent pid, name, command line, creation epoch), or [].
+
+    S5: native Toolhelp32 snapshot (windows.processes with on-demand
+    cmdlines) instead of spawning PowerShell on every wait poll; the result
+    is cached 45s. POSIX has no snapshot here, so callers must not nudge.
+    """
     if os.name != "nt":
         return []
-    import json
-    import subprocess
-    script = ("Get-CimInstance Win32_Process | ForEach-Object { [pscustomobject]@{ p = [int]$_.ProcessId; "
-              "pp = [int]$_.ParentProcessId; n = $_.Name; c = $_.CommandLine; "
-              "t = ([DateTimeOffset]$_.CreationDate).ToUnixTimeSeconds() } } | ConvertTo-Json -Compress")
+    now = time.monotonic()
+    if _PROCESS_CACHE["rows"] and now - _PROCESS_CACHE["at"] < _PROCESS_CACHE_SEC:
+        return _PROCESS_CACHE["rows"]
     try:
-        raw = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True,
-                             text=True, timeout=90, creationflags=0x08000000).stdout
-        rows = json.loads(raw or "[]")
-    except (OSError, ValueError, subprocess.SubprocessError):
-        return []
-    return [rows] if isinstance(rows, dict) else rows
+        from .windows import processes
+        raw = processes(cmdline=True)
+    except Exception:
+        raw = []
+    rows = [{"p": pid, "pp": ppid, "n": name, "c": command or "", "t": int(created or 0)}
+            for pid, ppid, name, command, created in raw]
+    if rows:
+        _PROCESS_CACHE.update(at=now, rows=rows)
+    return rows
 
 
 def _running_job(store, name, meta, rows):
@@ -600,17 +624,282 @@ def log(store, name, opts):
     return 0
 
 
+# B16 leftover patterns: tmp publishes (pid- or uuid-named), lock candidates
+# and reap guards, owner lock dirs, fan prompts, reserves and output spools
+# (output.py `_spool`: NAME.<pid>-<uuid>.<suffix>). The non-greedy task prefix
+# plus a valid-name/meta check keeps other tasks' files out of a task's sweep.
+_LEFTOVER = re.compile(r"^(?P<task>.+?)(?:\.md\.tmp\.\d+|\.answer\.tmp\.\d+|\.fan\.prompt|\.reserve"
+                       r"|\.lock\.d\.candidate\..+|\.owner\.lock\.d|\.reap|\.tmp\.[0-9a-f]{32}"
+                       r"|\.\d+-[0-9a-f]{32}\..+)$")
+
+
+def _leftover_entries(store):
+    """(per_task, orphans): leftover paths in the store root from one listing.
+
+    per_task maps a task name (its meta exists) to its leftover paths;
+    orphans are (prefix, path) whose prefix has no meta file.
+    """
+    per_task, orphans = {}, []
+    try:
+        entries = list(os.scandir(str(store.root)))
+    except OSError:
+        return per_task, orphans
+    for entry in entries:
+        match = _LEFTOVER.match(entry.name)
+        if not match:
+            continue
+        task = match.group("task")
+        try:
+            valid_name(task)
+        except ValueError:
+            continue
+        path = Path(entry.path)
+        try:
+            has_meta = store.path(task, ".meta").is_file()
+        except (OSError, ValueError):
+            continue
+        if has_meta:
+            per_task.setdefault(task, []).append(path)
+        else:
+            orphans.append((task, path))
+    return per_task, orphans
+
+
+def _path_size(path):
+    try:
+        if path.is_dir() and not path.is_symlink():
+            return sum(child.stat().st_size for child in path.rglob("*")
+                       if child.is_file() and not child.is_symlink())
+        return path.stat().st_size
+    except OSError:
+        return 0
+
+
+def _remove_path(path):
+    if path.is_dir() and not path.is_symlink():
+        shutil.rmtree(str(path))
+    else:
+        path.unlink()
+
+
+def _parse_older_than(opts):
+    raw = opts.get("--older-than") or opts.get("older_than") or "30d"
+    match = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*([smhd])?\s*", str(raw).lower())
+    if not match:
+        raise ValueError("clean --space: --older-than must look like 30d (a bare number means days)")
+    unit = match.group(2) or "d"
+    return float(match.group(1)) * {"s": 1 / 86400, "m": 1 / 1440, "h": 1 / 24, "d": 1}[unit]
+
+
+def _reporting_space(store, older_than_days=0):
+    """reporting.space_report(store, older_than_days=...) when provided; None otherwise.
+
+    The age argument must match the caller's cutoff: reporting eligibility
+    is age-based, so the default (0 = all settled tasks) would over-report
+    baselines for tasks younger than the --space cutoff.
+    """
+    try:
+        from . import reporting
+    except Exception:
+        return None
+    fn = getattr(reporting, "space_report", None)
+    if not callable(fn):
+        return None
+    try:
+        result = fn(store, older_than_days=older_than_days)
+    except TypeError:
+        try:
+            result = fn(store)
+        except Exception:
+            return None
+    except Exception:
+        return None
+    return result if isinstance(result, dict) else None
+
+
+def _baselines_from_report(report):
+    if not isinstance(report, dict):
+        return None
+    kinds = report.get("kinds", report)
+    if not isinstance(kinds, dict) or "baselines" not in kinds:
+        return None
+    value = kinds["baselines"]
+    if isinstance(value, dict):
+        try:
+            return {"files": int(value.get("files", 0)), "bytes": int(value.get("bytes", 0))}
+        except (TypeError, ValueError):
+            return None
+    if isinstance(value, (int, float)):
+        return {"files": 0, "bytes": int(value)}
+    return None
+
+
+def _reporting_free_baselines(store, older_than_days=0):
+    """reporting.free_space(store, ["baselines"], older_than_days=..., dry=False).
+
+    Returns the freed baselines {"files","bytes"} from its result, or None
+    when delegation is unavailable (caller then frees baselines locally).
+    """
+    try:
+        from . import reporting
+    except Exception:
+        return None
+    fn = getattr(reporting, "free_space", None)
+    if not callable(fn):
+        return None
+    try:
+        result = fn(store, ["baselines"], older_than_days=older_than_days, dry=False)
+    except TypeError:
+        try:
+            result = fn(store, ["baselines"])
+        except Exception:
+            return None
+    except Exception:
+        return None
+    if isinstance(result, dict):
+        freed = result.get("freed", result)
+        if isinstance(freed, dict) and isinstance(freed.get("baselines"), dict):
+            try:
+                return {"files": int(freed["baselines"].get("files", 0)),
+                        "bytes": int(freed["baselines"].get("bytes", 0))}
+            except (TypeError, ValueError):
+                pass
+    return {}  # freed, but in a shape we cannot read; caller uses sized figures
+
+
+_SPACE_KINDS = ("baselines", "raw_logs", "activity", "journals", "leftovers")
+
+
+def _task_kind_paths(store, name, leftover_paths):
+    baseline_dir = store.path(name, ".baseline.files")
+    baselines = [store.path(name, ".baseline.json")]
+    if baseline_dir.is_dir():
+        baselines += sorted(baseline_dir.rglob("*"), key=lambda p: len(p.parts), reverse=True) + [baseline_dir]
+    return {
+        "baselines": baselines,
+        "raw_logs": [store.path(name, ".log"), store.path(name, ".launcher.log")],
+        "activity": [store.path(name, ".activity.jsonl")],
+        "journals": [store.path(name, ".dialog.jsonl"), store.path(name, ".history.jsonl")],
+        "leftovers": list(leftover_paths),
+    }
+
+
+def _clean_space(store, opts):
+    dry = bool(opts.get("-n") or opts.get("--dry-run"))
+    days = _parse_older_than(opts)
+    cutoff = time.time() - days * 86400
+    chosen_raw = opts.get("--kinds") or opts.get("kinds") or "baselines,raw_logs,activity,leftovers"
+    chosen = {item.strip() for item in (chosen_raw if isinstance(chosen_raw, (list, tuple))
+                                        else str(chosen_raw).split(",")) if item.strip()}
+    # Journals (dialog/history) are reported but kept unless explicitly chosen:
+    # --space frees bulk, it does not erase the kept record of a task.
+    kinds = {kind: {"files": 0, "bytes": 0} for kind in _SPACE_KINDS}
+    eligible, per_task_paths = [], {}
+    leftover_by_task, orphans = _leftover_entries(store)
+    for name, meta, stamp in store.scan():
+        if effective(store, name, meta) in ("running", "idle", "waiting", "orphaned", "queued"):
+            continue
+        if stamp >= cutoff or store.inbox(name):
+            continue
+        eligible.append(name)
+        task_paths = _task_kind_paths(store, name, leftover_by_task.get(name, []))
+        per_task_paths[name] = task_paths
+        for kind, paths in task_paths.items():
+            for path in paths:
+                try:
+                    path.stat()
+                except OSError:
+                    continue
+                kinds[kind]["files"] += 1
+                kinds[kind]["bytes"] += _path_size(path)
+    orphan_paths = []
+    for _prefix, path in orphans:
+        try:
+            if path.stat().st_mtime >= cutoff:
+                continue
+        except OSError:
+            continue
+        orphan_paths.append(path)
+        kinds["leftovers"]["files"] += 1
+        kinds["leftovers"]["bytes"] += _path_size(path)
+    report = _reporting_space(store, older_than_days=days)
+    delegated_baselines = _baselines_from_report(report)
+    if delegated_baselines is not None:
+        kinds["baselines"] = delegated_baselines
+    freed = {kind: {"files": 0, "bytes": 0} for kind in _SPACE_KINDS}
+    failures = []
+    if not dry:
+        delegated_done = False
+        for name in eligible:
+            for kind, paths in per_task_paths[name].items():
+                if kind not in chosen:
+                    continue
+                if kind == "baselines" and delegated_baselines is not None and not delegated_done:
+                    freed_baselines = _reporting_free_baselines(store, older_than_days=days)
+                    if freed_baselines is not None:
+                        delegated_done = True
+                        freed["baselines"] = freed_baselines if freed_baselines else dict(delegated_baselines)
+                        continue
+                for path in paths:
+                    try:
+                        size = _path_size(path)
+                        path.stat()
+                        _remove_path(path)
+                        freed[kind]["files"] += 1
+                        freed[kind]["bytes"] += size
+                    except FileNotFoundError:
+                        continue
+                    except OSError as error:
+                        failures.append((path, error))
+        if "leftovers" in chosen:
+            for path in orphan_paths:
+                try:
+                    size = _path_size(path)
+                    _remove_path(path)
+                    freed["leftovers"]["files"] += 1
+                    freed["leftovers"]["bytes"] += size
+                except FileNotFoundError:
+                    continue
+                except OSError as error:
+                    failures.append((path, error))
+    payload = {"kinds": kinds, "tasks": eligible,
+               "total_bytes": sum(kind["bytes"] for kind in kinds.values()),
+               "older_than_days": int(days) if float(days).is_integer() else days,
+               "dry_run": dry, "freed": freed}
+    if opts.get("--json"):
+        print(json.dumps(payload, ensure_ascii=False))
+    else:
+        for kind in _SPACE_KINDS:
+            print("[agent.sh] space %s: %s file(s), %s byte(s)" % (kind, kinds[kind]["files"], kinds[kind]["bytes"]))
+        print("[agent.sh] space: %s task(s), %s byte(s), older than %s day(s)%s" %
+              (len(eligible), payload["total_bytes"], payload["older_than_days"], " (dry run)" if dry else ""))
+        if not dry:
+            print("[agent.sh] space freed: %s byte(s)" % sum(kind["bytes"] for kind in freed.values()))
+    for path, error in failures:
+        print("[neoxider] could not remove %s: %s; retry clean" % (path, error), file=sys.stderr)
+    return 1 if failures else 0
+
+
 def clean(store, opts):
+    _maybe_auto_clean(store)
+    if opts.get("--space"):
+        return _clean_space(store, opts)
     count = 0
     failures = []
     dry = bool(opts.get("-n") or opts.get("--dry-run"))
+    leftover_by_task, orphans = _leftover_entries(store)
+    blocked, handled = set(), set()
     for name, meta, _ in store.scan():
         state = effective(store, name, meta)
         if state in ("running", "idle", "orphaned") or (state == "waiting" and not opts.get("--all")):
+            blocked.add(name)
             continue
         if store.inbox(name) and not (opts.get("--all") or opts.get("--purge")):
+            blocked.add(name)
             continue
         paths = [store.path(name, ".md"), store.path(name, ".launcher.log")]
+        # B16: swept leftovers of this (settled, deliverable-clean) task.
+        paths += leftover_by_task.get(name, [])
         from .logs import prune_task
         before = len(failures)
         if prune_task(store, name, meta, force=True, dry=dry, errors=failures):
@@ -620,7 +909,9 @@ def clean(store, opts):
             # Preserve the task and its only answer when migration/removal failed.
             continue
         if meta.get("dir") and (meta.get("progress") == "1" or not meta.get("core_version")):
+            # C4: both the legacy root progress file and .neoxider_agents/progress/.
             paths.append(Path(meta["dir"]) / ("PROGRESS.%s.md" % name))
+            paths.append(Path(meta["dir"]) / ".neoxider_agents" / "progress" / ("%s.md" % name))
         if opts.get("--purge"):
             try:
                 paths += [Path(p.path) for p in os.scandir(str(store.root))
@@ -648,18 +939,44 @@ def clean(store, opts):
                 resolved = path.resolve()
                 allowed = store.root.resolve()
                 project = Path(meta["dir"]).resolve() if meta.get("dir") else None
-                project_progress = project and path.name == "PROGRESS.%s.md" % name and resolved.parent == project
+                project_progress = bool(project) and (
+                    (path.name == "PROGRESS.%s.md" % name and resolved.parent == project) or
+                    (path.name == "%s.md" % name and resolved.parent == project / ".neoxider_agents" / "progress"))
                 if resolved != allowed and allowed not in resolved.parents and not project_progress:
                     print("[neoxider] skip cleanup path outside task state: " + str(path))
                     continue
                 print("[agent.sh] %s %s" % ("would remove" if dry else "remove", path))
+                handled.add(resolved)
                 if not dry:
-                    path.rmdir() if path.is_dir() else path.unlink()
+                    _remove_path(path)
                 count += 1
             except FileNotFoundError:
                 continue
             except OSError as error:
                 failures.append((path, error))
+    # B16 orphan leftovers: prefix task has no meta (settled-by-absence), but
+    # never anything belonging to a live/blocked task (prefix guard).
+    for _prefix, path in orphans:
+        if any(path.name.startswith(blocked_name + ".") for blocked_name in blocked):
+            continue
+        try:
+            path.stat()
+            resolved = path.resolve()
+            allowed = store.root.resolve()
+            if resolved in handled:
+                continue
+            if resolved != allowed and allowed not in resolved.parents:
+                print("[neoxider] skip cleanup path outside task state: " + str(path))
+                continue
+            print("[agent.sh] %s %s" % ("would remove" if dry else "remove", path))
+            handled.add(resolved)
+            if not dry:
+                _remove_path(path)
+            count += 1
+        except FileNotFoundError:
+            continue
+        except OSError as error:
+            failures.append((path, error))
     print("[agent.sh] clean: %s file(s)" % count)
     for path, error in failures:
         print("[neoxider] could not remove %s: %s; retry clean" % (path, error), file=sys.stderr)

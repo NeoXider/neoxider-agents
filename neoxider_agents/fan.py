@@ -187,14 +187,20 @@ def fan(store, base, prompts, opts):
         launched.append({"name": name, "process": process, "stamp": pid_stamp(process.pid),
                          "since": since, "generation": generation})
         print("[agent.sh] ⇉ fanned %s (pid %s)" % (name, process.pid), file=sys.stderr)
-    deadline = time.monotonic() + 15
-    for name, process, stamp in ((row["name"], row["process"], row["stamp"]) for row in launched):
+    # Proportional publish deadline: each task gets its own 15s budget,
+    # staggered by index, so task N is not starved by the wait for tasks
+    # before it (previously one shared 15s deadline for the whole wave).
+    per_task = 15.0
+    started_at = time.monotonic()
+    for index, (name, process, stamp) in enumerate(
+            ((row["name"], row["process"], row["stamp"]) for row in launched), 1):
+        deadline = started_at + per_task * index
         while store.read(name).get("pid") != str(process.pid):
             if process.poll() is not None:
                 raise ValueError("fan: task %s failed before publishing its owner; use neoxider status %s (or --log to retain launcher output)" % (name, name))
             if time.monotonic() >= deadline:
                 kill_tree(process.pid, stamp=stamp)
-                raise ValueError("fan: task %s did not publish its owner within 15s" % name)
+                raise ValueError("fan: task %s did not publish its owner within %ss" % (name, int(per_task)))
             Event().wait(0.05)
     print("[agent.sh] launched %s parallel task(s) under '%s'. Poll: agent.sh list" % (len(names), base), file=sys.stderr)
     print("[agent.sh] Start ONE tracked background job: neoxider wait %s; completion is its exit." % " ".join(names), file=sys.stderr)

@@ -1,6 +1,7 @@
 """Legacy-compatible atomic task state, publication locks and bounded log access."""
 import os
 import json
+import random
 import re
 import shutil
 import time
@@ -10,6 +11,36 @@ from threading import Event
 
 MARK = "---------- output ----------"
 NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+# Raw meta states indexed under store.active/; queued is deliberately excluded
+# (a queued task is not running yet), terminal states remove the index entry.
+ACTIVE_INDEX_STATES = ("running", "idle", "orphaned", "waiting")
+SETTLED_STATES = ("done", "error", "stopped", "limited", "silent", "stalled")
+
+
+def lenient_config():
+    """Config JSON read without the engine/model/effort key whitelist (read-only import)."""
+    try:
+        from .config import read
+        return read()
+    except Exception:
+        try:
+            from .config import config_path
+            data = json.loads(config_path().read_text(encoding="utf-8-sig"))
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
+
+def auto_clean_days():
+    """AGENT_AUTO_CLEAN_DAYS or config auto_clean_days; 0 (off) when unset/invalid."""
+    raw = os.environ.get("AGENT_AUTO_CLEAN_DAYS")
+    if raw is None or not str(raw).strip():
+        raw = lenient_config().get("auto_clean_days", "")
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return 0.0
+    return value if value > 0 else 0.0
 
 
 def native_path(value):
@@ -104,6 +135,7 @@ class Lock:
         from .process import pid_stamp
         deadline = time.monotonic() + self.timeout if self.timeout is not None else None
         sleeper = Event()
+        delay = 0.05
         candidate = Path(str(self.path) + ".candidate." + self.token)
         while True:
             try:
@@ -123,7 +155,10 @@ class Lock:
             if deadline and time.monotonic() >= deadline:
                 detail = ", ".join("held by pid %s (%s)" % (pid, "alive" if alive else "dead") for pid, alive in holders)
                 raise ValueError("task lock timed out: " + str(self.path) + ("; " + detail if detail else "; holder unknown"))
-            sleeper.wait(0.1)
+            # S10: increasing backoff with jitter instead of a fixed 100ms poll,
+            # so many contenders on one lock do not wake in lockstep.
+            sleeper.wait(delay + random.uniform(0, delay * 0.5))
+            delay = min(0.5, delay * 1.5 + 0.01)
 
     def _holders(self):
         from .process import pid_alive
@@ -165,8 +200,20 @@ class Lock:
                 try:
                     # Another reaper may already have published a live generation.
                     holders = self._holders()
-                    if not holders or any(alive for _, alive in holders):
+                    if any(alive for _, alive in holders):
                         return False
+                    if not holders:
+                        # B14: an empty lock dir may be a publisher between rename
+                        # and owner write; only reclaim it once it is old.
+                        try:
+                            empty_age = int(os.environ.get("AGENT_EMPTY_LOCK_RECLAIM_SEC", "30"))
+                        except ValueError:
+                            empty_age = 30
+                        try:
+                            if time.time() - self.path.stat().st_mtime < max(0, empty_age):
+                                return False
+                        except OSError:
+                            return False
                     retired = Path(str(self.path) + ".retired." + uuid.uuid4().hex)
                     os.rename(str(self.path), str(retired))
                     try:
@@ -323,6 +370,8 @@ class Store:
 
     def read(self, name):
         data = read_meta(self.path(name, ".meta"))
+        if data:
+            self._sync_active(name, data)
         if data and data.get("state") != "running":
             from .logs import prune_task
             prune_task(self, name, data)
@@ -341,6 +390,7 @@ class Store:
         data = read_meta(path)
         data.update({key: str(value) for key, value in fields.items()})
         atomic_write(path, "".join("%s=%s\n" % item for item in data.items()))
+        self._sync_active(name, data)
         return data
 
     def scan(self):
@@ -356,6 +406,146 @@ class Store:
         for name, meta, _ in result:
             prune_task(self, name, meta)
         return sorted(result, key=lambda item: (-item[2], item[0]))
+
+    def _active_dir(self):
+        return self.root / "active"
+
+    def _sync_active(self, name, meta):
+        """Keep store.active/<name> present iff the meta state is indexed (S1).
+
+        Content is only the state string (debugging); readers verify against
+        the meta file, so a torn write can never resurrect a settled task.
+        """
+        try:
+            valid_name(name)
+        except ValueError:
+            return
+        entry = self._active_dir() / name
+        state = meta.get("state", "")
+        try:
+            if state in ACTIVE_INDEX_STATES:
+                if entry.is_file():
+                    try:
+                        if entry.read_text(encoding="utf-8").strip() == state:
+                            return
+                    except OSError:
+                        pass
+                entry.parent.mkdir(parents=True, exist_ok=True)
+                entry.write_text(state + "\n", encoding="utf-8")
+            elif entry.exists():
+                entry.unlink()
+        except OSError:
+            pass
+
+    def active_tasks(self):
+        """Yield (name, meta, mtime) for active-index entries whose meta verifies live.
+
+        Reads only the small active/ index, never a full store scan — except
+        the one-time legacy populate when the index does not exist yet.
+        Stale entries (meta gone or terminal) are pruned lazily.
+        """
+        index = self._active_dir()
+        if not index.is_dir():
+            try:
+                index.mkdir(parents=True, exist_ok=True)
+            except OSError:
+                return []
+            for name, meta, _ in self.scan():
+                self._sync_active(name, meta)
+        result = []
+        try:
+            entries = list(index.iterdir())
+        except OSError:
+            return []
+        for entry in entries:
+            name = entry.name
+            if not NAME.fullmatch(name):
+                continue
+            try:
+                if not entry.is_file():
+                    continue
+                meta_path = self.path(name, ".meta")
+                stamp = meta_path.stat().st_mtime
+            except (OSError, ValueError):
+                continue
+            meta = read_meta(meta_path)
+            if meta.get("state") in ACTIVE_INDEX_STATES:
+                result.append((name, meta, stamp))
+            else:
+                try:
+                    entry.unlink()
+                except OSError:
+                    pass
+        return sorted(result, key=lambda item: (-item[2], item[0]))
+
+    def live(self, name):
+        """NAME.live.json heartbeat sidecar (C7); {} when absent or malformed."""
+        try:
+            data = json.loads(self.path(name, ".live.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    def maybe_auto_clean(self, force=False):
+        """Throttled (1h marker) removal of bulky files of old settled tasks.
+
+        OFF unless AGENT_AUTO_CLEAN_DAYS > 0 or config auto_clean_days > 0.
+        Keeps meta/answer/dialog/history; never touches live tasks or tasks
+        with an undelivered inbox.
+        """
+        days = auto_clean_days()
+        if days <= 0:
+            return {"tasks": 0, "bytes": 0, "skipped": True}
+        marker = self.root / ".auto-clean-marker"
+        try:
+            fresh = marker.is_file() and time.time() - marker.stat().st_mtime < 3600
+        except OSError:
+            fresh = False
+        if fresh and not force:
+            return {"tasks": 0, "bytes": 0, "skipped": True, "throttled": True}
+        try:
+            marker.write_text("%s\n" % time.time(), encoding="ascii")
+        except OSError:
+            return {"tasks": 0, "bytes": 0, "skipped": True}
+        cutoff = time.time() - days * 86400
+        cleaned, freed = 0, 0
+        for name, meta, stamp in self.scan():
+            if meta.get("state") not in SETTLED_STATES or stamp >= cutoff:
+                continue
+            if self.inbox(name):
+                continue
+            targets = [self.path(name, ".baseline.json"), self.path(name, ".log"),
+                       self.path(name, ".launcher.log"), self.path(name, ".activity.jsonl")]
+            baseline_dir = self.path(name, ".baseline.files")
+            stack = [baseline_dir] if baseline_dir.is_dir() else []
+            while stack:
+                current = stack.pop()
+                try:
+                    for child in current.iterdir():
+                        if child.is_dir() and not child.is_symlink():
+                            stack.append(child)
+                        else:
+                            targets.append(child)
+                except OSError:
+                    pass
+            if baseline_dir.is_dir():
+                targets.append(baseline_dir)
+            removed = False
+            for target in targets:
+                try:
+                    if target.is_dir():
+                        size = sum(child.stat().st_size for child in target.rglob("*") if child.is_file())
+                        shutil.rmtree(str(target), ignore_errors=True)
+                    else:
+                        size = target.stat().st_size
+                        target.unlink()
+                    freed += size
+                    removed = True
+                except OSError:
+                    pass
+            if removed:
+                cleaned += 1
+        return {"tasks": cleaned, "bytes": freed}
 
     def resolve(self, ref=""):
         if ref and NAME.fullmatch(ref) and self.path(ref, ".meta").is_file():

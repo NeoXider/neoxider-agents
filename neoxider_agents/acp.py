@@ -59,10 +59,15 @@ class Adapter:
                     self.total_chars += len(delta)
                     emit({"role": "assistant", "content": delta, "type": "acp.delta"})
             elif kind in ("tool_call", "tool_call_update"):
-                emit({"type": "tool_use", "part": {"tool": update.get("title") or update.get("kind") or "tool",
-                       "state": {"input": update.get("rawInput") or {}, "status": update.get("status")}}})
+                tool_id = update.get("toolCallId")
+                emit({"type": "tool_use", "toolCallId": tool_id,
+                       "update": kind == "tool_call_update",
+                       "part": {"tool": update.get("title") or update.get("kind") or "tool",
+                                "toolCallId": tool_id,
+                                "state": {"input": update.get("rawInput") or {}, "status": update.get("status")}}})
             elif kind == "agent_thought_chunk":
-                emit({"type": "thinking"})
+                thought = (update.get("content") or {}).get("text") or ""
+                emit({"type": "thinking", "chars": len(thought)})
         if method and "id" in message:
             if method == "session/request_permission":
                 # Unattended work answers its own permission prompts; a chat-only run refuses every one.

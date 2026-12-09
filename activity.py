@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import re
 import sys
+import threading
 import time
 
 TAIL_BYTES = 65536
@@ -117,6 +118,108 @@ def native_path(value):
     return value
 
 
+def _open_append(path):
+    """Append fd kept open for the writer's lifetime.
+
+    On Windows, open with FILE_SHARE_DELETE so a state dir can still be
+    unlinked (temp cleanup, clean) while the fd is open; plain os.open
+    would block every later delete of the activity file.
+    """
+    target = native_path(path)
+    if os.name == "nt":
+        try:
+            import ctypes
+            import msvcrt
+            kernel32 = ctypes.windll.kernel32
+            kernel32.CreateFileW.restype = ctypes.c_void_p
+            kernel32.CreateFileW.argtypes = [ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32,
+                                             ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p]
+            handle = kernel32.CreateFileW(target, 0x40000000, 0x00000001 | 0x00000002 | 0x00000004,
+                                          None, 4, 0x80, None)
+            if handle and handle != ctypes.c_void_p(-1).value:
+                return msvcrt.open_osfhandle(int(handle), os.O_WRONLY | os.O_APPEND)
+        except Exception:
+            pass
+    return os.open(target, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+
+
+class ActivityWriter:
+    """One kept-open append fd per activity file, with digest coalescing.
+
+    Digest rows are written immediately on a kind change, and at most once
+    per second while the same kind keeps arriving (deltas). Raw event rows
+    (record_event) are never coalesced away, only their open/close churn is.
+    """
+
+    def __init__(self, path):
+        self.path = str(path)
+        self._fd = None
+        self._lock = threading.RLock()
+        self._last_kind = None
+        self._last_write = 0.0
+
+    def _stream(self):
+        if self._fd is not None and not Path(self.path).exists():
+            # The file was unlinked under us (e.g. a fresh state dir reused
+            # the path): reopen so writes land in the live file.
+            self.close()
+        if self._fd is None:
+            self._fd = _open_append(self.path)
+        return self._fd
+
+    def write_line(self, text):
+        with self._lock:
+            payload = text.encode("utf-8")
+            fd = self._stream()
+            while payload:
+                payload = payload[os.write(fd, payload):]
+
+    def write_digest(self, kind, detail, engine="", stamp=None):
+        now = time.monotonic()
+        with self._lock:
+            if kind == self._last_kind and now - self._last_write < 1.0:
+                return False
+            row = dict(recorded_at=stamp or time.time(), engine=engine, kind=kind,
+                       detail=compact(detail, 240))
+            self.write_line(json.dumps(row, ensure_ascii=False) + "\n")
+            self._last_kind, self._last_write = kind, now
+            return True
+
+    def close(self):
+        with self._lock:
+            if self._fd is not None:
+                try:
+                    os.close(self._fd)
+                except OSError:
+                    pass
+                self._fd = None
+            self._last_kind, self._last_write = None, 0.0
+
+
+_WRITERS = {}
+_WRITERS_LOCK = threading.Lock()
+
+
+def activity_writer(path):
+    key = str(path)
+    with _WRITERS_LOCK:
+        writer = _WRITERS.get(key)
+        if writer is None:
+            writer = ActivityWriter(path)
+            _WRITERS[key] = writer
+        return writer
+
+
+def close_activity_writers(path=None):
+    with _WRITERS_LOCK:
+        writers = ([_WRITERS.pop(str(path))] if path is not None and str(path) in _WRITERS
+                   else list(_WRITERS.values()))
+        if path is None:
+            _WRITERS.clear()
+    for writer in writers:
+        writer.close()
+
+
 def record_event(event, engine):
     target = os.environ.get("AGENT_ACTIVITY_FILE")
     if not target or not isinstance(event, dict):
@@ -124,13 +227,7 @@ def record_event(event, engine):
     data = json.dumps({"recorded_at": time.time(), "engine": engine,
                        "event": safe_event(event)}, ensure_ascii=False) + "\n"
     try:
-        fd = os.open(native_path(target), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-        try:
-            payload = data.encode("utf-8")
-            while payload:
-                payload = payload[os.write(fd, payload):]
-        finally:
-            os.close(fd)
+        activity_writer(target).write_line(data)
     except OSError:
         # Optional diagnostic capture must never invalidate the provider's answer.
         pass
