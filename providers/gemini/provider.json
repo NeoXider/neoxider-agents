@@ -11,5 +11,6 @@
     "gemini-2.5-flash": "Gemini 2.5 Flash"
   },
   "supports_resume": true,
-  "supports_interrupt": false
+  "supports_interrupt": false,
+  "supports_steer": false
 }

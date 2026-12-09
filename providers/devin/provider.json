@@ -15,5 +15,6 @@
     "glm-5-3-high": "GLM-5.3 High",
     "kimi-k3-high": "Kimi K3 High"
   },
-  "supports_resume": true
+  "supports_resume": true,
+  "supports_steer": false
 }

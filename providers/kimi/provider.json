@@ -12,5 +12,6 @@
     "coding": "Kimi for Coding",
     "highspeed": "Kimi for Coding Highspeed"
   },
-  "supports_resume": true
+  "supports_resume": true,
+  "supports_steer": false
 }

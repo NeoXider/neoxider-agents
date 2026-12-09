@@ -100,15 +100,15 @@ class StorageTests(unittest.TestCase):
 
     def test_progress_opt_in(self):
         result = self.run_task("--progress")
-        self.assertTrue((self.work / "PROGRESS.task.md").is_file())
+        self.assertTrue((self.work / ".neoxider_agents/progress/task.md").is_file())
         self.assertNotIn("progress/log echo off", result.stdout)
 
     def test_progress_environment_and_no_progress_alias(self):
         self.run_task(env=dict(self.env, AGENT_PROGRESS="1"))
-        self.assertTrue((self.work / "PROGRESS.task.md").is_file())
-        (self.work / "PROGRESS.task.md").unlink()
+        self.assertTrue((self.work / ".neoxider_agents/progress/task.md").is_file())
+        (self.work / ".neoxider_agents/progress/task.md").unlink()
         self.run_task("--no-progress", env=dict(self.env, AGENT_PROGRESS="1"))
-        self.assertFalse((self.work / "PROGRESS.task.md").exists())
+        self.assertFalse((self.work / ".neoxider_agents/progress/task.md").exists())
 
     def test_quiet_default_and_verbose_stream(self):
         env = dict(self.env, UX_NOISE_LINES="4")
@@ -221,9 +221,9 @@ class StorageTests(unittest.TestCase):
 
     def test_reused_run_resets_opt_ins(self):
         self.run_task("--progress", "--log", "--owns", "owned.txt")
-        (self.work / "PROGRESS.task.md").unlink()
+        (self.work / ".neoxider_agents/progress/task.md").unlink()
         self.run_task()
-        self.assertFalse((self.work / "PROGRESS.task.md").exists())
+        self.assertFalse((self.work / ".neoxider_agents/progress/task.md").exists())
         self.assertEqual(self.store.read("task")["keep_logs"], "0")
         self.assertEqual(self.store.read("task")["owns"], "")
 
@@ -408,7 +408,7 @@ class StorageTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         result = self.cli("wait", "wave-01", "--poll", "1")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertTrue((self.work / "PROGRESS.wave-01.md").exists())
+        self.assertTrue((self.work / ".neoxider_agents/progress/wave-01.md").exists())
         self.assertFalse(self.store.path("wave-01", ".launcher.log").exists())
         self.assertEqual(self.store.read("wave-01")["owns"], "owned.txt")
 

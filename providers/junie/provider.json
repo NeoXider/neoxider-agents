@@ -8,5 +8,6 @@
   "resolved_label": "Junie default",
   "model_labels": {},
   "supports_resume": true,
-  "supports_interrupt": false
+  "supports_interrupt": false,
+  "supports_steer": false
 }

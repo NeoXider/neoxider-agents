@@ -1,4 +1,5 @@
 """OpenCode aliases, chat-only profile and bounded transient retry policy."""
+import json
 import os
 import re
 from pathlib import Path
@@ -7,6 +8,7 @@ from neoxider_agents.providers import BaseProvider, CONFLICT, FAILURE, ROOT, TRA
 
 class Provider(BaseProvider):
     engine = "opencode"
+    supports_steer = False
 
     # Reduced-tool agent for chat-only traffic on routes whose provider gate refuses
     # tool-less sessions (OpenCode free tier answers FreeTierError to {"*": false}).
@@ -71,21 +73,33 @@ class Provider(BaseProvider):
             if not path.is_file():
                 raise ValueError("bundled OpenCode chat-only config is unavailable")
             env["OPENCODE_CONFIG"] = str(path)
-            # The pinned CLI (v2.4.0, observed live 2026-11-24) ignores both OPENCODE_CONFIG and
-            # OPENCODE_CONFIG_PATH and discovers agents from <cwd>/opencode.json instead; the env var
-            # stays for builds that honor it, the copy lands where this one looks. Never overwrite.
+            # The chat-only profile travels inside OPENCODE_CONFIG_CONTENT (merged below);
+            # a <cwd>/opencode.json copy would outlive the turn in the user's project.
             try:
-                dest = Path(cwd) / "opencode.json" if cwd else None
-                if dest is not None and not dest.exists():
-                    dest.write_text(path.read_text(encoding="utf-8"), encoding="utf-8")
-            except OSError:
-                pass
+                config = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                config = {}
+            if not isinstance(config, dict):
+                config = {}
+            caller = os.environ.get("OPENCODE_CONFIG_CONTENT")
+            if caller:
+                try:
+                    parsed = json.loads(caller)
+                except ValueError:
+                    parsed = None
+                if isinstance(parsed, dict):
+                    config = dict(parsed, **config)
+            if (os.environ.get("AGENT_OPENCODE_KEEP_SMALL_MODEL") != "1" and not caller
+                    and "small_model" not in config and model
+                    and re.fullmatch(r"[A-Za-z0-9._:/-]+", model)):
+                config["small_model"] = model
+            env["OPENCODE_CONFIG_CONTENT"] = json.dumps(config)
             args += ["--agent", agent]
             for image in os.environ.get("AGENT_OPENCODE_IMAGE_PATHS", "").splitlines():
                 if image and os.path.isfile(image):
                     args += ["-f", image]
         if (os.environ.get("AGENT_OPENCODE_KEEP_SMALL_MODEL") != "1" and not os.environ.get("OPENCODE_CONFIG_CONTENT")
-                and re.fullmatch(r"[A-Za-z0-9._:/-]+", model)):
+                and "OPENCODE_CONFIG_CONTENT" not in env and re.fullmatch(r"[A-Za-z0-9._:/-]+", model)):
             env["OPENCODE_CONFIG_CONTENT"] = '{"small_model":"%s"}' % model
         return args, env
 

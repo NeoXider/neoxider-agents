@@ -319,7 +319,9 @@ Path.unlink = deny_first_control_delete
         self.assertEqual((self.work / "turn.3.prompt").read_text(), "Message #1:\nFIRST\n\nMessage #2:\nSECOND")
         self.assertEqual([r["delivery_status"] for r in self.store.receipts("task")], ["delivered", "delivered"])
 
-    def test_interrupt_reports_when_owner_cannot_process_control(self):
+    def test_interrupt_succeeds_when_owner_cannot_process_control(self):
+        # B7/C3: once the message is enqueued and the interrupt requested, send
+        # reports success even if the owner never confirms it; the receipt is truth.
         self.start(owner_code="""
 from pathlib import Path
 read_text = Path.read_text
@@ -331,9 +333,8 @@ def block_control(path, *args, **kwargs):
 Path.read_text = block_control
 """)
         result = self.cli("send", "task", "--now", "INTERRUPT")
-        self.assertNotEqual(result.returncode, 0, result.stdout)
-        self.assertIn("could not confirm interruption", result.stdout)
-        self.assertNotIn("queued (#1)", result.stdout)
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn("resuming (#1)", result.stdout)
         self.assertEqual(self.store.receipt("task", 1)["delivery_status"], "pending")
 
     def test_interrupt_during_retry_delay_skips_the_retry(self):
@@ -384,7 +385,8 @@ Path.read_text = block_control
                 self.okay("stop", "task")
         self.until(lambda: not pid_alive(child))
         if os.name == "nt":
-            self.assertIn("launcher stopped", self.okay("status", "task"))
+            # B3: the dead owner is reconciled persistently as stopped/launcher died.
+            self.assertIn("launcher died", self.okay("status", "task"))
         self.assertIn("■ STOPPED", self.okay("result", "task"))
         self.okay("send", "task", "--no-progress", "RECOVER")
         self.assertEqual(self.store.session("task"), sid)
@@ -734,7 +736,9 @@ Path.read_text = block_control
         started = time.monotonic()
         self.okay("stop", "task")
         self.assertIn("STOPPED", self.finish(job, 130))
-        self.assertLess(time.monotonic() - started, min(2 * TIMEOUT_MULTIPLIER, 15))
+        # The bound proves the 30 s retry delay was interrupted, not a sub-2 s
+        # wall-clock on a loaded box (CLI startup alone can exceed 2 s there).
+        self.assertLess(time.monotonic() - started, min(10 * TIMEOUT_MULTIPLIER, 15))
         self.assertFalse((self.work / "turn.2.started").exists())
 
     def test_killed_tracked_fan_wait_stops_owned_tree(self):
@@ -744,7 +748,7 @@ Path.read_text = block_control
         try:
             self.until(lambda: (self.work / "turn.1.started").exists())
             provider = self.store.read("wave-01")["provider_pid"]
-            observer = subprocess.Popen([sys.executable, str(ROOT / "agent.py"), "wait", "wave-01", "--poll", "1"],
+            observer = subprocess.Popen([sys.executable, str(ROOT / "agent.py"), "wait", "wave-01", "--poll", "1", "--own"],
                                         env=self.env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, **hidden_kwargs())
             self.until(lambda: self.store.read("wave-01").get("wait_pid") == str(observer.pid))
             observer.kill()
