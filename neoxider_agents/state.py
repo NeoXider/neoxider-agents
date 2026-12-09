@@ -152,10 +152,11 @@ class Lock:
             holders = self._holders()
             # B14: the empty-holder case must reach _reclaim too (age-gated
             # there); previously `holders and ...` short-circuited it away.
-            if (not holders or all(not alive for _, alive in holders)) and self._reclaim():
+            reclaimable = holders is not None and (not holders or all(not alive for _, alive in holders))
+            if reclaimable and self._reclaim():
                 continue
             if deadline and time.monotonic() >= deadline:
-                detail = ", ".join("held by pid %s (%s)" % (pid, "alive" if alive else "dead") for pid, alive in holders)
+                detail = ", ".join("held by pid %s (%s)" % (pid, "alive" if alive else "dead") for pid, alive in holders or [])
                 raise ValueError("task lock timed out: " + str(self.path) + ("; " + detail if detail else "; holder unknown"))
             # S10: increasing backoff with jitter instead of a fixed 100ms poll,
             # so many contenders on one lock do not wake in lockstep.
@@ -169,7 +170,7 @@ class Lock:
             for owner in self.path.glob("owner*"):
                 fields = owner.read_text(encoding="ascii").split()
                 if not fields or not fields[0].isdigit():
-                    return []  # Unknown writers must not be evicted.
+                    return None  # Unknown writers must not be evicted.
                 # Bash generations use pid-random-time; Python uses pid-UUID.
                 native = len(fields) > 1 and fields[1].startswith(fields[0] + "-")
                 stamp = (fields[2] if len(fields) > 2 else "") if native else (fields[1] if len(fields) > 1 else "")
@@ -181,7 +182,7 @@ class Lock:
                 holders.append((pid, pid_alive(pid, stamp)))
             return holders
         except (OSError, UnicodeError, ValueError):
-            return []
+            return None  # unreadable: holder unknown, never evicted
 
     def _reclaim(self):
         # Keep this inode: unlinking an advisory lock lets another contender lock
@@ -202,8 +203,8 @@ class Lock:
                 try:
                     # Another reaper may already have published a live generation.
                     holders = self._holders()
-                    if any(alive for _, alive in holders):
-                        return False
+                    if holders is None or any(alive for _, alive in holders):
+                        return False  # unknown or live holder: never evicted
                     if not holders:
                         # B14: an empty lock dir may be a publisher between rename
                         # and owner write; only reclaim it once it is old.

@@ -570,9 +570,10 @@ queues only into a running/idle task (returns 3, sending nothing, when settled).
 `reply` is an alias and accepts `--prompt-file F`.
 
 Provider capabilities live in `providers/<engine>/provider.json` and are exposed by the GUI as
-`capabilities` (`gui.py: provider_capabilities()`): `supports_steer` (true: claude, glm — but
-steering still needs the `AGENT_STEER=1` opt-in above), `supports_interrupt` (false: junie,
-gemini; default true), `supports_resume` (default true).
+`capabilities` (`gui.py: provider_capabilities()`): `supports_steer` (false for every engine by
+default; claude and glm steer only when the task was launched with `AGENT_STEER=1` in the owner's
+environment, and `send` steers only into a turn the owner marked with `steer_channel=1`),
+`supports_interrupt` (false: junie, gemini; default true), `supports_resume` (default true).
 
 Delivery is durable and at least once: a crash after provider execution but before inbox
 acknowledgement can replay the batch. Inspect partial edits before recovery. The drain is bounded

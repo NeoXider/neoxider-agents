@@ -890,6 +890,12 @@ def _execute(store, name, opts, provider, model, effort, session, prompt, resume
             # WHY: --no-terse/--verbose promise the prompt verbatim, so the workspace note rides with the style suffix.
             augmented += TERSE + scratch_note(name)
         header(store, name, "reply" if resume else "run", augmented, "task=%s engine=%s session=%s" % (name, provider.engine, session))
+        try:
+            # WHY: meta_live() lets .live.json win over meta; the previous turn's sidecar would make
+            # this turn look idle with stale activity until the provider prints its first line.
+            store.path(name, ".live.json").unlink()
+        except OSError:
+            pass
         turn = Turn(store, name, provider, model, effort, opts["dir"], session, augmented,
                     opts.get("terminal", False), **_dialog_kwargs(resume, delivered))
         turn_started = time.monotonic()

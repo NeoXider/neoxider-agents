@@ -220,7 +220,8 @@ class JournalPersistenceTests(DialogCase):
         journal.user("commit %s tree %s token=SUPERSECRETVALUE" % (h40, h64), source="run")
         record = self.records(journal)[0]
         self.assertIn(h40, record["text"])
-        self.assertIn(h64, record["text"])
+        # 64-char hex stays masked: a 256-bit key looks the same as a SHA-256 object id.
+        self.assertNotIn(h64, record["text"])
         self.assertIn("[REDACTED]", record["text"])
         self.assertNotIn("SUPERSECRETVALUE", record["text"])
 

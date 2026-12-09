@@ -18,21 +18,16 @@ echo neoxider: no Python 3.8+ found: py.exe, python.exe and python3.exe are not 
 exit /b 127
 :py
 rem Resolve the real python.exe through the launcher, then run it directly so the
-rem agent process is a child of cmd.exe (never of py.exe). A temp file avoids the
-rem nested-quote breakage of `for /f` around a quoted %SystemRoot% launcher path.
+rem agent process is a child of cmd.exe (never of py.exe). The outer ^" pair keeps a
+rem quoted %SystemRoot% launcher path intact inside `for /f`; no temp file, so launchers
+rem started in the same second (same %RANDOM% seed) cannot collide.
 set "NEOXIDER_PYTHON="
-if not defined TEMP set "TEMP=%SystemRoot%\Temp"
-set "NEOXIDER_PYOUT=%TEMP%\neoxider-python-%RANDOM%.txt"
-"%NEOXIDER_PYLAUNCHER%" -3 -c "import sys; print(sys.executable)" > "%NEOXIDER_PYOUT%" 2>nul
-if errorlevel 1 goto :py_failed
-set /p NEOXIDER_PYTHON=<"%NEOXIDER_PYOUT%"
-del /q "%NEOXIDER_PYOUT%" >nul 2>&1
+for /f "delims=" %%P in ('^""%NEOXIDER_PYLAUNCHER%" -3 -c "import sys; print(sys.executable)" 2^>nul^"') do set "NEOXIDER_PYTHON=%%P"
 if not defined NEOXIDER_PYTHON goto :py_failed
 if not exist "%NEOXIDER_PYTHON%" goto :py_failed
 "%NEOXIDER_PYTHON%" "%~dp0..\agent.py" %*
 exit /b %ERRORLEVEL%
 :py_failed
-if exist "%NEOXIDER_PYOUT%" del /q "%NEOXIDER_PYOUT%" >nul 2>&1
 goto :find_python
 :find_python
 "%NEOXIDER_WHERE%" /q python.exe >nul 2>&1

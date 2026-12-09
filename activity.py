@@ -64,10 +64,10 @@ def redact(text, *, preserve_diff_markers=False):
         token = match.group(0)
         if _path_like(token):
             return token
-        # Standalone 40/64-char hex strings are git object hashes in
-        # practice (commit ids people paste into journals), not secrets.
+        # WHY: a standalone 40-char hex string is a git object id (commit ids pasted into
+        # journals and handoffs); 64-char hex stays masked because 256-bit keys look the same.
         # Named secrets (token=/api_key=...) are masked above regardless.
-        if len(token) in (40, 64) and all(c in "0123456789abcdefABCDEF" for c in token):
+        if len(token) == 40 and all(c in "0123456789abcdefABCDEF" for c in token):
             return token
         return mask_span(match.string, match.start(), match.end())
 
