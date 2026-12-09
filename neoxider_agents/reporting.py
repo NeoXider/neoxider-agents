@@ -1080,7 +1080,9 @@ def record_stop(store, name, by="orchestrator", reason="stopped by orchestrator"
     else:
         fields = dict(state=state, exit=code, reason=redact(reason), stopped_by=by, stopped_at=now(), finished_epoch=time.time(),
                       files=len(names), changed_count=len(names), delta_known=int(has_baseline), session=store.session(name, meta))
-    if unknown:
+    if not delta_known:
+        fields["baseline_warning"] = "file delta not computed in time; use diff to compute it"
+    elif unknown:
         fields["baseline_warning"] = "file delta unavailable (changes unknown); use diff to compute it"
     if partial:
         fields["partial_result"] = redact(" ".join(partial[-1200:].split()))
