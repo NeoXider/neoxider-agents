@@ -331,6 +331,47 @@ class RecoveryTests(unittest.TestCase):
         other = R.RecoveryStore(self.base / 'other-recovery')
         self.assertIn('external_inventory_unknown', other.inspect(self.store, 'task', self.profiles)['blockers'])
 
+    def test_blobstore_hardlink_baseline_is_not_partial(self):
+        # v3 walk format: .baseline.files/<sha> is a hardlink view of the shared
+        # blob store (same inode). Reviewed-resume inspection must verify the
+        # preimage from the blobstore twin, not refuse it as snapshot_partial.
+        digest = R._sha(self.original)
+        twin_dir = self.task_root / 'blobstore' / digest[:2]
+        twin_dir.mkdir(parents=True)
+        twin = twin_dir / digest
+        view = self.task_root / 'task.baseline.files' / digest
+        view.unlink()
+        twin.write_bytes(self.original)
+        try:
+            os.link(str(twin), str(view))
+        except OSError:
+            self.skipTest('hardlinks unavailable on this filesystem')
+        self.write('task.baseline.json', R._json({
+            'version': 3, 'source': 'walk', 'partial': False,
+            'files': {'a.txt': {'sha256': digest, 'size': len(self.original), 'type': 'file',
+                                'content': digest, 'blob': digest}}}))
+        report = self.inspect()
+        self.assertNotIn('snapshot_partial', report['blockers'])
+        self.assertNotIn('baseline_partial', report['blockers'])
+        self.assertEqual(report['blockers'], [])
+
+    def test_git_tree_baseline_is_not_partial(self):
+        # v3 git format: no per-file manifest or .baseline.files copies; the
+        # recorded tree sha is the baseline. A complete one is not partial.
+        for path in (self.task_root / 'task.baseline.files').iterdir():
+            path.unlink()
+        (self.task_root / 'task.baseline.files').rmdir()
+        self.write('task.baseline.json', R._json({
+            'version': 3, 'source': 'git-tree', 'partial': False,
+            'git_tree': 'a' * 40, 'git_head': None, 'files': {}}))
+        report = self.inspect()
+        self.assertNotIn('snapshot_partial', report['blockers'])
+        self.assertNotIn('baseline_partial', report['blockers'])
+        # Round 4: the opt-in git-tree baseline has no text-preimage readers;
+        # recovery says so plainly instead of listing every file as changed.
+        self.assertEqual(report['blockers'], ['git_tree_baseline_no_text_patch'])
+        self.assertFalse(report['snapshot']['partial'])
+
     def test_task_traversal_symlinks_and_corrupt_history_not_erased(self):
         for name in ('../task', 'task/other', 'NUL', 'task.'):
             with self.assertRaises(R.RecoveryError):

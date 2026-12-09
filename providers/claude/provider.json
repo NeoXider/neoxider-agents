@@ -15,5 +15,5 @@
     "opus55": "Opus 5.5"
   },
   "supports_resume": true,
-  "supports_steer": true
+  "supports_steer": false
 }

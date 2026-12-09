@@ -52,9 +52,7 @@ class CleanupTests(unittest.TestCase):
         if snapshot:
             reporting.begin_snapshot(self.store, name, self.work)
 
-    def test_git_baseline_tree_no_blob_copies(self):
-        if not shutil.which("git"):
-            self.skipTest("git unavailable")
+    def _init_git(self):
         self.put("a.txt", b"one\n")
         self.put("b.txt", b"two\n")
         self.assertEqual(git(self.work, "init", "-q").returncode, 0)
@@ -62,13 +60,23 @@ class CleanupTests(unittest.TestCase):
         git(self.work, "config", "user.name", "T")
         self.assertEqual(git(self.work, "add", "-A").returncode, 0)
         self.assertEqual(git(self.work, "commit", "-q", "-m", "init").returncode, 0)
-        head = git(self.work, "rev-parse", "HEAD").stdout.decode().strip()
+        return git(self.work, "rev-parse", "HEAD").stdout.decode().strip()
+
+    def test_git_repo_default_uses_blobstore(self):
+        if not shutil.which("git"):
+            self.skipTest("git unavailable")
+        self._init_git()
+        env = mock.patch.dict(os.environ)
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop("AGENT_GIT_TREE_BASELINE", None)
         self.seed("task")
         baseline = reporting.read_baseline(self.store, "task")
-        self.assertFalse(self.store.path("task", ".baseline.files").exists())
-        self.assertTrue(baseline.get("git_tree"))
-        self.assertEqual(baseline.get("git_head") or baseline.get("head"), head)
-        self.assertEqual(baseline.get("files"), {})
+        self.assertNotEqual(baseline.get("source"), "git-tree")
+        self.assertFalse(baseline.get("git_tree"))
+        sha = hashlib.sha256(b"one\n").hexdigest()
+        self.assertTrue((self.store.root / "blobstore" / sha[:2] / sha).is_file())
+        self.assertTrue((self.store.path("task", ".baseline.files") / sha).is_file())
         self.assertEqual(self.store.read("task").get("baseline_partial"), "0")
         self.put("a.txt", b"one\nchanged\n")
         self.put("new.txt", b"new\n")
@@ -80,6 +88,91 @@ class CleanupTests(unittest.TestCase):
         self.assertEqual(details["a.txt"]["insertions"], 1)
         self.assertEqual(details["b.txt"]["status"], "deleted")
         self.assertEqual(details["new.txt"]["status"], "added")
+
+    def test_git_tree_optin_env_still_works_and_diff_plain(self):
+        if not shutil.which("git"):
+            self.skipTest("git unavailable")
+        head = self._init_git()
+        with mock.patch.dict(os.environ, AGENT_GIT_TREE_BASELINE="1"):
+            self.seed("task")
+        baseline = reporting.read_baseline(self.store, "task")
+        self.assertEqual(baseline.get("source"), "git-tree")
+        self.assertFalse(self.store.path("task", ".baseline.files").exists())
+        self.assertTrue(baseline.get("git_tree"))
+        self.assertEqual(baseline.get("git_head") or baseline.get("head"), head)
+        self.assertEqual(baseline.get("files"), {})
+        self.put("a.txt", b"one\nchanged\n")
+        details = {entry["path"]: entry for entry in reporting.file_changes(self.store, "task", self.work)}
+        self.assertEqual(details["a.txt"]["insertions"], 1)
+        # ux_tracking diff (scan-owned, read-only here) plainly says no patch.
+        import contextlib
+        import io
+        from neoxider_agents import ux_tracking as ux
+        self.store.update("task", state="done")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            ux.diff(self.store, "task", {})
+        self.assertIn("text patch unavailable", out.getvalue())
+
+    def test_unknown_delta_freeze_never_zero(self):
+        if not shutil.which("git"):
+            self.skipTest("git unavailable")
+        self._init_git()
+        with mock.patch.dict(os.environ, AGENT_GIT_TREE_BASELINE="1"):
+            self.seed("task")
+        self.put("a.txt", b"changed\n")
+        with mock.patch.object(reporting, "_git_delta", return_value=None):
+            self.assertEqual(reporting.file_changes(self.store, "task", self.work, freeze=True), [])
+            saved = json.loads(self.store.path("task", ".changes.json").read_text(encoding="utf-8"))
+            self.assertEqual(saved, {"unknown": True, "names": None, "changes": None})
+            self.assertIsNone(reporting._read_frozen_changes(self.store, "task"))
+            meta = self.store.read("task")
+            self.assertEqual(meta.get("files"), "unknown")
+            self.assertEqual(meta.get("changed_count"), "unknown")
+            self.assertEqual(meta.get("delta_known"), "0")
+            self.assertNotIn("changed_names", meta)
+            block = reporting.make_stop_block(self.store, "task", meta)
+            self.assertIn("changes unknown", block)
+            reporting.record_stop(self.store, "task", by="test", reason="done", code=0, state="done")
+            meta = self.store.read("task")
+            self.assertEqual(meta.get("files"), "unknown")
+            self.assertEqual(meta.get("changed_count"), "unknown")
+
+    def test_recovery_git_tree_blocker_plain(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("test_recovery_nxa1", ROOT / "tests" / "test_recovery.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        case = module.RecoveryTests("test_real_capture_delta_review_and_retention")
+        case.setUp()
+        try:
+            shutil.rmtree(str(case.task_root / "task.baseline.files"), ignore_errors=True)
+            case.write("task.baseline.json", json.dumps({
+                "version": 3, "source": "git-tree", "partial": False,
+                "git_tree": "a" * 40, "git_head": None, "files": {}}).encode("utf-8"))
+            report = case.inspect()
+            self.assertIn("git_tree_baseline_no_text_patch", report["blockers"])
+            self.assertEqual(report["delta"], [])
+        finally:
+            case.doCleanups()
+
+    def test_space_report_large_tree_fast_and_unchanged(self):
+        self.store.update("big", state="done", dir=self.work.as_posix(), finished_epoch=time.time() - 86400)
+        manifest = self.store.path("big", ".baseline.json")
+        manifest.write_text('{"files": {}}', encoding="utf-8")
+        folder = self.store.path("big", ".baseline.files")
+        folder.mkdir(parents=True)
+        for index in range(3000):
+            (folder / ("f%04d.txt" % index)).write_bytes(b"x" * 10)
+        self.store.path("big", ".log").write_bytes(b"L" * 100)
+        start = time.perf_counter()
+        report = reporting.space_report(self.store)
+        elapsed = time.perf_counter() - start
+        self.assertLess(elapsed, 2)
+        self.assertIn("big", report["tasks"])
+        self.assertEqual(report["kinds"]["baselines"]["files"], 3001)
+        self.assertEqual(report["kinds"]["baselines"]["bytes"], manifest.stat().st_size + 30000)
+        self.assertEqual(report["kinds"]["raw_logs"]["bytes"], 100)
 
     def test_non_git_shared_blobstore_dedup(self):
         self.put("dup1.txt", b"same\n")

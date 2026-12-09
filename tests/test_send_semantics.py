@@ -369,7 +369,7 @@ class SendSemanticsTests(unittest.TestCase):
         from neoxider_agents.providers import get_provider, provider_info
         info = provider_info(ROOT / "providers")
         self.assertEqual(set(info), {"claude", "codex", "devin", "gemini", "glm", "junie", "kimi", "opencode"})
-        steering = {"claude", "glm"}  # stream-json input keeps the turn alive (PERF wave 2)
+        steering = set()  # round 4 (AUDIT_R2 N8/N9): steering is opt-in (AGENT_STEER=1), all descriptors false by default
         for engine, descriptor in info.items():
             self.assertIs(descriptor.get("supports_steer"), engine in steering, engine)
         for engine in ("junie", "gemini", "opencode"):
@@ -514,8 +514,8 @@ class SendSemanticsTests(unittest.TestCase):
                 result = lifecycle.send(self.store, "task", "STEERME", {})
         self.assertEqual(result, 0)
         self.assertIn("resuming (#1) task=task", out.getvalue())
-        steer = self.store.path("task", ".steer.jsonl").read_text(encoding="utf-8")
-        self.assertIn('"sequence": 1', steer)
+        # N1: sender removes its steer line on fallback (interrupt path delivers via inbox).
+        self.assertFalse(self.store.path("task", ".steer.jsonl").exists())
         self.assertEqual(len(self.store.inbox("task")), 1)
         self.assertEqual(self.store.receipt("task", 1)["delivery_status"], "pending")
 

@@ -2,16 +2,18 @@
 
 `slot(store, name, meta)` is a no-op context manager unless the cap is
 positive. While waiting it marks the task `state=queued` (which also keeps
-it out of the active registry, so queued tasks never count as running);
-the caller (lifecycle, team CORE) runs the turn inside the slot and sets
-the running state itself.
+it out of the active registry, so queued tasks never count as running).
+Count + queued/running transitions happen under a store-global lock so the
+cap is exact under concurrency (N14); on acquire a queued task flips to
+`running` under that lock (the caller's own turn-start update is then a
+no-op merge).
 """
 import contextlib
 import os
 import random
 from threading import Event
 
-from .state import lenient_config
+from .state import Lock, lenient_config
 
 
 def max_running():
@@ -41,6 +43,13 @@ def count_running(store, exclude=None):
     return count
 
 
+def _admission_lock(store):
+    """Store-global lock serializing the count + queued transition (N14):
+    without it, concurrent waiters all pass the count check before any of
+    them marks itself queued, and the cap overshoots."""
+    return Lock(store.root / ".admission")
+
+
 @contextlib.contextmanager
 def slot(store, name, meta=None):
     limit = max_running()
@@ -48,9 +57,17 @@ def slot(store, name, meta=None):
         yield
         return
     sleeper = Event()
-    while count_running(store, exclude=name) >= limit:
-        current = store.read(name) if hasattr(store, "read") else (meta or {})
-        if current.get("state") != "queued":
-            store.update(name, state="queued")
+    while True:
+        with _admission_lock(store):
+            current = store.read(name) if hasattr(store, "read") else (meta or {})
+            if count_running(store, exclude=name) < limit:
+                # Flip queued->running under the same lock that counted, so the
+                # holder is counted by every later waiter (exact cap, N14);
+                # the caller's own running update at turn start is idempotent.
+                if current.get("state") == "queued":
+                    store.update(name, state="running")
+                break
+            if current.get("state") != "queued":
+                store.update(name, state="queued")
         sleeper.wait(random.uniform(0.2, 0.5))
     yield

@@ -527,13 +527,19 @@ def _filter_owned(directory, paths, owns):
                   if any(fnmatch.fnmatchcase(normalize(path), pattern) for pattern in normalized))
 
 
-def _git_delta(store, name, directory, baseline, detailed=True):
-    """Delta against the recorded git tree via a temp index; None when unavailable."""
+def _git_delta(store, name, directory, baseline, detailed=True, timeout=10):
+    """Delta against the recorded git tree via a temp index; None when unavailable.
+
+    Per-step cap is min(10, timeout); callers pass the remaining baseline
+    budget so a slow tree degrades to unknown instead of a fixed 10 s/step.
+    (Scratch-index seeding by copying the repo index was skipped: opt-in only.)
+    """
+    step_timeout = max(0.001, min(10, float(timeout or 10)))
     tree = baseline.get("git_tree")
     if not tree or not directory:
         return None
     root = Path(directory).resolve()
-    top_proc = _run_git(root, ["rev-parse", "--show-toplevel"], timeout=10)
+    top_proc = _run_git(root, ["rev-parse", "--show-toplevel"], timeout=step_timeout)
     if top_proc is None:
         return None
     try:
@@ -546,19 +552,19 @@ def _git_delta(store, name, directory, baseline, detailed=True):
     folder, index = _scratch_index(store, "delta-%s" % name)
     try:
         env = _git_env(index)
-        if _run_git(root, ["read-tree", str(tree)], env=env, timeout=10) is None:
+        if _run_git(root, ["read-tree", str(tree)], env=env, timeout=step_timeout) is None:
             return None
-        if _run_git(root, ["add", "-A", "--", "."], env=env, timeout=10) is None:
+        if _run_git(root, ["add", "-A", "--", "."], env=env, timeout=step_timeout) is None:
             return None
         proc = _run_git(root, ["diff", "--cached", "--name-status", "-z", str(tree), "--"],
-                        env=env, timeout=10)
+                        env=env, timeout=step_timeout)
         if proc is None:
             return None
         statuses = _parse_name_status(proc.stdout)
         numstat = {}
         if detailed:
             nproc = _run_git(root, ["diff", "--cached", "--numstat", "-z", str(tree), "--"],
-                             env=env, timeout=10)
+                             env=env, timeout=step_timeout)
             if nproc is None:
                 return None
             numstat = _parse_numstat(nproc.stdout)
@@ -647,10 +653,12 @@ def _task_path(store, name, suffix):
 def begin_snapshot(store, name, directory, force=False):
     """One task baseline survives send/restart; a new run must pass force=True.
 
-    Git repos: HEAD + temp-index write-tree, zero blob copies, no
-    .baseline.files. Other trees: per-file sha/size/mtime manifest plus a
+    Default (all directories): per-file sha/size/mtime manifest plus a
     shared content-addressed blob store; .baseline.files holds hardlinks
     to those blobs for legacy readers, so no second physical copy exists.
+    Opt-in AGENT_GIT_TREE_BASELINE=1: HEAD + temp-index write-tree, zero
+    blob copies, no .baseline.files (existing git-tree baselines remain
+    readable by the delta paths below).
     """
     baseline = store.path(name, ".baseline.json")
     started = time.monotonic()
@@ -675,10 +683,11 @@ def begin_snapshot(store, name, directory, force=False):
         except OSError:
             pass
     git_info = None
-    try:
-        git_info = _git_baseline_tree(store, name, directory, started)
-    except Exception:
-        git_info = None
+    if os.environ.get("AGENT_GIT_TREE_BASELINE", "").strip().lower() in ("1", "true", "yes", "on"):
+        try:
+            git_info = _git_baseline_tree(store, name, directory, started)
+        except Exception:
+            git_info = None
     if git_info:
         _remove_legacy_baseline_folder(store, name)
         data = dict(version=3, directory=Path(directory).resolve().as_posix(), created_epoch=time.time(),
@@ -820,6 +829,8 @@ def _read_frozen_changes(store, name):
     if isinstance(saved, list):
         return saved
     if isinstance(saved, dict):
+        if saved.get("unknown"):
+            return None  # Unknown delta: never served as a frozen empty list.
         changes = saved.get("changes")
         if isinstance(changes, list):
             return changes
@@ -852,7 +863,31 @@ def _freeze_changes(store, name, result):
     names = [entry["path"] for entry in result]
     payload = {"names": names, "changes": result}
     atomic_write(store.path(name, ".changes.json"), json.dumps(payload, ensure_ascii=False))
-    store.update(name, files=len(result), changed_count=len(result), delta_pending=0)
+    store.update(name, files=len(result), changed_count=len(result), delta_pending=0, delta_known=1)
+    _clear_meta_key(store, name, "changed_names")
+
+
+# N3(a) unknown-delta shape: .changes.json {"unknown": true, "names": null,
+# "changes": null}; meta files="unknown", changed_count="unknown",
+# delta_known=0, delta_pending=0. Never frozen as an empty/zero delta.
+UNKNOWN_CHANGES = {"unknown": True, "names": None, "changes": None}
+
+
+def _changes_unknown(store, name):
+    try:
+        saved = json.loads(store.path(name, ".changes.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return isinstance(saved, dict) and bool(saved.get("unknown"))
+
+
+def _write_unknown_changes(store, name):
+    atomic_write(store.path(name, ".changes.json"), json.dumps(UNKNOWN_CHANGES, ensure_ascii=False))
+
+
+def _freeze_unknown(store, name):
+    _write_unknown_changes(store, name)
+    store.update(name, files="unknown", changed_count="unknown", delta_known=0, delta_pending=0)
     _clear_meta_key(store, name, "changed_names")
 
 
@@ -867,7 +902,8 @@ def changed_files(store, name, directory, scope=True):
     if not baseline:
         return []
     if baseline.get("git_tree"):
-        detailed = _git_delta(store, name, directory, baseline, detailed=False)
+        detailed = _git_delta(store, name, directory, baseline, detailed=False,
+                              timeout=_limit("AGENT_BASELINE_BUDGET_SEC", SNAPSHOT_SECONDS))
         if detailed is None:
             _warn_partial(store, name, baseline, _git_partial_current())
             return []
@@ -892,12 +928,19 @@ def file_changes(store, name, directory, freeze=False, frozen=True):
     if not baseline:
         return []
     if baseline.get("git_tree"):
-        result = _git_delta(store, name, directory, baseline, detailed=True)
+        started = time.monotonic()
+        remaining = _limit("AGENT_BASELINE_BUDGET_SEC", SNAPSHOT_SECONDS) - (time.monotonic() - started)
+        result = _git_delta(store, name, directory, baseline, detailed=True,
+                            timeout=max(0.001, remaining))
         if result is None:
             _warn_partial(store, name, baseline, _git_partial_current())
-            result = []
-        else:
-            _warn_partial(store, name, baseline, Snapshot())
+            if freeze:
+                try:
+                    _freeze_unknown(store, name)  # N3(a): never freeze None as empty.
+                except OSError:
+                    pass
+            return []
+        _warn_partial(store, name, baseline, Snapshot())
         if freeze:
             try:
                 _freeze_changes(store, name, result)
@@ -970,9 +1013,12 @@ def make_stop_block(store, name, data):
         except ValueError:
             started = time.time()
     duration = max(0, time.time() - float(started))
-    changed = " | ".join(_changes_names(store, name, data))
+    unknown = _changes_unknown(store, name) or data.get("changed_count") == "unknown" or data.get("files") == "unknown"
+    changed = "" if unknown else " | ".join(_changes_names(store, name, data))
     files = data.get("files", "0") if data.get("delta_known") != "0" else "unknown (legacy task; no start snapshot)"
-    if data.get("delta_pending") == "1" or (data.get("state") == "running" and data.get("core_version")):
+    if unknown:
+        files = "unknown (changes unknown; delta unavailable)"
+    elif data.get("delta_pending") == "1" or (data.get("state") == "running" and data.get("core_version")):
         files = "pending (use stop, result or diff to compute)"
     if data.get("baseline_warning"):
         files = str(files) + "; " + data["baseline_warning"]
@@ -1020,18 +1066,32 @@ def record_stop(store, name, by="orchestrator", reason="stopped by orchestrator"
                 state="stopped", partial="", activity=""):
     meta = store.read(name)
     changes, delta_known = _bounded_changes(store, name, meta.get("dir", ""))
-    names = [entry["path"] for entry in changes]
+    # N3(a): a worker that froze unknown (git delta None) or timed out must
+    # not be recorded as zero changes.
+    unknown = (not delta_known) or _changes_unknown(store, name)
+    names = [] if unknown else [entry["path"] for entry in changes]
     from activity import redact
     from .ux_tracking import record_history
-    fields = dict(state=state, exit=code, reason=redact(reason), stopped_by=by, stopped_at=now(), finished_epoch=time.time(),
-                  files=len(names), changed_count=len(names), delta_known=int(delta_known and store.path(name, ".baseline.json").is_file()), session=store.session(name, meta))
-    if not delta_known:
-        fields["baseline_warning"] = "file delta not computed in time; use diff to compute it"
+    has_baseline = store.path(name, ".baseline.json").is_file()
+    if unknown:
+        fields = dict(state=state, exit=code, reason=redact(reason), stopped_by=by, stopped_at=now(), finished_epoch=time.time(),
+                      files="unknown", changed_count="unknown", delta_known=0, delta_pending=0,
+                      session=store.session(name, meta))
+    else:
+        fields = dict(state=state, exit=code, reason=redact(reason), stopped_by=by, stopped_at=now(), finished_epoch=time.time(),
+                      files=len(names), changed_count=len(names), delta_known=int(has_baseline), session=store.session(name, meta))
+    if unknown:
+        fields["baseline_warning"] = "file delta unavailable (changes unknown); use diff to compute it"
     if partial:
         fields["partial_result"] = redact(" ".join(partial[-1200:].split()))
     if activity:
         fields["last_activity"] = redact(" ".join(activity.split()))[:500]
     data = store.update(name, **fields)
+    if unknown:
+        try:
+            _write_unknown_changes(store, name)
+        except OSError:
+            pass
     _clear_meta_key(store, name, "changed_names")
     data = store.read(name)
     record_history(store, name, "stop", by=by, reason=reason, exit=code, state=state)
@@ -1208,24 +1268,121 @@ def _remove_path(path):
     return False
 
 
+def _scandir_file_stats(path):
+    """(size, (dev, ino)) for every file under path in one scandir walk.
+
+    DirEntry.stat is called once per entry (no Path.stat/resolve per file);
+    symlinked dirs are not descended, matching the previous os.walk sizing.
+    """
+    result = []
+    stack = [Path(path)]
+    while stack:
+        current = stack.pop()
+        try:
+            entries = list(os.scandir(str(current)))
+        except OSError:
+            continue
+        for entry in entries:
+            try:
+                if entry.is_dir(follow_symlinks=False):
+                    stack.append(Path(entry.path))
+                elif entry.is_symlink() and entry.is_dir(follow_symlinks=True):
+                    continue  # Symlinked dirs were not descended/counted before.
+                elif entry.is_file(follow_symlinks=False) or entry.is_symlink():
+                    info = entry.stat(follow_symlinks=False)
+                    if info.st_ino:
+                        key = (info.st_dev, info.st_ino)
+                    elif _valid_sha(entry.name):
+                        # Windows DirEntry stat reports ino 0; sha-named
+                        # hardlink views dedup against blobstore blobs by name.
+                        key = ("blob", entry.name.lower())
+                    else:
+                        key = ("path", entry.path)
+                    result.append((info.st_size, key))
+            except OSError:
+                continue
+    return result
+
+
+def _one_file_stat(path):
+    try:
+        info = os.stat(str(path))
+    except OSError:
+        return None
+    return (info.st_size, (info.st_dev, info.st_ino))
+
+
+def _blob_file_stats(store, shas):
+    """Stats for wanted blobs via one scandir per shard dir (not per-file stat)."""
+    result = []
+    by_shard = {}
+    for sha in shas:
+        by_shard.setdefault(sha[:2], set()).add(sha)
+    blob_root = _blobstore_dir(store)
+    for prefix, wanted in by_shard.items():
+        shard = blob_root / prefix
+        try:
+            entries = list(os.scandir(str(shard)))
+        except OSError:
+            continue
+        for entry in entries:
+            if entry.name not in wanted:
+                continue
+            try:
+                if entry.is_file(follow_symlinks=False):
+                    info = entry.stat(follow_symlinks=False)
+                    key = (info.st_dev, info.st_ino) if info.st_ino else ("blob", entry.name.lower())
+                    result.append((info.st_size, key))
+            except OSError:
+                continue
+    return result
+
+
 def space_report(store, older_than_days=0):
-    """Size reclaimable files of settled tasks, by kind (never live/inbox tasks)."""
+    """Size reclaimable files of settled tasks, by kind (never live/inbox tasks).
+
+    Directory kinds are aggregated with single os.scandir walks summing
+    DirEntry stats; numbers match the previous per-file stat sizing.
+    """
     eligible, _skipped = _eligible_tasks(store, older_than_days)
     kinds = {kind: {"files": 0, "bytes": 0} for kind in SPACE_KINDS}
     seen = set()
+
+    def add(kind, stats):
+        for size, key in stats:
+            if key in seen:
+                continue
+            seen.add(key)
+            kinds[kind]["files"] += 1
+            kinds[kind]["bytes"] += size
+
+    blob_refs = set()
     for name, _meta in eligible:
-        for kind in SPACE_KINDS:
-            for path in _kind_files(store, name, kind):
-                try:
-                    info = path.stat()
-                    key = (info.st_dev, info.st_ino)
-                except OSError:
-                    continue
-                if key in seen:
-                    continue
-                seen.add(key)
-                kinds[kind]["files"] += 1
-                kinds[kind]["bytes"] += info.st_size
+        manifest = _one_file_stat(_task_path(store, name, ".baseline.json"))
+        if manifest:
+            add("baselines", [manifest])
+        legacy = _task_path(store, name, ".baseline.files")
+        try:
+            is_dir = legacy.is_dir() and not legacy.is_symlink()
+        except OSError:
+            is_dir = False
+        if is_dir:
+            add("baselines", _scandir_file_stats(legacy))
+        blob_refs.update(_baseline_blob_refs(read_baseline(store, name)))
+        for kind, suffixes in (("raw_logs", (".log", ".launcher.log")),
+                               ("activity", (".activity.jsonl",)),
+                               ("journals", (".dialog.jsonl",))):
+            add(kind, [stat for stat in (_one_file_stat(_task_path(store, name, suffix)) for suffix in suffixes) if stat])
+        leftover_stats = []
+        for path in _leftover_paths(store, name):
+            if path.is_dir() and not path.is_symlink():
+                leftover_stats.extend(_scandir_file_stats(path))
+            else:
+                one = _one_file_stat(path)
+                if one:
+                    leftover_stats.append(one)
+        add("leftovers", leftover_stats)
+    add("baselines", _blob_file_stats(store, blob_refs))
     return {"kinds": kinds, "tasks": [name for name, _ in eligible],
             "total_bytes": sum(item["bytes"] for item in kinds.values())}
 

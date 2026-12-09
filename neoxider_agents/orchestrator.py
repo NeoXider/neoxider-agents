@@ -805,7 +805,9 @@ class AgentClient:
                 if meta.get("session"):
                     break
         idle = 0.0
-        activity = meta.get("activity_epoch")
+        # N2: activity_epoch heartbeat lives in NAME.live.json, not meta.
+        merged = self.store.meta_live(name, meta) if hasattr(self.store, "meta_live") else meta
+        activity = merged.get("activity_epoch")
         if activity:
             try:
                 idle = max(0.0, time.time() - float(activity))

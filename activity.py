@@ -64,6 +64,11 @@ def redact(text, *, preserve_diff_markers=False):
         token = match.group(0)
         if _path_like(token):
             return token
+        # Standalone 40/64-char hex strings are git object hashes in
+        # practice (commit ids people paste into journals), not secrets.
+        # Named secrets (token=/api_key=...) are masked above regardless.
+        if len(token) in (40, 64) and all(c in "0123456789abcdefABCDEF" for c in token):
+            return token
         return mask_span(match.string, match.start(), match.end())
 
     value = AUTH.sub(mask_named, value)
@@ -156,6 +161,7 @@ class ActivityWriter:
         self._fd = None
         self._lock = threading.RLock()
         self._last_kind = None
+        self._last_detail = None
         self._last_write = 0.0
 
     def _stream(self):
@@ -176,13 +182,16 @@ class ActivityWriter:
 
     def write_digest(self, kind, detail, engine="", stamp=None):
         now = time.monotonic()
+        text = compact(detail, 240)
         with self._lock:
-            if kind == self._last_kind and now - self._last_write < 1.0:
+            # Coalesce only identical consecutive same-kind deltas; distinct
+            # commands/reads within 1s each still get their own row.
+            if kind == self._last_kind and text == self._last_detail and now - self._last_write < 1.0:
                 return False
             row = dict(recorded_at=stamp or time.time(), engine=engine, kind=kind,
-                       detail=compact(detail, 240))
+                       detail=text)
             self.write_line(json.dumps(row, ensure_ascii=False) + "\n")
-            self._last_kind, self._last_write = kind, now
+            self._last_kind, self._last_detail, self._last_write = kind, text, now
             return True
 
     def close(self):
@@ -193,7 +202,7 @@ class ActivityWriter:
                 except OSError:
                     pass
                 self._fd = None
-            self._last_kind, self._last_write = None, 0.0
+            self._last_kind, self._last_detail, self._last_write = None, None, 0.0
 
 
 _WRITERS = {}

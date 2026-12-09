@@ -68,6 +68,7 @@ class ScaleTests(unittest.TestCase):
     def test_guard_ownership_uses_active_registry_not_scan(self):
         self.seed_settled()
         self.seed_live()
+        self.store.active_tasks()  # N7 one-time populate (marker) before counting
         scans = []
         original = self.store.scan
 
@@ -98,6 +99,7 @@ class ScaleTests(unittest.TestCase):
     def test_status_active_takes_no_snapshot_and_no_scan(self):
         self.seed_settled(50)
         self.seed_live()
+        self.store.active_tasks()  # N7 one-time populate (marker) before counting
         scans = []
         original = self.store.scan
         self.store.scan = lambda *a, **k: scans.append(1) or original(*a, **k)
@@ -183,7 +185,9 @@ class ScaleTests(unittest.TestCase):
         files = store.path(name, ".baseline.files")
         files.mkdir()
         (files / "blob").write_bytes(b"B" * 500)
-        store.path(name, ".fan.prompt").write_text("prompt", encoding="utf-8")
+        fan_prompt = store.path(name, ".fan.prompt")
+        fan_prompt.write_text("prompt", encoding="utf-8")
+        os.utime(str(fan_prompt), (old, old))  # aged: N17 young leftovers are never freed
 
     def test_clean_space_dry_run_then_frees(self):
         self.seed_spacey()
@@ -202,7 +206,17 @@ class ScaleTests(unittest.TestCase):
         self.assertTrue(self.store.path("spacey", ".log").exists())
         self.assertTrue(self.store.path("spacey", ".baseline.json").exists())
 
+        # --space alone is report-only (root safety fix 28b7035): deletes nothing.
         opts = {"--space": True, "--json": True, "--older-than": "30d"}
+        code, out, _ = self.output(views.clean, self.store, opts)
+        self.assertEqual(code, 0)
+        payload = json.loads(out)
+        self.assertTrue(payload["dry_run"])
+        self.assertEqual(payload["freed"]["baselines"]["bytes"], 0)
+        for suffix in (".log", ".activity.jsonl", ".baseline.json", ".baseline.files"):
+            self.assertTrue(self.store.path("spacey", suffix).exists(), suffix)
+
+        opts = {"--space": True, "--free": True, "--json": True, "--older-than": "30d"}
         code, out, _ = self.output(views.clean, self.store, opts)
         self.assertEqual(code, 0)
         payload = json.loads(out)
@@ -222,7 +236,7 @@ class ScaleTests(unittest.TestCase):
         self.store.path("young-task", ".log").write_bytes(b"Y" * 100)
         self.store.path("young-task", ".baseline.json").write_text('{"files": {}}', encoding="utf-8")
         code, out, _ = self.output(views.clean, self.store,
-                                   {"--space": True, "--json": True, "--older-than": "30d"})
+                                   {"--space": True, "--free": True, "--json": True, "--older-than": "30d"})
         self.assertEqual(code, 0)
         payload = json.loads(out)
         self.assertNotIn("young-task", payload["tasks"])
@@ -261,6 +275,8 @@ class ScaleTests(unittest.TestCase):
         (self.base / "state" / "live-task.fan.prompt").write_text("x", encoding="utf-8")
         orphan = self.base / "state" / "ghost-task.fan.prompt"
         orphan.write_text("x", encoding="utf-8")
+        aged = time.time() - 3600
+        os.utime(str(orphan), (aged, aged))
         code, out, _ = self.output(views.clean, self.store, {})
         self.assertEqual(code, 0)
         self.assertFalse((self.store.root / "settled-task.fan.prompt").exists())
@@ -284,6 +300,147 @@ class ScaleTests(unittest.TestCase):
         self.store.update("dictshape", changed_names="meta.py")
         meta = self.store.read("dictshape")
         self.assertEqual(ux._cached_change_names(self.store, "dictshape", meta), ["meta.py"])
+
+    # N2: heartbeat sidecar overlay + effective() idle fix.
+    def test_meta_live_overlay_and_effective_not_idle(self):
+        from neoxider_agents.lifecycle import effective
+        write_meta(self.store, "hb", "running", dir=self.work.as_posix(), pid=str(os.getpid()),
+                   activity_epoch=str(time.time() - 10000))
+        with mock.patch.dict(os.environ, {"AGENT_STALE_SEC": "300"}):
+            meta = self.store.read("hb")
+            self.assertEqual(effective(self.store, "hb", meta), "idle")  # stale meta only
+            self.store.path("hb", ".live.json").write_text(
+                json.dumps({"activity_epoch": time.time(), "last_activity": "tool fresh"}), encoding="utf-8")
+            merged = self.store.meta_live("hb", meta)
+            self.assertEqual(merged["last_activity"], "tool fresh")
+            self.assertEqual(effective(self.store, "hb", meta), "running")  # fresh sidecar wins
+            row = ux.dashboard_data(self.store, ["hb"], fast=True)[0]
+            self.assertLess(row["activity_age_sec"], 60)
+            self.assertIn("fresh", row["last_activity"])
+
+    # N7: populate keyed on marker file, not on active/ existing.
+    def test_active_populate_marker_survives_read_created_dir(self):
+        for suffix in ("one", "two", "three"):
+            write_meta(self.store, "pre-" + suffix, "running", dir=self.work.as_posix(), pid=str(os.getpid()))
+        write_meta(self.store, "pre-done", "done", dir=self.work.as_posix())
+        self.store.read("pre-one")  # creates active/ with only this entry
+        self.assertTrue((self.store.root / "active").is_dir())
+        self.assertFalse((self.store.root / "active" / ".populated").exists())
+        names = {name for name, _, _ in self.store.active_tasks()}
+        self.assertTrue({"pre-one", "pre-two", "pre-three"} <= names, names)
+        self.assertNotIn("pre-done", names)
+        self.assertTrue((self.store.root / "active" / ".populated").is_file())
+
+    # N14: admission cap is exact under concurrent slot() calls (global lock).
+    def test_admission_exact_cap_under_threads(self):
+        names = ["cap-%d" % index for index in range(4)]
+        for name in names:
+            self.store.update(name, state="running", dir=self.work.as_posix(), parent="scale-tests",
+                              pid=os.getpid(), engine="fixture", model="fake")
+        state = {"cur": 0, "peak": 0}
+        counter_lock = threading.Lock()
+        errors = []
+
+        def work(name):
+            try:
+                with admission.slot(self.store, name):
+                    with counter_lock:
+                        state["cur"] += 1
+                        state["peak"] = max(state["peak"], state["cur"])
+                    time.sleep(0.25)
+                    with counter_lock:
+                        state["cur"] -= 1
+                    self.store.update(name, state="done")  # turn end releases the count
+            except Exception as error:  # failure path
+                errors.append(error)
+
+        with mock.patch.dict(os.environ, {"AGENT_MAX_RUNNING": "1"}):
+            threads = [threading.Thread(target=work, args=(name,), daemon=True) for name in names]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(20)
+        self.assertTrue(all(not thread.is_alive() for thread in threads))
+        self.assertEqual(errors, [])
+        self.assertEqual(state["peak"], 1)
+        self.assertTrue(all(self.store.read(name).get("state") == "done" for name in names))
+
+    # N14: queued is live for wait (not settled) and plain clean (blocked).
+    def test_queued_blocks_clean_and_wait_not_settled(self):
+        write_meta(self.store, "queued-task", "queued", dir=self.work.as_posix(), pid=str(os.getpid()))
+        self.store.path("queued-task", ".log").write_bytes(b"x" * 10)
+        code, _, _ = self.output(views.clean, self.store, {})
+        self.assertEqual(code, 0)
+        self.assertTrue(self.store.path("queued-task", ".log").exists())
+        code, out, err = self.output(views._wait, self.store, ["queued-task"], 1, 0.05)
+        self.assertEqual(code, 2)  # timed out still queued, not settled
+        self.assertNotIn("queued-task settled", err)
+        self.assertIn("WAIT_DONE", out)
+
+    # N17: leftovers younger than 10 minutes are never freed.
+    def test_young_leftover_survives_sweep_and_space_free(self):
+        self.seed_spacey("aged-task")
+        young = self.store.path("aged-task", ".answer.tmp.%d" % os.getpid())
+        young.write_text("in flight", encoding="utf-8")
+        code, _, _ = self.output(views.clean, self.store, {})
+        self.assertEqual(code, 0)
+        self.assertTrue(young.exists())  # survived regular sweep
+        self.assertFalse(self.store.path("aged-task", ".fan.prompt").exists())  # aged: swept
+        self.seed_spacey("space-aged")
+        young2 = self.store.path("space-aged", ".md.tmp.%d" % os.getpid())
+        young2.write_text("in flight", encoding="utf-8")
+        code, out, _ = self.output(views.clean, self.store,
+                                   {"--space": True, "--free": True, "--json": True, "--older-than": "30d"})
+        self.assertEqual(code, 0)
+        self.assertTrue(young2.exists())  # survived --space --free
+        self.assertFalse(self.store.path("space-aged", ".fan.prompt").exists())
+        self.assertFalse(self.store.path("space-aged", ".log").exists())
+
+    # B14: empty lock dir reclaimed only once older than the threshold.
+    def test_empty_lock_dir_reclaimed_when_old(self):
+        from neoxider_agents.state import Lock
+        base = self.store.path("locky", ".meta")
+        lock_dir = Path(str(base) + ".lock.d")
+        lock_dir.mkdir(parents=True)
+        with self.assertRaises(ValueError):
+            with Lock(base, timeout=1):
+                pass
+        self.assertTrue(lock_dir.is_dir())
+        old = time.time() - 3600
+        os.utime(str(lock_dir), (old, old))
+        with Lock(base, timeout=5):
+            pass  # reclaimed the stale empty generation and acquired
+
+    # Storage cache: second report is served from the 5-min file cache;
+    # --free invalidates it.
+    def test_space_cache_hit_and_free_invalidation(self):
+        self.seed_spacey("cachey")
+        cache = self.store.root / views._SPACE_CACHE_NAME
+        opts = {"--space": True, "--dry-run": True, "--json": True, "--older-than": "30d"}
+        code, out, _ = self.output(views.clean, self.store, opts)
+        self.assertEqual(code, 0)
+        first = json.loads(out)
+        self.assertTrue(cache.is_file())
+        scans = []
+        original = self.store.scan
+        self.store.scan = lambda *a, **k: scans.append(1) or original(*a, **k)
+        code, out, _ = self.output(views.clean, self.store, opts)
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out), first)
+        self.assertEqual(scans, [])  # cache hit: no rescan
+        data = json.loads(cache.read_text(encoding="utf-8"))
+        data["ts"] = time.time() - 1000
+        cache.write_text(json.dumps(data), encoding="utf-8")
+        code, out, _ = self.output(views.clean, self.store, opts)
+        self.assertEqual(code, 0)
+        self.assertTrue(scans)  # expired: rescanned
+        self.store.scan = original
+        code, out, _ = self.output(views.clean, self.store,
+                                   {"--space": True, "--free": True, "--json": True, "--older-than": "30d"})
+        self.assertEqual(code, 0)
+        self.assertFalse(json.loads(out)["dry_run"])
+        self.assertFalse(cache.exists())  # --free invalidated
+        self.assertFalse(self.store.path("cachey", ".log").exists())
 
     # Store.live sidecar parsing (C7).
     def test_store_live_parsing(self):

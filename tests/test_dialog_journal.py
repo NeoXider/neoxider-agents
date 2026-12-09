@@ -194,6 +194,36 @@ class JournalPersistenceTests(DialogCase):
         self.assertEqual(users[0]["text"], "hello there")
         self.assertEqual(users[0]["sequence"], 7)
 
+    def test_user_dedupe_by_sequence_and_text_turn(self):
+        journal = DialogJournal(self.store, "task")
+        journal.begin_turn("same text", sequence=7)
+        journal.user("same text", source="send", sequence=7)  # replay: same sequence
+        journal.user("same text", source="send", sequence=8)  # replay: identical text+turn
+        users = [r for r in self.records(journal) if r["kind"] == "user"]
+        self.assertEqual(len(users), 1)
+        self.assertEqual(users[0]["sequence"], 7)
+
+    def test_turn_advances_after_missing_turn_end(self):
+        first = DialogJournal(self.store, "task")
+        first.begin_turn("one")
+        first.feed({"type": "assistant", "message": {"content": [{"type": "text", "text": "hi"}]}})
+        first.flush()  # killed owner: no turn_end ever written
+        second = DialogJournal(self.store, "task")
+        second.begin_turn("two", source="send")
+        users = [r for r in self.records(second) if r["kind"] == "user"]
+        self.assertEqual([(u["text"], u["turn"]) for u in users], [("one", 0), ("two", 1)])
+
+    def test_git_hashes_preserved_secrets_redacted(self):
+        journal = DialogJournal(self.store, "task")
+        h40 = "0123456789abcdef" * 2 + "01234567"
+        h64 = "0123456789abcdef" * 4
+        journal.user("commit %s tree %s token=SUPERSECRETVALUE" % (h40, h64), source="run")
+        record = self.records(journal)[0]
+        self.assertIn(h40, record["text"])
+        self.assertIn(h64, record["text"])
+        self.assertIn("[REDACTED]", record["text"])
+        self.assertNotIn("SUPERSECRETVALUE", record["text"])
+
     def test_journal_survives_prune(self):
         journal = DialogJournal(self.store, "task")
         journal.begin_turn("keep me")
@@ -233,14 +263,19 @@ class HotPathTests(DialogCase):
         meta = self.store.read("task")
         self.assertNotIn("word0", meta.get("partial_result", ""))
 
-    def test_activity_writer_coalesces_same_kind(self):
+    def test_activity_writer_coalesces_only_identical_deltas(self):
         target = self.store.path("task", ".activity.jsonl")
         writer = activity_writer(target)
-        results = [writer.write_digest("text", "one %d" % i, "claude") for i in range(3)]
+        results = [writer.write_digest("text", "same delta", "claude") for _ in range(3)]
         self.assertEqual(results, [True, False, False])
+        # Distinct same-kind rows within 1s each get their own row.
+        self.assertTrue(writer.write_digest("text", "distinct read a.py", "claude"))
+        self.assertTrue(writer.write_digest("text", "distinct read b.py", "claude"))
         self.assertTrue(writer.write_digest("tool", "ran", "claude"))
         rows = [json.loads(x) for x in target.read_text(encoding="utf-8").splitlines() if x.strip()]
-        self.assertEqual([(r["kind"], r["detail"]) for r in rows], [("text", "one 0"), ("tool", "ran")])
+        self.assertEqual([(r["kind"], r["detail"]) for r in rows],
+                         [("text", "same delta"), ("text", "distinct read a.py"),
+                          ("text", "distinct read b.py"), ("tool", "ran")])
 
     def test_one_json_parse_per_line_in_pump(self):
         turn = Turn(self.store, "task", Provider("codex"), "model", "", str(self.work), "", "prompt")
