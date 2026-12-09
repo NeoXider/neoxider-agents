@@ -75,7 +75,12 @@ def select(store, patterns, opts=None, owned_only=True):
     here = Path(os.getcwd()).resolve() if opts.get("--here") else None
     matched_globs = set()
     names = []
-    for name, meta, stamp in store.scan():
+    # S4: a pure --active listing (no patterns/filters) reads only the small
+    # active registry instead of scanning every settled task's meta.
+    active_only = bool(opts.get("--active")) and not patterns and not cutoff and here is None \
+        and set(states) <= set(ACTIVE_STATES) and hasattr(store, "active_tasks")
+    entries = store.active_tasks() if active_only else store.scan()
+    for name, meta, stamp in entries:
         explicit = name in exact
         by_glob = [item for item in globs if fnmatch.fnmatchcase(name, item)]
         if patterns and not explicit and not by_glob:

@@ -140,7 +140,9 @@ def guard_ownership(store, name, directory, owns, strict=False):
     if any(len(pattern) > 512 for pattern in patterns):
         raise ValueError("--owns glob is too long; use shorter directory globs")
     warnings = []
-    for other, meta, _ in store.scan():
+    # S1: only the small active registry is consulted, never a full store scan.
+    entries = store.active_tasks() if hasattr(store, "active_tasks") else store.scan()
+    for other, meta, _ in entries:
         if other == name or effective(store, other, meta) not in ACTIVE:
             continue
         matches = []
@@ -206,6 +208,41 @@ def _usage(meta):
     return data or None, total, cost
 
 
+def _read_changes_json(store, name):
+    """Changed paths from the frozen .changes.json cache (B4 coop); None when absent/bad.
+
+    reporting writes the dict shape {"names": [...], "changes": [...]}; the
+    legacy bare-list shape (entries or path strings) is still accepted.
+    """
+    try:
+        data = json.loads(store.path(name, ".changes.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if isinstance(data, dict):
+        names_raw = data.get("names")
+        if isinstance(names_raw, list):
+            return [entry for entry in names_raw if isinstance(entry, str)]
+        data = data.get("changes")
+    if not isinstance(data, list):
+        return None
+    names = []
+    for entry in data:
+        if isinstance(entry, dict) and isinstance(entry.get("path"), str):
+            names.append(entry["path"])
+        elif isinstance(entry, str):
+            names.append(entry)
+    return names
+
+
+def _cached_change_names(store, name, meta):
+    """Settled-task changed names from meta, else .changes.json; None when unknown."""
+    if meta.get("state") in ACTIVE:
+        return None
+    if meta.get("changed_names") is not None:
+        return [path for path in meta.get("changed_names", "").split(" | ") if path]
+    return _read_changes_json(store, name)
+
+
 def _delta_names(store, name, meta, current=None):
     if current is not None:
         from .reporting import _different, _delta_keys
@@ -215,36 +252,74 @@ def _delta_names(store, name, meta, current=None):
         initial = baseline.get("files", baseline)
         names = [path for path in _delta_keys(baseline, initial, current) if _different(initial.get(path), current.get(path))]
         return owned_paths(store, name, meta.get("dir", ""), names)
-    if meta.get("changed_names") is not None and meta.get("state") not in ACTIVE:
-        return [path for path in meta.get("changed_names", "").split(" | ") if path]
+    cached = _cached_change_names(store, name, meta)
+    if cached is not None:
+        return cached
     return changed_files(store, name, meta.get("dir", ""))
 
 
-def dashboard_data(store, names=None):
+def _baseline_partial(store, name, meta, fast):
+    """(partial, warning) for a dashboard row.
+
+    Fast rows take the flag from meta (`baseline_partial` key) and only fall
+    back to the baseline.json partial flag when meta lacks the key; the
+    snapshot rows keep the historical baseline/current computation.
+    """
+    from .reporting import partial_warning
+    if fast and "baseline_partial" in meta:
+        return meta.get("baseline_partial", "").strip().lower() in ("1", "true", "yes"), meta.get("baseline_warning", "")
+    baseline = read_baseline(store, name)
+    return bool(baseline.get("partial")), partial_warning(baseline, None) or meta.get("baseline_warning", "")
+
+
+def dashboard_data(store, names=None, fast=False):
+    """Dashboard rows. `fast` (status --active / top, S4) never snapshots a
+    workspace: changed-file counts come from meta/.changes.json caches and
+    unknown counts are None. Without `fast` the historical snapshot counts
+    are kept for exact-name/full listings. A names list is read directly
+    per task (the caller already scanned/selected); names=None is one scan.
+    """
     from .lifecycle import effective
     from .views import mine
     rows, scans = [], {}
     now = time.time()
-    chosen = None if names is None else set(names)
-    for name, meta, stamp in store.scan():
-        if chosen is not None:
-            if name not in chosen:
+    if names is not None:
+        entries = []
+        for name in names:
+            meta = store.read(name)
+            if not meta:
                 continue
-        elif not mine(meta):
-            continue
+            try:
+                stamp = store.path(name, ".meta").stat().st_mtime
+            except OSError:
+                stamp = now
+            entries.append((name, meta, stamp))
+    else:
+        entries = [(name, meta, stamp) for name, meta, stamp in store.scan() if mine(meta)]
+    for name, meta, stamp in entries:
         state = effective(store, name, meta)
         directory = meta.get("dir", "")
         current = None
-        if state in ACTIVE and directory and Path(directory).is_dir():
-            normalized = str(Path(directory).resolve())
-            if normalized not in scans:
-                scans[normalized] = snapshot(directory, (store.root,))
-            current = scans[normalized]
         unreconciled = state not in ACTIVE and meta.get("state") in ACTIVE
-        names = [path for path in meta.get("changed_names", "").split(" | ") if path] if unreconciled else _delta_names(store, name, meta, current)
-        from .reporting import partial_warning
-        baseline = read_baseline(store, name)
-        warning = partial_warning(baseline, current) or meta.get("baseline_warning", "")
+        if fast:
+            if unreconciled:
+                change_names = [path for path in meta.get("changed_names", "").split(" | ") if path]
+            else:
+                change_names = _cached_change_names(store, name, meta)
+            files_changed = len(change_names) if change_names is not None and meta.get("delta_known") != "0" and not unreconciled else None
+            partial, warning = _baseline_partial(store, name, meta, True)
+        else:
+            if state in ACTIVE and directory and Path(directory).is_dir():
+                normalized = str(Path(directory).resolve())
+                if normalized not in scans:
+                    scans[normalized] = snapshot(directory, (store.root,))
+                current = scans[normalized]
+            change_names = [path for path in meta.get("changed_names", "").split(" | ") if path] if unreconciled else _delta_names(store, name, meta, current)
+            files_changed = len(change_names) if meta.get("delta_known") != "0" and not unreconciled else None
+            from .reporting import partial_warning
+            baseline = read_baseline(store, name)
+            partial = bool(baseline.get("partial"))
+            warning = partial_warning(baseline, current) or meta.get("baseline_warning", "")
         activity_epoch = _epoch(meta, "last_activity_epoch") or _epoch(meta, "activity_epoch")
         if not activity_epoch:
             try:
@@ -262,8 +337,8 @@ def dashboard_data(store, names=None):
                          age_sec=max(0, round(now - _start(meta, stamp), 1)),
                          last_activity=_redact(meta.get("last_activity", ""))[:160],
                          activity_age_sec=max(0, round(now - activity_epoch, 1)),
-                         files_changed=len(names) if meta.get("delta_known") != "0" and not unreconciled else None,
-                         baseline_partial=bool(baseline.get("partial")), baseline_warning=warning,
+                         files_changed=files_changed,
+                         baseline_partial=partial, baseline_warning=warning,
                          queued=len(store.inbox(name)), usage=usage, tokens=tokens, cost_usd=cost,
                          api_equivalent_usd=api[0] if api else None))
     return rows
@@ -386,7 +461,13 @@ def top(store, opts=None, names=None):
     sleeper = Event()
     try:
         while True:
-            rows = dashboard_data(store, names() if callable(names) else names)
+            maybe = getattr(store, "maybe_auto_clean", None)
+            if maybe is not None:
+                try:
+                    maybe()
+                except Exception:
+                    pass
+            rows = dashboard_data(store, names() if callable(names) else names, fast=True)
             if opts.get("--json"):
                 print(json.dumps(rows, ensure_ascii=False))
             else:

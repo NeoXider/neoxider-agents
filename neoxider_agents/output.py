@@ -79,11 +79,78 @@ def _codex_retry_notice(message):
     return bool(re.fullmatch(r"(?:%s)(?:[:;,]? [^()]*)?" % _TRANSIENT_TRANSPORT, reason, re.IGNORECASE))
 
 
+_UNPARSED = object()
+
+
+class _TextBuffer:
+    """List-of-pieces text accumulator: appends are O(1), joins happen on read.
+
+    Replaces repeated ``text = (text + delta)[-LIMIT:]`` concatenation, which
+    re-copied the whole answer for every streamed delta (O(n^2)).
+    """
+
+    def __init__(self):
+        self.parts = []
+        self.size = 0
+
+    def set(self, text):
+        text = str(text)[-LIMIT:]
+        self.parts = [text] if text else []
+        self.size = len(text)
+
+    def append(self, text, trim=False):
+        if not text:
+            return
+        text = str(text)
+        self.parts.append(text)
+        self.size += len(text)
+        if trim:
+            while self.size > LIMIT and len(self.parts) > 1:
+                self.size -= len(self.parts.pop(0))
+            if self.size > LIMIT:
+                self.parts[0] = self.parts[0][-LIMIT:]
+                self.size = LIMIT
+
+    def text(self):
+        joined = "".join(self.parts)
+        return joined[-LIMIT:] if len(joined) > LIMIT else joined
+
+    def clear(self):
+        self.parts, self.size = [], 0
+
+
 class OutputFilter:
+    @property
+    def last_assistant(self):
+        buf = self.__dict__.get("_answer_buf")
+        return buf.text() if buf is not None else ""
+
+    @last_assistant.setter
+    def last_assistant(self, value):
+        buf = self.__dict__.get("_answer_buf")
+        if buf is None:
+            buf = self.__dict__["_answer_buf"] = _TextBuffer()
+        buf.set(value)
+
+    @property
+    def claude_delta(self):
+        buf = self.__dict__.get("_claude_buf")
+        return buf.text() if buf is not None else ""
+
+    @claude_delta.setter
+    def claude_delta(self, value):
+        buf = self.__dict__.get("_claude_buf")
+        if buf is None:
+            buf = self.__dict__["_claude_buf"] = _TextBuffer()
+        buf.set(value)
+
     def __init__(self, engine, task="", logs=None):
         self.engine = engine
         self.session = ""
+        self.__dict__["_answer_buf"] = _TextBuffer()
+        self.__dict__["_claude_buf"] = _TextBuffer()
         self.last_assistant = ""
+        self.last_event = None
         self.provider_error = ""
         self.pending_network_wait = ""
         self.provider_retry_after = None
@@ -138,10 +205,15 @@ class OutputFilter:
         if self.answer_path:
             with Path(self.answer_path).open("a", encoding="utf-8", newline="") as stream:
                 stream.write(text)
-            self.last_assistant = (self.last_assistant + text)[-LIMIT:]
+            self._answer_buf.append(text, trim=True)
             self.had_answer = True
+        elif self._answer_buf.size + len(text) > LIMIT:
+            # Crossing the in-memory limit: spool the full text, as _set_answer did.
+            self._answer_buf.append(text)
+            self._set_answer("".join(self._answer_buf.parts))
         else:
-            self._set_answer(self.last_assistant + text)
+            self._answer_buf.append(text)
+            self.had_answer = bool(text) or self.had_answer
 
     def _part(self, key, text):
         if not self.part_paths and self.part_size - len(self.parts.get(key, "")) + len(text) <= LIMIT:
@@ -309,27 +381,38 @@ class OutputFilter:
         if isinstance(cost, (int, float)) and tag in ("result", "turn.completed", "step_finish"):
             self.cost = (self.cost or 0) + cost
 
-    def feed(self, line):
+    def _feed_text(self, line, output):
+        if self.engine == "opencode":
+            output.append((line if line.startswith("[opencode] ") else "[opencode] " + line).rstrip("\r\n") + "\n")
+        if self.engine in ("claude", "gemini", "glm") or self.engine not in ("codex", "opencode") + ACP_ENGINES:
+            session = line.strip().partition("session id: ")
+            if session[1] and session[2]:
+                self.session = session[2]
+            output.append(line if line.endswith("\n") else line + "\n")
+            if not line.startswith(("[", "session id:", "AGENT_PROVIDER_ERROR:", MARK)):
+                self._append_answer(line)
+        if line.startswith("AGENT_PROVIDER_ERROR: "):
+            self.provider_error = line[len("AGENT_PROVIDER_ERROR: "):].strip()
+        return output
+
+    def feed(self, line, event=_UNPARSED):
+        """Filter one provider line. Callers that already parsed the JSON pass
+        the object (or None for a known non-JSON line) so each line is parsed
+        exactly once; the default keeps the old parse-here behaviour."""
         self.events = []
+        self.last_event = None
         self._remember(line)
         output = []
-        try:
-            event = json.loads(line.strip())
-        except ValueError:
-            if self.engine == "opencode":
-                output.append((line if line.startswith("[opencode] ") else "[opencode] " + line).rstrip("\r\n") + "\n")
-            if self.engine in ("claude", "gemini", "glm") or self.engine not in ("codex", "opencode") + ACP_ENGINES:
-                session = line.strip().partition("session id: ")
-                if session[1] and session[2]:
-                    self.session = session[2]
-                output.append(line if line.endswith("\n") else line + "\n")
-                if not line.startswith(("[", "session id:", "AGENT_PROVIDER_ERROR:", MARK)):
-                    self._append_answer(line)
-            if line.startswith("AGENT_PROVIDER_ERROR: "):
-                self.provider_error = line[len("AGENT_PROVIDER_ERROR: "):].strip()
-            return output
+        if event is _UNPARSED:
+            try:
+                event = json.loads(line.strip())
+            except ValueError:
+                return self._feed_text(line, output)
+        elif event is None:
+            return self._feed_text(line, output)
         if not isinstance(event, dict):
             return output
+        self.last_event = event
         self._activity(event)
         tag = event.get("type") or event.get("role") or "event"
         if self.engine in ("codex", "opencode") + ACP_ENGINES and time.monotonic() - self.last_activity >= 10:
@@ -406,7 +489,7 @@ class OutputFilter:
                 delta = nested.get("delta") or {}
                 if delta.get("type") == "text_delta" and delta.get("text"):
                     text = delta["text"]
-                    self.claude_delta = (self.claude_delta + text)[-LIMIT:]
+                    self._claude_buf.append(text, trim=True)
                     if self._claude_new_message:
                         self._set_answer(text)
                         self._claude_new_message = False

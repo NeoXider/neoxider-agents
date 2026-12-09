@@ -14,5 +14,6 @@
     "sonnet55": "Sonnet 5.5",
     "opus55": "Opus 5.5"
   },
-  "supports_resume": true
+  "supports_resume": true,
+  "supports_steer": true
 }

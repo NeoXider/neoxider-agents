@@ -42,6 +42,11 @@ def _cached_usage(home):
 
 class Provider(BaseProvider):
     engine = "claude"
+    # --print --input-format stream-json accepts further user lines on the
+    # still-open stdin pipe, so a follow-up can be steered into the live
+    # turn instead of killing it (runtime.Turn.steer). Default command()
+    # (steer=False) is byte-identical to the historical one-shot argv.
+    supports_steer = True
 
     def resolve(self, model="", effort=""):
         match = re.fullmatch(r"(.*)-(low|medium|high|xhigh|max)", model)
@@ -51,9 +56,11 @@ class Provider(BaseProvider):
                    "opus55": "claude-opus-5-5"}
         return aliases.get(base, base), effort or inferred or ("high" if base in ("sonnet", "sonnet55") else "")
 
-    def command(self, model, effort, cwd, session="", chat_only=False):
+    def command(self, model, effort, cwd, session="", chat_only=False, steer=False):
         chat_only = chat_only or os.environ.get("AGENT_CHAT_ONLY") == "1"
         args = executable(self.engine) + ["-p", "--model", model]
+        if steer and self.supports_steer and os.environ.get("AGENT_NO_STEER") != "1":
+            args += ["--input-format", "stream-json"]
         if effort:
             args += ["--effort", effort]
         if session:

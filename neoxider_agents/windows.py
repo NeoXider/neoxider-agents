@@ -176,7 +176,63 @@ def resume(pid):
         raise OSError("provider primary thread disappeared before resume")
 
 
-def processes():
+def _filetime_epoch(value):
+    """FILETIME (100ns since 1601) -> Unix epoch seconds; 0 when implausible."""
+    epoch = (value - 116444736000000000) / 10000000.0
+    return epoch if epoch > 0 else 0
+
+
+def _cmdline_of(handle):
+    """Best-effort command line via the process PEB (x64); '' on any failure.
+
+    Toolhelp32 cannot provide a command line, and there is no supported
+    single-call API for another process's arguments, so this reads
+    PEB->ProcessParameters->CommandLine directly and gives up quietly
+    (access denied, exited process, wow64, ...) instead of failing.
+    """
+    try:
+        if ctypes.sizeof(ctypes.c_void_p) != 8:
+            return ""
+        basic = (ctypes.c_ulonglong * 6)()
+        size = ctypes.c_ulong(0)
+        status = ctypes.WinDLL("ntdll").NtQueryInformationProcess(
+            handle, 0, ctypes.byref(basic), ctypes.sizeof(basic), ctypes.byref(size))
+        if status != 0:
+            return ""
+        peb = ctypes.c_ulonglong(basic[1]).value  # PebBaseAddress follows ExitStatus
+        if not peb:
+            return ""
+        ReadProcessMemory = _declare("ReadProcessMemory",
+                                     [HANDLE, ctypes.c_void_p, ctypes.c_void_p, SIZE_T, ctypes.POINTER(SIZE_T)],
+                                     w.BOOL)
+        buffer = ctypes.create_string_buffer(8)
+        read = SIZE_T(0)
+        if not ReadProcessMemory(handle, ctypes.c_void_p(peb + 0x20), buffer, 8, ctypes.byref(read)):
+            return ""
+        params = ctypes.c_ulonglong.from_buffer_copy(buffer.raw).value
+        if not params:
+            return ""
+        # UNICODE_STRING is (Length u16, Max u16, padding, Pointer u64).
+        raw = ctypes.create_string_buffer(16)
+        if not ReadProcessMemory(handle, ctypes.c_void_p(params + 0x70), raw, 16, ctypes.byref(read)):
+            return ""
+        length = ctypes.c_ushort.from_buffer(raw, 0).value
+        pointer = ctypes.c_ulonglong.from_buffer(raw, 8).value
+        if not pointer or not length or length > 32768:
+            return ""
+        data = ctypes.create_string_buffer(length)
+        if not ReadProcessMemory(handle, ctypes.c_void_p(pointer), data, length, ctypes.byref(read)):
+            return ""
+        return data.raw[:read.value].decode("utf-16-le", "replace")
+    except Exception:
+        return ""
+
+
+def processes(cmdline=False):
+    """Toolhelp32 snapshot: (pid, ppid, name) rows, or with cmdline=True
+    (pid, ppid, name, command_line, creation_epoch) rows. Per-process
+    details are best-effort (''/0) when access is denied — the snapshot
+    itself only fails on CreateToolhelp32Snapshot errors."""
     snapshot = CreateSnapshot(2, 0)
     if snapshot == INVALID_HANDLE:
         raise ctypes.WinError(ctypes.get_last_error())
@@ -190,7 +246,29 @@ def processes():
             more = ProcessNext(snapshot, ctypes.byref(item))
     finally:
         CloseHandle(snapshot)
-    return result
+    if not cmdline:
+        return result
+
+    def detail(row):
+        pid, ppid, name = row
+        command, created = "", 0
+        handle = OpenProcess(PROCESS_QUERY | 0x10, False, pid)  # + VM_READ
+        if handle:
+            try:
+                command = _cmdline_of(handle)
+                fields = [w.FILETIME() for _ in range(4)]
+                if GetProcessTimes(handle, *(ctypes.byref(field) for field in fields)):
+                    created = _filetime_epoch((fields[0].dwHighDateTime << 32) | fields[0].dwLowDateTime)
+            finally:
+                CloseHandle(handle)
+        return (pid, ppid, name, command, created)
+
+    # Per-process PEB reads are independent syscalls; fetching them serially
+    # took seconds for a full snapshot, so run a small pool (views caches
+    # the result for 45s and wait polls must not block on it).
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=16) as pool:
+        return list(pool.map(detail, result))
 
 
 def kill_tree(pid, stamp="", job_name=""):
