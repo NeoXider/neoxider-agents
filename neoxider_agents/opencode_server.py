@@ -41,9 +41,10 @@ EVENT_TYPES = (
 QUESTION_CANCELLED = ("This non-interactive run cannot ask the user questions, so the question was cancelled. "
                       "Continue without an answer; make reasonable assumptions and state them.")
 ABORTED = 130
-# The server API versions (major, minor) this transport was written against and verified on (OpenCode 2.4.0).
+# The server API versions (major, minor) this transport was written against and verified on: OpenCode 2.4.0, and
+# 2.5.0 (the endpoints and event payloads it uses are unchanged; 2.5 only adds event types; live smoke passed).
 # A service outside this range runs the turn on the per-task `opencode run` client instead.
-SUPPORTED_SERVER_VERSIONS = ((2, 4),)
+SUPPORTED_SERVER_VERSIONS = ((2, 4), (2, 5))
 
 
 class ServerUnavailable(RuntimeError):

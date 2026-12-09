@@ -447,6 +447,8 @@ class TurnTests(ServerCase):
         self.assertEqual(tree.process.wait(5), opencode_server.ABORTED)
         self.assertEqual(server.interrupts, [tree.turn.session_id])
         tree.close()
+        while tree.process.stdout.read1():
+            pass  # the closing telemetry line
         self.assertEqual(tree.process.stdout.read1(), b"")
 
     def test_abort_before_delivery_cancels_the_queued_prompt(self):
@@ -696,17 +698,17 @@ class RuntimeTests(ServerCase):
 
     def test_unsupported_version_falls_back_to_the_client(self):
         server = self.fake()
-        server.info = {"version": "2.5.0", "pid": 1}
+        server.info = {"version": "2.6.0", "pid": 1}
         with self.assertRaises(opencode_server.ServerUnavailable) as caught:
             opencode_server.connect({"AGENT_OPENCODE_SERVER_URL": server.url,
                                      "AGENT_OPENCODE_SERVER_PASSWORD": PASSWORD})
-        self.assertIn("2.5.0, outside the supported 2.4.x", str(caught.exception))
+        self.assertIn("2.6.0, outside the supported 2.4.x, 2.5.x", str(caught.exception))
         code, output, _, _, _ = self.client_turn({"AGENT_OPENCODE_SERVER_URL": server.url,
                                                   "AGENT_OPENCODE_SERVER_PASSWORD": PASSWORD})
         self.assertEqual((code, output.last_assistant), (0, "FROM CLIENT"))
         log = self.store.path("task", ".log").read_text(encoding="utf-8")
         self.assertEqual(log.count("[server-transport]"), 1)
-        self.assertIn("outside the supported 2.4.x", log)
+        self.assertIn("outside the supported 2.4.x, 2.5.x", log)
         self.assertNotIn(("POST", "/api/session"), server.requests)
 
     def test_missing_version_falls_back_to_the_client(self):

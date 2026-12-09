@@ -47,7 +47,7 @@ class Provider(BaseProvider):
         Any value other than unset/`server` keeps the per-task `opencode run` client. Chat-only turns keep
         the client too: their agent profile is staged as <cwd>/opencode.json for a fresh client to
         discover. AGENT_OPENCODE_STANDALONE=1 asks for a private server per run, which only the client has."""
-        if os.environ.get("AGENT_OPENCODE_TRANSPORT", "").strip().lower() != "server":
+        if os.environ.get("AGENT_OPENCODE_TRANSPORT", "").strip().lower() not in ("", "server"):
             return False
         if chat_only or os.environ.get("AGENT_CHAT_ONLY") == "1":
             return False
