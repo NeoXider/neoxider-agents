@@ -2631,12 +2631,14 @@ class DialogRecordsTests(unittest.TestCase):
         self._orig = gui.LOGDIR
         gui.LOGDIR = self.scratch
         gui._DIALOG_CACHE.clear()
+        gui._JOURNAL_CACHE.clear()
         gui._RECEIPT_CACHE.clear()
         gui._TASK_LIST_CACHE = (None, {})
 
     def tearDown(self):
         gui.LOGDIR = self._orig
         gui._DIALOG_CACHE.clear()
+        gui._JOURNAL_CACHE.clear()
         gui._RECEIPT_CACHE.clear()
         gui._TASK_LIST_CACHE = (None, {})
         shutil.rmtree(self.scratch, ignore_errors=True)
@@ -2731,6 +2733,95 @@ class DialogRecordsTests(unittest.TestCase):
         self.assertEqual(page["capabilities"], {"supports_interrupt": False,
                                                 "supports_steer": False, "supports_resume": True})
         self.assertEqual((page["handoff_from"], page["handoff_to"]), ("orig-task", "ptask"))
+
+    def test_journal_tail_cache_append_torn_truncate_and_isolation(self):
+        self._write("jt", ".meta", "engine=codex\nstate=done\n")
+        line1 = json.dumps({"seq": 1, "turn": 0, "kind": "user", "text": "one"})
+        line2 = json.dumps({"seq": 2, "turn": 0, "kind": "assistant", "text": "two", "final": True})
+        line3 = json.dumps({"seq": 3, "turn": 1, "kind": "user", "text": "three"})
+        self._write("jt", ".dialog.jsonl", line1 + "\n" + line2[:15])  # torn tail
+        recs, _ = gui._dialog_journal_records("jt")
+        self.assertEqual([r["seq"] for r in recs], [1])
+        with open(os.path.join(self.scratch, "jt.dialog.jsonl"), "a", encoding="utf-8") as f:
+            f.write(line2[15:] + "\n" + line3 + "\n")  # torn line completed exactly once
+        recs, _ = gui._dialog_journal_records("jt")
+        self.assertEqual([r["seq"] for r in recs], [1, 2, 3])
+        recs, _ = gui._dialog_journal_records("jt")
+        self.assertEqual([r["seq"] for r in recs], [1, 2, 3])  # cache hit, no duplicate
+        self._write("jt", ".dialog.jsonl", line1 + "\n")  # truncation -> full reread
+        recs, _ = gui._dialog_journal_records("jt")
+        self.assertEqual([r["seq"] for r in recs], [1])
+        self._write("ot", ".meta", "engine=codex\nstate=done\n")
+        self._write("ot", ".dialog.jsonl", json.dumps({"seq": 9, "turn": 0, "kind": "user", "text": "other"}) + "\n")
+        self.assertEqual([r["seq"] for r in gui._dialog_journal_records("ot")[0]], [9])
+        self.assertEqual([r["seq"] for r in gui._dialog_journal_records("jt")[0]], [1])
+
+    def test_journal_without_turn0_prepends_fallback(self):
+        log = ("\n========== [run] 2026-08-12 10:00:00 | engine=codex ==========\n"
+               "> PROMPT:\nfirst ask\n---------- output ----------\nfirst answer\n"
+               "========== [reply] 2026-08-12 10:05:00 | engine=codex ==========\n"
+               "> ANSWER:\nMessage #3:\nsecond ask\n---------- output ----------\nsecond answer\n")
+        self._write("pre", ".log", log)
+        self._write("pre", ".meta", "engine=codex\nstate=done\n")
+        self._write("pre", ".dialog.jsonl",
+                    json.dumps({"seq": 10, "at": 9.0, "turn": 2, "kind": "user",
+                                "text": "third ask", "source": "send", "sequence": 4}) + "\n"
+                    + json.dumps({"seq": 11, "at": 10.0, "turn": 2, "kind": "assistant",
+                                  "text": "third answer", "final": True}) + "\n")
+        page = gui.dialog_records_payload("pre")
+        self.assertEqual([r["seq"] for r in page["records"]], list(range(1, len(page["records"]) + 1)))
+        self.assertEqual(page["records"][0]["text"], "first ask")
+        self.assertEqual([r["text"] for r in page["records"]].count("third ask"), 1)
+        self.assertEqual(page["records"][-1]["text"], "third answer")
+        journal_first_seq = next(r["seq"] for r in page["records"] if r["text"] == "third ask")
+        older = gui.dialog_records_payload("pre", before=journal_first_seq)
+        self.assertEqual([r["text"] for r in older["records"]],
+                         ["first ask", "first answer", "second ask", "second answer"])
+        # journal starting at turn 0 -> unchanged passthrough, seqs as-is
+        self._write("zero", ".meta", "engine=codex\nstate=done\n")
+        original = [{"seq": 10, "at": 1.0, "turn": 0, "kind": "user", "text": "hi", "source": "run"},
+                    {"seq": 11, "at": 2.0, "turn": 0, "kind": "assistant", "text": "yo", "final": True}]
+        self._write("zero", ".dialog.jsonl", "".join(json.dumps(r) + "\n" for r in original))
+        self.assertEqual(gui.dialog_records_payload("zero")["records"], original)
+        # empty journal + log -> fallback records visible
+        self._write("pre2", ".log", log)
+        self._write("pre2", ".meta", "engine=codex\nstate=done\n")
+        self._write("pre2", ".dialog.jsonl", "")
+        self.assertEqual(gui.dialog_records_payload("pre2")["records"][0]["text"], "first ask")
+
+    def test_dialog_tool_available_redacted_and_endpoint(self):
+        secret = "sk-" + "A1b2C3d4" * 6
+        event = {"type": "item.completed", "item": {"id": "call-1", "type": "command_execution",
+                 "command": "echo " + secret, "aggregated_output": "token=" + secret, "exit_code": 0}}
+        self._write("tt", ".log", "\n========== [run] 2026-08-12 10:00:00 | e ==========\n"
+                                  "> PROMPT:\ngo\n---------- output ----------\n" + json.dumps(event) + "\n")
+        self._write("tt", ".meta", "engine=codex\nstate=done\n")
+        out = gui.dialog_tool_payload("tt", "codex:call-1")
+        self.assertTrue(out["available"])
+        self.assertEqual(out["name"], "exec")
+        self.assertNotIn(secret, json.dumps(out))
+        self.assertIn("REDACTED", out["result"] + out["arg"])
+        self.assertTrue(gui.dialog_tool_payload("tt", "call-1")["available"])  # journal raw id suffix match
+        self._write("gone", ".meta", "engine=codex\nstate=done\n")
+        self.assertEqual(gui.dialog_tool_payload("gone", "call-1"),
+                         {"id": "call-1", "available": False, "error": "no longer available"})
+        for bad in (("tt", ""), ("tt", "x" * 129), ("../x", "call-1")):
+            with self.assertRaises(ValueError):
+                gui.dialog_tool_payload(*bad)
+        sent = {}
+
+        class FakeHandler:
+            path = "/api/dialog/tool?task=tt&id=codex:call-1"
+            client_address = ("127.0.0.1", 4242)
+            headers = {"Host": "127.0.0.1:8765"}
+            _reject_unauthorized = gui.H._reject_unauthorized
+
+            def _send(self, code, body, ctype="application/json"):
+                sent["code"], sent["body"] = code, body
+
+        gui.H.do_GET(FakeHandler())
+        self.assertEqual(sent["code"], 200)
+        self.assertTrue(json.loads(sent["body"])["available"])
 
     def test_old_task_without_journal_falls_back_to_raw_log(self):
         from neoxider_agents.lifecycle import TERSE

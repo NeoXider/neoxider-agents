@@ -301,13 +301,21 @@ function renderStorage(d) {
   updateStorageFreeGate();
 }
 async function loadStorage() {
+  // Report can take minutes on huge stores: show loading + disable actions while in
+  // flight (non-blocking for the rest of the UI), always restore in finally.
+  const body = $("#storage-body"), refreshBtn = $("#btn-storage-refresh"), freeBtn = $("#btn-storage-free");
+  if (body) body.innerHTML = `<span class="empty">${spin(t("storage.loading_report"))}</span>`;
+  if (refreshBtn) refreshBtn.disabled = true;
+  if (freeBtn) freeBtn.disabled = true;
   try {
     const d = await jget("/api/storage");
     renderStorage(d);
     return d;
   } catch (err) {
-    const body = $("#storage-body");
     if (body) body.innerHTML = `<span class="empty">${esc(apiErrorMessage(err))}</span>`;
+  } finally {
+    if (refreshBtn) refreshBtn.disabled = false;
+    updateStorageFreeGate();
   }
 }
 function storageCheckedKinds() {

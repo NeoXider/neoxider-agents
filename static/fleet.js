@@ -216,7 +216,7 @@ class FleetController {
     const caps = (task && task.capabilities) || {};
     const branch = typeof sendCapabilityBranch === "function" ? sendCapabilityBranch(caps)
       : caps.supports_steer ? "steer" : caps.supports_interrupt ? "interrupt" : "after";
-    sendButton.textContent = this.label("send_" + branch);
+    sendButton.textContent = this.label(branch === "after" ? "send_delivers_after" : "send_" + branch);
     sendButton.disabled = !task || !this.current || this.controlling || !task.controls?.send;
     this.el("fleet-message").disabled = !task || !this.current;
     const receipt = task && task.receipts;
@@ -248,7 +248,7 @@ class FleetController {
         row.appendChild(statuses);
         if (item.accepted && item.delivery_status === "pending") {
           const send = this.node("button", this.label("flush_message"), "mini");
-          send.title = this.label(task.controls?.flush ? "flush_message" : "send_after_turn") + " #" + item.sequence;
+          send.title = this.flushStatusText(null, task) + " #" + item.sequence;
           send.disabled = !this.current || this.controlling || !task.controls?.flush;
           send.addEventListener("click", () => this.control("flush", item.sequence));
           row.appendChild(send);
@@ -259,6 +259,14 @@ class FleetController {
     }
     this.el("fleet-receipts").replaceChildren(...receiptNodes);
     this.el("fleet-events").replaceChildren(...(task ? [this.stream(task.name).host] : []));
+  }
+  flushStatusText(result, task) {
+    const caps = (task && task.capabilities) || {};
+    const branch = typeof sendCapabilityBranch === "function" ? sendCapabilityBranch(caps)
+      : caps.supports_steer ? "steer" : caps.supports_interrupt ? "interrupt" : "after";
+    if (result && result.mode === "queue") return this.label("flush_after_turn");
+    if (result && result.mode === "interrupt") return this.label("send_interrupt");
+    return this.label(branch === "after" ? "send_delivers_after" : "send_" + branch);
   }
   async control(action, sequence) {
     const name = this.selected, task = this.tasks.get(name), epoch = this.epoch;
@@ -286,7 +294,9 @@ class FleetController {
       }
       if (this.selected === name && this.epoch === epoch) {
         this.el("fleet-control-status").textContent = action === "stop" ? this.label("stopped") :
-          submission ? messageSubmissionText(submission) : this.label(result.status === "resuming" ? "queue_resuming" : "launcher_pending");
+          submission ? messageSubmissionText(submission) :
+          action === "flush" ? this.flushStatusText(result, task) :
+          this.label(result.status === "resuming" ? "queue_resuming" : "launcher_pending");
         if (action === "send") this.el("fleet-message").value = "";
       }
       await this.refresh();

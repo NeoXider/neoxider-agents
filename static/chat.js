@@ -149,7 +149,44 @@ function clipped(text, id, limit) {
     more: `<button class="linkbtn" data-full-tool="${esc(id)}">${esc(t("chat.show_all").replace("{n}", text.length.toLocaleString()))}</button>`};
 }
 
+/* N16: journal (records-mode) tools store no input/output -- fetch on demand once per
+   tool id, cached in-session; errors are retryable on re-expand. Steps mode keeps inline. */
+const dlgToolIO = new Map(); // provider tool id -> {state: loading|ok|unavailable|error, data?, error?}
+function toolNeedsFetch(b) {
+  return !!(dlgRecordsMode && b && toolBlockId(b) && !b.result);
+}
+async function fetchToolIO(tid) {
+  dlgToolIO.set(tid, {state: "loading"});
+  try {
+    const d = await jget("/api/dialog/tool?task=" + encodeURIComponent(dlgTask || SEL) + "&id=" + encodeURIComponent(tid));
+    if (d && d.available === false) dlgToolIO.set(tid, {state: "unavailable", error: d.error || ""});
+    else if (d && (d.input || d.output || d.result || d.arg)) dlgToolIO.set(tid, {state: "ok", data: d});
+    else dlgToolIO.set(tid, {state: "unavailable", error: (d && d.error) || ""});
+  } catch (err) {
+    dlgToolIO.set(tid, {state: "error", error: apiErrorMessage(err)});
+  }
+}
+function ensureToolIO(b) {
+  if (!toolNeedsFetch(b)) return;
+  const tid = toolBlockId(b), cur = dlgToolIO.get(tid);
+  if (cur && cur.state !== "error") return; // loading/ok/unavailable: fetch once
+  fetchToolIO(tid).then(() => { if (dlgData) rebuildChat({passive: true}); });
+}
 function toolBody(b, id) {
+  if (toolNeedsFetch(b)) {
+    const entry = dlgToolIO.get(toolBlockId(b));
+    if (entry && entry.state === "ok") {
+      const d = entry.data;
+      b = {...b, arg: d.input ?? d.arg ?? b.arg ?? "", result: d.output ?? d.result ?? "",
+        truncated: b.truncated || !!d.truncated};
+    } else if (entry && entry.state === "unavailable") {
+      return `<div class="tio dim">${esc(t("chat.tool_unavailable"))}</div>`;
+    } else if (entry && entry.state === "error") {
+      return `<div class="tio dim">${esc(t("chat.tool_fetch_failed"))} ${esc(entry.error || "")}</div>`;
+    } else {
+      return `<div class="tio dim">${spin(t("chat.tool_loading"))}</div>`;
+    }
+  }
   const input = clipped(b.arg, id, TOOL_PREVIEW), output = clipped(b.result, id, TOOL_PREVIEW);
   let h = "";
   if (b.arg) h += `<div class="tio"><div class="tlabel">${esc(t("chat.tool_input"))}</div><pre>${esc(input.text)}</pre>${input.more}</div>`;
@@ -499,6 +536,7 @@ function toggleTool(box) {
   if (open) expandedTools.add(id);
   else expandedTools.delete(id);
   const b = dlgBlocks.get(id);
+  if (open && b) ensureToolIO(b); // N16: loading state first, body re-renders when fetched
   box.querySelector(".tool-b").innerHTML = open && b ? toolBody(b, id) : "";
 }
 function setAllTools(open) {
@@ -857,7 +895,7 @@ $("#chead").addEventListener("click", event => {
 
 function resetDialogState() {
   dlgData = null; dlgLastSeq = 0; dlgFirstSeq = 0; dlgRevisionHint = ""; lastHandoffPinHtml = null;
-  dlgRecords.clear(); dlgRecordsMode = false; dlgCapabilities = null;
+  dlgRecords.clear(); dlgRecordsMode = false; dlgCapabilities = null; dlgToolIO.clear();
   dlgStepCache = new Map(); dlgStickBottom = true; dlgActivityOpen = false;
 }
 

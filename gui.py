@@ -91,6 +91,7 @@ TASKS_PAGE_CAP = 1000
 DIALOG_RECORDS_DEFAULT = 200
 DIALOG_RECORDS_CAP = 1000
 STOP_TIMEOUT_SEC = 120  # generous bound: ~2x the owner's <=45s stop-recording window + slack
+STORAGE_REPORT_TIMEOUT_SEC = 300  # GET /api/storage report only (stats every baseline on huge stores); free stays 120
 _DRAIN_CAP_BYTES = 1024 * 1024  # bounded body drained before early POST rejections (B12)
 
 _DEFAULT_PROVIDERS = {
@@ -199,7 +200,7 @@ def safe_task_name(value):
 def safe_task_path(value, suffix, must_exist=False):
     """Resolve one task artifact under LOGDIR; never return a path outside that directory."""
     name = safe_task_name(value)
-    if name is None or suffix not in (".log", ".meta", ".answer", ".original.prompt", ".activity.jsonl", ".md", ".dialog.jsonl"):
+    if name is None or suffix not in (".log", ".meta", ".answer", ".original.prompt", ".activity.jsonl", ".md", ".dialog.jsonl", ".changes.json"):
         return None
     root = os.path.abspath(LOGDIR)
     path = os.path.abspath(os.path.join(root, name + suffix))
@@ -1356,31 +1357,72 @@ def pending_messages(name, cap=_PENDING_CAP):
                     "delivery_status": receipt.get("delivery_status")})
     return out
 
-def _dialog_journal_records(name):
-    """C1 journal records, passed through intact. None when no journal exists."""
-    path = safe_task_path(name, ".dialog.jsonl")
-    if path is None:
-        return None, (0, 0, 0)
-    stamp = _dialog_file_stamp(path)
-    if not stamp[1] and not os.path.isfile(path):
-        return None, stamp
+_JOURNAL_CACHE = OrderedDict()
+_JOURNAL_CACHE_LOCK = threading.Lock()
+_JOURNAL_CACHE_CAP = 128
+
+
+def _parse_journal_chunk(data):
+    """Complete lines in ``data`` -> (records, bytes_consumed). The unterminated
+    tail (after the last newline) is left unconsumed so a torn record is parsed
+    exactly once when its newline later arrives."""
+    last_nl = data.rfind(b"\n")
+    if last_nl < 0:
+        return [], 0
     records = []
-    try:
-        with open(path, encoding="utf-8", errors="replace") as handle:
-            lines = handle.read().splitlines()
-    except OSError:
-        return None, stamp
-    for line in lines:
+    for line in data[:last_nl + 1].decode("utf-8", "replace").splitlines():
         if not line.strip():
             continue
         try:
             record = json.loads(line)
         except ValueError:
-            continue  # torn tail line: not a complete record
+            continue  # corrupt complete line: never a record, never fatal
         if isinstance(record, dict) and type(record.get("seq")) is int:
             records.append(record)
-    records.sort(key=lambda r: r["seq"])
-    return records, stamp
+    return records, last_nl + 1
+
+
+def _dialog_journal_records(name):
+    """C1 journal records, passed through intact. None when no journal exists.
+    Tail-cached per task by (path, ino, size, mtime_ns): unchanged -> cached copy;
+    append-only growth -> only bytes from the last complete line are re-read."""
+    path = safe_task_path(name, ".dialog.jsonl")
+    if path is None:
+        return None, (0, 0, 0)
+    stamp = _dialog_file_stamp(path)
+    if not stamp[1] and not os.path.isfile(path):
+        with _JOURNAL_CACHE_LOCK:
+            _JOURNAL_CACHE.pop(path, None)
+        return None, stamp
+    mtime_ns, size, ino = stamp
+    with _JOURNAL_CACHE_LOCK:
+        entry = _JOURNAL_CACHE.get(path)
+        if entry is not None and entry["ino"] == ino and entry["size"] == size \
+                and entry["mtime_ns"] == mtime_ns:
+            _JOURNAL_CACHE.move_to_end(path)
+            return [dict(r) for r in entry["records"]], stamp
+        try:
+            with open(path, "rb") as handle:
+                if entry is not None and entry["ino"] == ino and size >= entry["offset"] \
+                        and size >= entry["size"]:
+                    handle.seek(entry["offset"])
+                    chunk = handle.read()
+                    fresh, consumed = _parse_journal_chunk(chunk)
+                    records = entry["records"] + fresh
+                    offset = entry["offset"] + consumed
+                else:
+                    data = handle.read()
+                    records, offset = _parse_journal_chunk(data)
+                    records.sort(key=lambda r: r["seq"])
+        except OSError:
+            _JOURNAL_CACHE.pop(path, None)
+            return None, stamp
+        _JOURNAL_CACHE[path] = {"ino": ino, "size": size, "mtime_ns": mtime_ns,
+                                "offset": offset, "records": records}
+        _JOURNAL_CACHE.move_to_end(path)
+        while len(_JOURNAL_CACHE) > _JOURNAL_CACHE_CAP:
+            _JOURNAL_CACHE.popitem(last=False)
+        return [dict(r) for r in records], stamp
 
 
 def _clean_user_texts(name, prompt, step_kind):
@@ -1469,6 +1511,27 @@ def dialog_records_payload(name, after=None, before=None, limit=None):
         records_all = _fallback_dialog_records(name, steps)
         stamp = tuple(_dialog_file_stamp(safe_task_path(name, suffix))
                       for suffix in (".log", ".answer", ".original.prompt"))
+    if records_all is not None:
+        first = records_all[0] if records_all else None
+        starts_at_launch = (first is not None and first.get("kind") == "user"
+                            and type(first.get("turn")) is int and first["turn"] == 0)
+        if not starts_at_launch:
+            # Pre-upgrade journal (N6): prepend raw-log fallback for earlier turns,
+            # deduped by turn, then renumber the merged list contiguously.
+            steps = dialog_payload(name, full=True)["steps"]
+            fallback = _fallback_dialog_records(name, steps)
+            if first is None:
+                pre = list(fallback)
+            else:
+                first_turn = first.get("turn") if type(first.get("turn")) is int else 0
+                pre = [r for r in fallback if type(r.get("turn")) is int and r["turn"] < first_turn]
+            if pre:
+                merged = [dict(r) for r in pre] + [dict(r) for r in records_all]
+                for index, record in enumerate(merged, 1):
+                    record["seq"] = index
+                records_all = merged
+                stamp = (stamp,) + tuple(_dialog_file_stamp(safe_task_path(name, suffix))
+                                          for suffix in (".log", ".answer", ".original.prompt"))
     last_seq = records_all[-1]["seq"] if records_all else 0
     shown = {r["sequence"] for r in records_all
              if r.get("kind") == "user" and type(r.get("sequence")) is int}
@@ -1497,6 +1560,53 @@ def dialog_records_payload(name, after=None, before=None, limit=None):
             "outcome": outcome, "paths": paths, "now": time.time(), "engine": engine,
             "model": model, "parent": parent, "activity": activity,
             "handoff_from": meta.get("handoff_from", ""), "handoff_to": meta.get("handoff_to", "")}
+
+
+def dialog_tool_payload(name, tool_id):
+    """One tool call's input/output from the raw log while it exists (N16, C1 on-demand).
+    Matching tiers: exact parsed-block id, fallback-record id (t<seq> synthesized only
+    for id-less log blocks), then block-id suffix after a known prefix (journal raw
+    provider ids vs legacy prefixed log ids). Blocks come from the mtime-cached
+    dialog parse and are already redacted; values are re-redacted and block-capped."""
+    name = safe_task_name(name)
+    if name is None or not isinstance(tool_id, str) or not tool_id or len(tool_id) > 128 or "\0" in tool_id:
+        raise ValueError("invalid task or tool id")
+    steps = dialog_payload(name, full=True)["steps"]
+    tool_blocks = [b for step in steps for b in (step.get("blocks") or []) if b.get("type") == "tool"]
+    fallback_tools = [r for r in _fallback_dialog_records(name, steps) if r.get("kind") == "tool"]
+    block = None
+    for candidate in tool_blocks:
+        if candidate.get("id") == tool_id:
+            block = candidate
+            break
+    if block is None:
+        for candidate, record in zip(tool_blocks, fallback_tools):
+            if record.get("id") == tool_id:
+                block = candidate
+                break
+    if block is None:
+        for candidate in tool_blocks:
+            bid = candidate.get("id") or ""
+            if ":" in bid and bid.rsplit(":", 1)[-1] == tool_id:
+                block = candidate
+                break
+    if block is None:
+        return {"id": tool_id, "available": False, "error": "no longer available"}
+    def capped(value):
+        text = _activity.redact(str(value or ""))[:_DIALOG_BLOCK_CAP]
+        return text, len(str(value or "")) > _DIALOG_BLOCK_CAP
+    arg, arg_trunc = capped(block.get("arg"))
+    result, result_trunc = capped(block.get("result"))
+    out = {"id": tool_id, "available": True, "name": block.get("name") or "tool",
+           "arg": arg, "input": arg, "output": result, "result": result,
+           "status": block.get("status") or ""}
+    if type(block.get("code")) is int:
+        out["exit"] = block["code"]
+    if block.get("duration"):
+        out["duration"] = block["duration"]
+    if arg_trunc or result_trunc:
+        out["truncated"] = True
+    return out
 
 
 def _hidden_windows_kwargs(new_process_group=False):
@@ -1641,9 +1751,16 @@ def _cli_tail(stdout, stderr, cap=500):
     return _activity.redact(combined[-cap:]) if combined else ""
 
 
-def _run_cli_json(args, timeout=STOP_TIMEOUT_SEC):
+_CLI_TIMEOUT_OVERRIDE = threading.local()
+
+
+def _run_cli_json(args, timeout=None):
     """Run the core CLI capturing JSON stdout. Returns (exit_code, parsed|None, redacted_tail);
-    timeout/unparseable/non-object JSON map to exit_code 502. Never a shell string."""
+    timeout/unparseable/non-object JSON map to exit_code 502. Never a shell string.
+    Timeout: explicit kwarg, else the thread-local override (storage report), else 120.
+    The override keeps one-argument _run_cli_json fakes/mocks working."""
+    if timeout is None:
+        timeout = getattr(_CLI_TIMEOUT_OVERRIDE, "value", None) or STOP_TIMEOUT_SEC
     try:
         result = subprocess.run([PYTHON, SK] + list(args), capture_output=True, text=True,
                                 encoding="utf-8", errors="replace", timeout=timeout, cwd=HERE,
@@ -1655,11 +1772,28 @@ def _run_cli_json(args, timeout=STOP_TIMEOUT_SEC):
     tail = _cli_tail(result.stdout, result.stderr)
     if result.returncode != 0:
         return result.returncode, None, tail
+    parsed = None
     try:
-        parsed = json.loads(result.stdout or "")
+        candidate = json.loads(result.stdout or "")
+        if isinstance(candidate, dict):
+            parsed = candidate
     except ValueError:
-        return 502, None, tail
-    if not isinstance(parsed, dict):
+        pass
+    if parsed is None:
+        # Tolerant scan (N4): some CLIs print a preamble block before the JSON
+        # (handoff --stop-source STOPPED block) — take the last parseable object line.
+        for line in reversed((result.stdout or "").splitlines()):
+            text = line.strip()
+            if not text.startswith("{"):
+                continue
+            try:
+                candidate = json.loads(text)
+            except ValueError:
+                continue
+            if isinstance(candidate, dict):
+                parsed = candidate
+                break
+    if parsed is None:
         return 502, None, tail
     return 0, parsed, tail
 
@@ -1742,7 +1876,11 @@ def storage_space(older_arg=None):
     """GET /api/storage: PERF `clean --space --json` report, returned as-is."""
     # WHY: a report only; `clean --space` deletes nothing without --free, and --dry-run says so twice.
     args = ["clean", "--space", "--json", "--dry-run", "--older-than", older_arg or "0d"]
-    code, parsed, tail = _run_cli_json(args)
+    _CLI_TIMEOUT_OVERRIDE.value = STORAGE_REPORT_TIMEOUT_SEC
+    try:
+        code, parsed, tail = _run_cli_json(args)
+    finally:
+        _CLI_TIMEOUT_OVERRIDE.value = None
     if code == 0:
         return 200, parsed
     return 502, {"error": tail or "storage report failed"}
@@ -1808,11 +1946,14 @@ def control_task(data, action):
             if type(sequence) is not int or not 1 <= sequence <= 2**53 - 1:
                 return 400, {"error": "sequence must be a positive inbox number"}
             args += ["--sequence", str(sequence)]
-        state, _ = task_state(task)
+        state, meta = task_state(task)
         try:
             if state not in LIVE_STATES:
                 spawn(args)
-                return 200, {"ok": True, "launcher_started": True, "status": "pending"}
+                return 200, {"ok": True, "launcher_started": True, "status": "pending", "mode": "settled"}
+            mode = "interrupt" if provider_capabilities(meta.get("engine", ""))["supports_interrupt"] else "queue"
+            if mode == "interrupt":
+                args.append("--interrupt")
             result = subprocess.run([PYTHON, SK] + args + ["--if-running"], capture_output=True, text=True, cwd=HERE,
                                     encoding="utf-8", errors="replace", timeout=10,
                                     **_hidden_windows_kwargs())
@@ -1821,7 +1962,7 @@ def control_task(data, action):
         if result.returncode:
             message = _activity.redact((result.stderr or result.stdout).strip())[:500]
             return 409, {"error": message or "could not flush the queue"}
-        return 200, {"ok": True, "status": "resuming"}
+        return 200, {"ok": True, "status": "resuming", "mode": mode}
     if action in ("send", "resume"):
         try:
             choice = continuation_options(data)
@@ -2035,6 +2176,24 @@ def _receipt_view_compute(store, name, reference=None):
         return dict(unknown, status="unavailable", error="Receipt journal corrupt, unsupported, oversized or unreadable; counts unknown.")
 
 
+def _fleet_changed_paths(name, meta):
+    """Changed-file paths for conflict hints: NAME.changes.json {"names":[...]} wins
+    (meta changed_names is no longer maintained); absent/corrupt -> meta fallback."""
+    fallback = [path[:512] for path in meta.get("changed_names", "").split(" | ") if path]
+    path = safe_task_path(name, ".changes.json")
+    if path is None or not os.path.isfile(path):
+        return fallback
+    try:
+        with open(path, encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError, UnicodeError):
+        return fallback
+    names = data.get("names") if isinstance(data, dict) else None
+    if not isinstance(names, list):
+        return fallback
+    return [item[:512] for item in names[:100] if isinstance(item, str) and item]
+
+
 def fleet_payload(parent=None, group=None, limit=100, engine=None):
     """Bounded, cached metadata only: never scan a workspace or launch a provider."""
     from neoxider_agents.ux_tracking import globs_overlap
@@ -2088,7 +2247,7 @@ def fleet_payload(parent=None, group=None, limit=100, engine=None):
     for cand in filtered[:limit]:
         name, meta, state = cand["name"], cand["meta"], cand["state"]
         par, directory, provider = cand["parent"], cand["dir"], cand["engine"]
-        paths = [path[:512] for path in meta.get("changed_names", "").split(" | ") if path]
+        paths = _fleet_changed_paths(name, meta)
         owns = [pattern.strip()[:128] for pattern in meta.get("owns", "").split(",") if pattern.strip()]
         try:
             cost = float(meta["cost_usd"])
@@ -3253,7 +3412,8 @@ class H(BaseHTTPRequestHandler):
                                "projects": load_projects(),
                                "cwd": to_git_bash_path(os.getcwd())}).encode("utf-8")
             etag = '"%s"' % hashlib.sha256(body).hexdigest()
-            if_none = (self.headers.get("If-None-Match") or "").strip().removeprefix("W/")
+            _inm = (self.headers.get("If-None-Match") or "").strip()
+            if_none = _inm[2:] if _inm.startswith("W/") else _inm
             if if_none == etag:
                 self.send_response(304)
                 self.send_header("ETag", etag)
@@ -3321,6 +3481,15 @@ class H(BaseHTTPRequestHandler):
             if name is None:
                 return
             self._send(200, json.dumps({"name": name, "log": read_log(name)}))
+        elif u.path == "/api/dialog/tool":
+            name = H._task_from_query(self, q)
+            if name is None:
+                return
+            tool_id = (q.get("id") or [""])[0]
+            try:
+                self._send(200, json.dumps(dialog_tool_payload(name, tool_id)))
+            except ValueError:
+                self._send(400, json.dumps({"error": "invalid task or tool id"}))
         elif u.path == "/api/dialog":
             name = H._task_from_query(self, q)
             if name is None:

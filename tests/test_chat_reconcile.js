@@ -274,7 +274,7 @@ assert.equal(run(`dlgData.steps.map(s => s.prompt).join("|")`), beforeSteps);
     run(`dlgCapabilities = null; CURRENT_TASKS.get("orch").capabilities = __caps; $("#r-queue").checked = false;
       updateComposer(CURRENT_TASKS.get("orch"));`);
     assert.equal(elements["#answer"].placeholder, "composer.ph_" + branch, "placeholder follows capability rule: " + branch);
-    assert.equal(elements["#btn-reply"].textContent, "composer.send_" + branch, "button label follows same rule: " + branch);
+    assert.equal(elements["#btn-reply"].textContent, "composer.send_" + (branch === "after" ? "delivers_after" : branch), "button label follows same rule: " + branch);
   }
   run(`CURRENT_TASKS.get("orch").capabilities = {supports_steer: true}; $("#r-queue").checked = true;
     updateComposer(CURRENT_TASKS.get("orch"));`);
@@ -294,6 +294,76 @@ assert.equal(run(`dlgData.steps.map(s => s.prompt).join("|")`), beforeSteps);
       assert.ok(dict["fleet.send_steer"].includes("Delivers into the running turn"));
     }
   }
+
+  // r10 N16: on-demand tool input/output (records mode): loading -> fetched once -> cached; unavailable; error retries
+  const tick = () => new Promise(r => setImmediate(r));
+  const toolFetches = {};
+  context.__toolImpl = async url => {
+    const id = new URLSearchParams(url.split("?")[1]).get("id");
+    toolFetches[id] = (toolFetches[id] || 0) + 1;
+    if (id === "callX") return {available: true, id, name: "exec", input: "ls -la", output: "file1"};
+    if (id === "callY") return {available: false, error: "no longer available"};
+    if (id === "callZ") {
+      if (toolFetches[id] === 1) throw new Error("network down");
+      return {available: true, id, input: "in2", output: "out2"};
+    }
+    return {available: false};
+  };
+  run(`jget = async url => url.startsWith("/api/dialog/tool") ? __toolImpl(url) : {};`);
+  const makeToolBox = tid => {
+    const body = {innerHTML: ""};
+    let open = false;
+    return {dataset: {tid}, _body: body,
+      classList: {contains: () => open, toggle: (c, v) => { open = v !== undefined ? v : !open; }},
+      querySelector: sel => sel.includes("tool-b") ? body : {setAttribute() {}}};
+  };
+  run(`dlgData = mergeDialogPayload({name: "orch", state: "running", revision: "t1", pending: [],
+    records: [{seq: 454, turn: 1, kind: "user", text: "do tools", sequence: 50},
+              {seq: 455, turn: 1, kind: "tool", id: "callX", name: "exec", arg: "ls", status: "ok"}]}, {}); rebuildChat({});`);
+  assert.equal(toolFetches.callX || 0, 0, "collapsed tool does not fetch");
+  context.__box1 = makeToolBox("orch:1:0");
+  run("toggleTool(__box1)");
+  assert.ok(context.__box1._body.innerHTML.includes("chat.tool_loading"), "expanding shows loading state");
+  await tick(); await tick();
+  assert.equal(toolFetches.callX, 1, "expand fetches tool IO once");
+  assert.ok(collectHtml(box).includes("ls -la") && collectHtml(box).includes("file1"), "fetched input/output rendered");
+  run("toggleTool(__box1); toggleTool(__box1)"); // close + reopen
+  assert.ok(context.__box1._body.innerHTML.includes("file1"), "cached IO renders immediately on re-expand");
+  assert.equal(toolFetches.callX, 1, "cache: no refetch on re-expand");
+  run(`dlgData = mergeDialogPayload({name: "orch", state: "running", revision: "t2", pending: [],
+    records: [{seq: 456, turn: 1, kind: "tool", id: "callY", name: "read", arg: "f", status: "ok"}]}, {}); rebuildChat({});`);
+  context.__box2 = makeToolBox("orch:1:1");
+  run("toggleTool(__box2)");
+  await tick(); await tick();
+  assert.ok(collectHtml(box).includes("chat.tool_unavailable"), "available:false renders unavailable message");
+  run("toggleTool(__box2); toggleTool(__box2)");
+  assert.equal(toolFetches.callY, 1, "unavailable also fetched once");
+  run(`dlgData = mergeDialogPayload({name: "orch", state: "running", revision: "t3", pending: [],
+    records: [{seq: 457, turn: 1, kind: "tool", id: "callZ", name: "exec", arg: "z", status: "ok"}]}, {}); rebuildChat({});`);
+  context.__box3 = makeToolBox("orch:1:2");
+  run("toggleTool(__box3)");
+  await tick(); await tick();
+  assert.ok(collectHtml(box).includes("chat.tool_fetch_failed"), "network failure shows error text in card");
+  run("toggleTool(__box3); toggleTool(__box3)");
+  await tick(); await tick();
+  assert.equal(toolFetches.callZ, 2, "error retries on re-expand");
+  assert.ok(collectHtml(box).includes("out2"), "retry success renders output");
+
+  // r10 N6: server-prepended fallback records + journal records renumbered contiguous render all, no boundary dedupe
+  run(`dlgRecords.clear(); dlgLastSeq = 0; dlgFirstSeq = 0; dlgData = null; dlgRecordsMode = false;`);
+  context.__merged6 = [
+    {seq: 1, turn: 0, kind: "user", text: "fallback hello", source: "run"},
+    {seq: 2, turn: 0, kind: "assistant", text: "fallback answer"},
+    {seq: 3, turn: 1, kind: "user", text: "second ask", sequence: 5},
+    {seq: 4, turn: 1, kind: "assistant", text: "second ans"},
+    {seq: 5, turn: 2, kind: "user", text: "journal ask", sequence: 9},
+    {seq: 6, turn: 2, kind: "assistant", text: "journal ans"},
+  ];
+  run(`dlgData = mergeDialogPayload({name: "orch", state: "running", revision: "n6", pending: [], last_seq: 6, records: __merged6}, {});`);
+  assert.equal(run("dlgData.steps.map(s => s.prompt).join('|')"), "fallback hello|second ask|journal ask", "fallback + journal turns all render in order");
+  const html6r = run("chatHtml(CURRENT_TASKS.get('orch'), dlgData)");
+  assert.ok(html6r.includes("fallback answer") && html6r.includes("second ans") && html6r.includes("journal ans"), "all answers rendered across the boundary");
+  assert.equal((html6r.match(/journal ask/g) || []).length, 1, "turn2 user record rendered exactly once");
 
   // B19 stable fleet consumer
   run(`localStorage.removeItem("agentgui_fleet_consumer");`);

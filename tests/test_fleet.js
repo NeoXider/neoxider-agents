@@ -201,6 +201,31 @@ async function run(name, test) { await test(); console.log("PASS: " + name); }
     await ctl.control("send");
     assert.equal(calls.length, 3);
   });
+  await run("N19: flush wording follows server mode then capability branch; conflict paths come from server fields", async () => {
+    let result = {ok: true, mode: "queue"};
+    const {ctl, fields} = setup({post: async () => result, get: async () => ({})});
+    ctl.refresh = async () => {};
+    const t = task("one", "running");
+    t.controls.flush = true;
+    t.capabilities = {supports_interrupt: true};
+    t.delta = {...t.delta, paths: ["src/shared.js"]};
+    t.conflicts = [{task: "other", paths: ["src/shared.js"], note: "same file"}];
+    ctl.tasks.set("one", t);
+    ctl.renderTasks();
+    assert.ok(fields["fleet-tasks"].textContent.includes("src/shared.js"), "conflict/delta paths render from server-supplied fields");
+    await ctl.control("flush");
+    assert.match(fields["fleet-control-status"].textContent, /fleet\.flush_after_turn/, "mode=queue says delivers after this turn");
+    result = {ok: true, mode: "interrupt"};
+    await ctl.control("flush");
+    assert.match(fields["fleet-control-status"].textContent, /fleet\.send_interrupt/, "mode=interrupt uses interrupt wording");
+    result = {ok: true};
+    t.capabilities = {};
+    await ctl.control("flush");
+    assert.match(fields["fleet-control-status"].textContent, /fleet\.send_delivers_after/, "no mode + no caps falls back to after-turn branch");
+    t.capabilities = {supports_steer: true};
+    await ctl.control("flush");
+    assert.match(fields["fleet-control-status"].textContent, /fleet\.send_steer/, "no mode + steer caps uses steer branch");
+  });
   await run("refresh removes deleted selection and failed refresh disables controls honestly", async () => {
     let fail = false;
     const {ctl, fields} = setup({get: async () => {
