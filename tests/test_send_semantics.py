@@ -307,41 +307,53 @@ class SendSemanticsTests(unittest.TestCase):
         self.assertEqual(lifecycle.effective(self.store, "legacy"), "stalled")
         self.assertEqual(self.store.read("legacy").get("state"), "running")
 
-    # M3 (helper): exactly one failed attempt earns the automatic retry; text is kept.
-    def test_auto_retry_paths_only_single_attempt_unknowns(self):
+    # M3 r3 (helper): only never-attempted (queued, attempts==0) messages earn the
+    # automatic retry. Attempted-but-unconfirmed (unknown/attempting) stay manual.
+    def test_auto_retry_paths_only_never_attempted(self):
         self.store.update("task", state="error", generation="gen1", engine="fixture", session="ses_saved",
                           dir=self.work.as_posix())
         with Lock(self.store.path("task", ".inbox")):
-            self.store.enqueue_locked("task", "ONE")
-            self.store.enqueue_locked("task", "TWO")
+            self.store.enqueue_locked("task", "FRESH")
+            self.store.enqueue_locked("task", "FAILED_ONCE")
+            self.store.enqueue_locked("task", "IN_FLIGHT")
             files = self.store.inbox("task")
-            self.store.begin_delivery_locked("task", files[:1], "gen1")
-            self.store.finish_delivery_locked("task", files[:1], "gen1", delivered=False, outcome="failed")
-            self.store.begin_delivery_locked("task", files[1:], "gen1")
-            self.store.finish_delivery_locked("task", files[1:], "gen1", delivered=False, outcome="failed")
-            self.store.begin_delivery_locked("task", files[1:], "gen1")
-            self.store.finish_delivery_locked("task", files[1:], "gen1", delivered=False, outcome="failed again")
+            self.store.begin_delivery_locked("task", files[1:2], "gen1")
+            self.store.finish_delivery_locked("task", files[1:2], "gen1", delivered=False, outcome="failed")
+            self.store.begin_delivery_locked("task", files[2:], "gen1")
             paths = lifecycle._auto_retry_paths(self.store, "task")
         self.assertEqual([int(path.stem) for path in paths], [1])
-        self.assertEqual(len(self.store.inbox("task")), 2)
+        self.assertEqual(len(self.store.inbox("task")), 3)
 
-    # M3 (drain): an unknown message with one failed attempt is retried at the next drain.
-    def test_failed_attempt_retried_once_at_next_drain(self):
+    # M3 r3 (drain): a never-attempted queued message is delivered at the next drain.
+    def test_never_attempted_message_retried_at_next_drain(self):
         job = self.start()
-        self.okay("send", "task", "--queue", "RETRYME")
+        self.okay("send", "task", "--queue", "FRESHME")
+        self.assertEqual(len(self.store.inbox("task")), 1)
+        self.release(1)
+        self.until(lambda: (self.work / "turn.2.prompt").exists())
+        self.assertIn("FRESHME", (self.work / "turn.2.prompt").read_text(encoding="utf-8"))
+        self.finish(job)
+        self.assertFalse(self.store.inbox("task"))
+
+    # M3 r3 (safety): an interrupted attempt (unknown delivery) is NOT auto-retried;
+    # it stays in the inbox for explicit send --flush / restart (at-most-once).
+    def test_interrupted_attempt_not_auto_retried(self):
+        job = self.start()
+        self.okay("send", "task", "--queue", "HELDME")
         files = self.store.inbox("task")
         self.assertEqual(len(files), 1)
         generation = self.store.read("task").get("generation")
         self.store.begin_delivery("task", files, generation)
-        self.store.finish_delivery("task", files, generation, delivered=False, outcome="turn failed (test)")
+        self.store.finish_delivery("task", files, generation, delivered=False, outcome="interrupted (test)")
         record = self.store.receipt("task", 1)
         self.assertEqual(record.get("delivery_status"), "unknown")
         self.assertEqual(record.get("attempts"), 1)
         self.release(1)
-        self.until(lambda: (self.work / "turn.2.prompt").exists())
-        self.assertIn("RETRYME", (self.work / "turn.2.prompt").read_text(encoding="utf-8"))
-        self.finish(job)
-        self.assertFalse(self.store.inbox("task"))
+        answer = self.finish(job)
+        self.assertTrue((self.work / "turn.2.prompt").exists() is False or
+                        "HELDME" not in (self.work / "turn.2.prompt").read_text(encoding="utf-8"), answer)
+        self.assertEqual(len(self.store.inbox("task")), 1)
+        self.assertEqual(self.store.receipt("task", 1)["delivery_status"], "unknown")
 
     # supports_steer: every descriptor declares it (default false); owned providers expose it.
     def test_supports_steer_descriptors(self):

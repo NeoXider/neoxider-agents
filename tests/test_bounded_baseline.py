@@ -474,14 +474,36 @@ class BoundedBaselineTests(unittest.TestCase):
         self.assertEqual(reporting.changed_files(self.store, 'task', self.work), ['a.txt'])
 
     def test_orphan_effective_never_snapshots_or_records_stop(self):
+        # B3 (root decision): the read path persists the cheap reconcile once
+        # (state=stopped, reason="launcher died") — no snapshot, no record_stop.
         meta = dict(state='running', core_version='2', pid='99999999', provider_pid='', dir=self.work.as_posix())
         self.store.update('task', **meta)
-        before = self.store.path('task', '.meta').read_bytes()
         with mock.patch.object(reporting, 'snapshot', side_effect=AssertionError('read path snapshot')), \
                 mock.patch.object(lifecycle, 'record_stop', side_effect=AssertionError('read path record_stop')):
             start = time.perf_counter()
             self.assertEqual(lifecycle.effective(self.store, 'task', meta), 'stopped')
             self.assertLess(time.perf_counter() - start, .05)
+        persisted = self.store.read('task')
+        self.assertEqual(persisted.get('state'), 'stopped')
+        self.assertEqual(persisted.get('reason'), 'launcher died')
+        reconciled = self.store.path('task', '.meta').read_bytes()
+        # Persisted once: a second observation (even with the stale meta dict) writes nothing.
+        self.assertEqual(lifecycle.effective(self.store, 'task', meta), 'stopped')
+        self.assertEqual(self.store.path('task', '.meta').read_bytes(), reconciled)
+
+    def test_orphan_effective_with_live_provider_persists_nothing(self):
+        # Provider still alive -> orphaned, never persisted as stopped.
+        from neoxider_agents.process import pid_stamp
+        sleeper = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])
+        self.addCleanup(lambda: sleeper.poll() is None and (sleeper.kill(), sleeper.wait(timeout=5)))
+        meta = dict(state='running', core_version='2', pid='99999999',
+                    provider_pid=str(sleeper.pid), provider_start=pid_stamp(sleeper.pid),
+                    dir=self.work.as_posix())
+        self.store.update('task', **meta)
+        before = self.store.path('task', '.meta').read_bytes()
+        with mock.patch.object(reporting, 'snapshot', side_effect=AssertionError('read path snapshot')), \
+                mock.patch.object(lifecycle, 'record_stop', side_effect=AssertionError('read path record_stop')):
+            self.assertEqual(lifecycle.effective(self.store, 'task', meta), 'orphaned')
         self.assertEqual(self.store.path('task', '.meta').read_bytes(), before)
 
     def test_five_orphan_list_status_under_one_second(self):

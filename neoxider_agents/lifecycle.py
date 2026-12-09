@@ -604,13 +604,15 @@ def _leads_to(store, name, parent, limit):
 
 
 def _auto_retry_paths(store, name):
-    """Inbox paths whose single failed attempt (M3) earns one automatic retry.
+    """Inbox paths eligible for the automatic retry at the next turn start (M3).
 
-    Only UNKNOWN receipts attempted exactly once qualify; messages attempted
-    more often stay manual (their text is kept in the inbox either way).
+    At-most-once contract: only messages that were NEVER attempted (queued,
+    no attempt row) qualify. A message whose attempt started but never
+    confirmed may already have been partly applied, so it stays manual
+    (explicit send --flush / restart) with its text kept in the inbox.
     Caller holds the `.inbox` lock.
     """
-    from .message_receipts import UNKNOWN, receipt_locked
+    from .message_receipts import receipt_locked
     paths = []
     for path in store.inbox(name):
         if not path.stem.isdigit():
@@ -619,7 +621,7 @@ def _auto_retry_paths(store, name):
             record = receipt_locked(store, name, int(path.stem))
         except (OSError, ValueError):
             continue
-        if record and record.get("delivery_status") == UNKNOWN and int(record.get("attempts") or 0) == 1:
+        if record and record.get("delivery_status") == "pending" and int(record.get("attempts") or 0) == 0:
             paths.append(path)
     return paths
 
