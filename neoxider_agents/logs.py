@@ -237,12 +237,12 @@ def peek(store, name, opts):
             for row in legacy:
                 print("%s %s" % (row[1], row[2]))
             if not legacy:
-                meta = store.read(name)
+                meta = store.meta_live(name, store.read(name)) if hasattr(store, "meta_live") else store.read(name)
                 print(compact(meta.get("last_activity") or meta.get("state", "no activity")))
             seen = 0
         if opts.get("_footer"):
             from activity import compact
-            meta = store.read(name)
+            meta = store.meta_live(name, store.read(name)) if hasattr(store, "meta_live") else store.read(name)
             footer = "task=%s state=%s queued=%s last=%s" % (
                 name, effective(store, name, meta), len(store.inbox(name)), compact(meta.get("last_activity", "")))
             if footer != opts.get("_last_footer"):
@@ -260,6 +260,6 @@ def watch(store, name, opts):
         return peek(store, name, flags)
     finally:
         from .lifecycle import effective
-        meta = store.read(name)
+        meta = store.meta_live(name, store.read(name)) if hasattr(store, "meta_live") else store.read(name)
         print("task=%s state=%s queued=%s last=%s" % (
             name, effective(store, name, meta), len(store.inbox(name)), meta.get("last_activity", "")))

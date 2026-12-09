@@ -27,6 +27,9 @@ def _maybe_auto_clean(store):
 
 
 def activity_text(store, name, meta):
+    # N2: last_activity heartbeat lives in NAME.live.json now.
+    if hasattr(store, "meta_live"):
+        meta = store.meta_live(name, meta)
     kind = meta.get("last_activity", "")
     if kind:
         return "last activity=" + kind[:160]
@@ -212,7 +215,7 @@ def wait(store, names, timeout=0, poll=5, strict=False, own=False):
     """
     if not names:
         entries = store.active_tasks() if hasattr(store, "active_tasks") else store.scan()
-        names = [name for name, meta, _ in entries if mine(meta) and effective(store, name, meta) in ("running", "idle")]
+        names = [name for name, meta, _ in entries if mine(meta) and effective(store, name, meta) in ("running", "idle", "queued")]
     for name in names:
         valid_name(name)
     if not names:
@@ -250,6 +253,7 @@ def _wait(store, names, timeout, poll, strict=False, own=False):
     settled = set()
     nudged = {}
     continued = {}
+    last_state = {}
     code = 0
     sleeper = Event()
     while len(settled) < len(names):
@@ -262,6 +266,7 @@ def _wait(store, names, timeout, poll, strict=False, own=False):
                 continue
             meta = store.read(name)
             state = effective(store, name, meta)
+            last_state[name] = state
             if name in continued and time.monotonic() - continued[name] < 45:
                 continue
             if state in ("done", "waiting") and name not in continued and os.environ.get("AGENT_LEFTOVER_CONTINUE", "1") != "0":
@@ -273,7 +278,8 @@ def _wait(store, names, timeout, poll, strict=False, own=False):
                                          "print one status line each time), then continue the task." % left)
                     print("[agent.sh] CONTINUED task=%s: its command is still running (%s)" % (name, left), file=sys.stderr)
                     continue
-            if state not in ("running", "idle"):
+            # N14: queued (admission) is live, not settled — it will run later.
+            if state not in ("running", "idle", "queued"):
                 if state == "stopped":
                     code = 130
                 settled.add(name)
@@ -281,7 +287,9 @@ def _wait(store, names, timeout, poll, strict=False, own=False):
                     ICONS.get(state, "•"), name, state, meta.get("exit", ""), meta.get("files", "")), file=sys.stderr)
         if len(settled) == len(names):
             break
-        stalled = _stalled(store, [name for name in names if name not in settled])
+        # Stall detection only applies to actually-running tasks, never queued.
+        stalled = _stalled(store, [name for name in names
+                                   if name not in settled and last_state.get(name) in ("running", "idle")])
         alert = []
         for name, silent, job in stalled:
             if job:
@@ -665,6 +673,20 @@ def _leftover_entries(store):
     return per_task, orphans
 
 
+_LEFTOVER_MIN_AGE_SEC = 600
+
+
+def _young_leftover(path):
+    """N17: a leftover younger than ~10 minutes may be in flight (a tmp
+    publish, an owner lock of a task being resumed, an unread fan prompt);
+    never delete it. Unstattable paths count as young (never delete blind).
+    Space reports still size young leftovers; only freeing skips them."""
+    try:
+        return time.time() - path.stat().st_mtime < _LEFTOVER_MIN_AGE_SEC
+    except OSError:
+        return True
+
+
 def _path_size(path):
     try:
         if path.is_dir() and not path.is_symlink():
@@ -784,11 +806,76 @@ def _task_kind_paths(store, name, leftover_paths):
     }
 
 
+_SPACE_CACHE_NAME = ".space-cache.json"
+_SPACE_CACHE_SEC = 300
+
+
+def _space_cache_path(store):
+    return Path(store.root) / _SPACE_CACHE_NAME
+
+
+def _read_space_cache(store, days):
+    """Cached --space report payload (storage-speed note): a store-root file
+    cache (payload + older_than_days + ts) so report-only calls — including
+    GUI subprocess invocations — consult it instead of rescanning the store."""
+    try:
+        data = json.loads(_space_cache_path(store).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    try:
+        if float(data.get("older_than_days", -1)) != float(days):
+            return None
+        stamp = float(data.get("ts"))
+    except (TypeError, ValueError):
+        return None
+    if time.time() - stamp >= _SPACE_CACHE_SEC:
+        return None
+    payload = data.get("payload")
+    if not isinstance(payload, dict) or not {"kinds", "tasks", "total_bytes", "dry_run", "freed"} <= set(payload):
+        return None
+    return payload
+
+
+def _write_space_cache(store, payload, days):
+    try:
+        _space_cache_path(store).write_text(
+            json.dumps({"ts": time.time(), "older_than_days": days, "payload": payload}, ensure_ascii=False),
+            encoding="utf-8")
+    except OSError:
+        pass
+
+
+def _invalidate_space_cache(store):
+    try:
+        _space_cache_path(store).unlink()
+    except OSError:
+        pass
+
+
+def _emit_space(payload, opts):
+    if opts.get("--json"):
+        print(json.dumps(payload, ensure_ascii=False))
+        return
+    for kind in _SPACE_KINDS:
+        print("[agent.sh] space %s: %s file(s), %s byte(s)" % (kind, payload["kinds"][kind]["files"], payload["kinds"][kind]["bytes"]))
+    print("[agent.sh] space: %s task(s), %s byte(s), older than %s day(s)%s" %
+          (len(payload["tasks"]), payload["total_bytes"], payload["older_than_days"], " (dry run)" if payload["dry_run"] else ""))
+    if not payload["dry_run"]:
+        print("[agent.sh] space freed: %s byte(s)" % sum(kind["bytes"] for kind in payload["freed"].values()))
+
+
 def _clean_space(store, opts):
     # WHY: `--space` is a report; freeing files needs an explicit `--free` (the GUI storage panel
     # loads the report on every open, and a report must never delete anything).
     dry = not opts.get("--free") or bool(opts.get("-n") or opts.get("--dry-run"))
     days = _parse_older_than(opts)
+    if dry:
+        cached = _read_space_cache(store, days)
+        if cached is not None:
+            _emit_space(cached, opts)
+            return 0
     cutoff = time.time() - days * 86400
     chosen_raw = opts.get("--kinds") or opts.get("kinds") or "baselines,raw_logs,activity,leftovers"
     chosen = {item.strip() for item in (chosen_raw if isinstance(chosen_raw, (list, tuple))
@@ -831,6 +918,7 @@ def _clean_space(store, opts):
     freed = {kind: {"files": 0, "bytes": 0} for kind in _SPACE_KINDS}
     failures = []
     if not dry:
+        _invalidate_space_cache(store)  # --free is the only cache writer's undo
         delegated_done = False
         for name in eligible:
             for kind, paths in per_task_paths[name].items():
@@ -843,6 +931,8 @@ def _clean_space(store, opts):
                         freed["baselines"] = freed_baselines if freed_baselines else dict(delegated_baselines)
                         continue
                 for path in paths:
+                    if kind == "leftovers" and _young_leftover(path):
+                        continue  # N17: reported, but never freed while young
                     try:
                         size = _path_size(path)
                         path.stat()
@@ -855,6 +945,8 @@ def _clean_space(store, opts):
                         failures.append((path, error))
         if "leftovers" in chosen:
             for path in orphan_paths:
+                if _young_leftover(path):
+                    continue
                 try:
                     size = _path_size(path)
                     _remove_path(path)
@@ -868,15 +960,9 @@ def _clean_space(store, opts):
                "total_bytes": sum(kind["bytes"] for kind in kinds.values()),
                "older_than_days": int(days) if float(days).is_integer() else days,
                "dry_run": dry, "freed": freed}
-    if opts.get("--json"):
-        print(json.dumps(payload, ensure_ascii=False))
-    else:
-        for kind in _SPACE_KINDS:
-            print("[agent.sh] space %s: %s file(s), %s byte(s)" % (kind, kinds[kind]["files"], kinds[kind]["bytes"]))
-        print("[agent.sh] space: %s task(s), %s byte(s), older than %s day(s)%s" %
-              (len(eligible), payload["total_bytes"], payload["older_than_days"], " (dry run)" if dry else ""))
-        if not dry:
-            print("[agent.sh] space freed: %s byte(s)" % sum(kind["bytes"] for kind in freed.values()))
+    if dry:
+        _write_space_cache(store, payload, days)
+    _emit_space(payload, opts)
     for path, error in failures:
         print("[neoxider] could not remove %s: %s; retry clean" % (path, error), file=sys.stderr)
     return 1 if failures else 0
@@ -893,15 +979,17 @@ def clean(store, opts):
     blocked, handled = set(), set()
     for name, meta, _ in store.scan():
         state = effective(store, name, meta)
-        if state in ("running", "idle", "orphaned") or (state == "waiting" and not opts.get("--all")):
+        # N14: queued (admission) is live — plain clean must never touch it.
+        if state in ("running", "idle", "orphaned", "queued") or (state == "waiting" and not opts.get("--all")):
             blocked.add(name)
             continue
         if store.inbox(name) and not (opts.get("--all") or opts.get("--purge")):
             blocked.add(name)
             continue
         paths = [store.path(name, ".md"), store.path(name, ".launcher.log")]
-        # B16: swept leftovers of this (settled, deliverable-clean) task.
-        paths += leftover_by_task.get(name, [])
+        # B16: swept leftovers of this (settled, deliverable-clean) task,
+        # skipping in-flight (<10min) ones (N17).
+        paths += [path for path in leftover_by_task.get(name, []) if not _young_leftover(path)]
         from .logs import prune_task
         before = len(failures)
         if prune_task(store, name, meta, force=True, dry=dry, errors=failures):
@@ -960,6 +1048,8 @@ def clean(store, opts):
     # never anything belonging to a live/blocked task (prefix guard).
     for _prefix, path in orphans:
         if any(path.name.startswith(blocked_name + ".") for blocked_name in blocked):
+            continue
+        if _young_leftover(path):
             continue
         try:
             path.stat()

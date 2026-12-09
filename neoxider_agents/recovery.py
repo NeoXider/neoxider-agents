@@ -658,7 +658,11 @@ def _inspect(recovery, task_root, task, profile_root):
         except (OSError, RecoveryError) as exc:
             partial.append(str(exc))
     delta = []
-    if isinstance(initial, dict):
+    if baseline.get("source") == "git-tree" or baseline.get("git_tree"):
+        # Opt-in git-tree baselines store no per-file manifest/preimages:
+        # recovery cannot fabricate a text patch for them (plain notice).
+        blockers.append("git_tree_baseline_no_text_patch")
+    elif isinstance(initial, dict):
         for name in sorted(set(initial) | set(current)):
             if Path(name).is_absolute() or ".." in Path(name).parts or "\\" in name or ":" in name:
                 blockers.append("unsafe_baseline_reference")

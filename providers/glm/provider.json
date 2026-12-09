@@ -18,5 +18,5 @@
     "glm-4.7-flash": "GLM-4.7 Flash (free)"
   },
   "supports_resume": true,
-  "supports_steer": true
+  "supports_steer": false
 }

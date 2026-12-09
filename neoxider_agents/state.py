@@ -150,7 +150,9 @@ class Lock:
                 except OSError:
                     pass
             holders = self._holders()
-            if holders and all(not alive for _, alive in holders) and self._reclaim():
+            # B14: the empty-holder case must reach _reclaim too (age-gated
+            # there); previously `holders and ...` short-circuited it away.
+            if (not holders or all(not alive for _, alive in holders)) and self._reclaim():
                 continue
             if deadline and time.monotonic() >= deadline:
                 detail = ", ".join("held by pid %s (%s)" % (pid, "alive" if alive else "dead") for pid, alive in holders)
@@ -441,17 +443,24 @@ class Store:
         """Yield (name, meta, mtime) for active-index entries whose meta verifies live.
 
         Reads only the small active/ index, never a full store scan — except
-        the one-time legacy populate when the index does not exist yet.
+        the one-time legacy populate, keyed on the active/.populated marker
+        written AFTER the populate scan completes (N7: merely creating
+        active/ via a Store.read must not suppress the populate).
         Stale entries (meta gone or terminal) are pruned lazily.
         """
         index = self._active_dir()
-        if not index.is_dir():
+        marker = index / ".populated"
+        if not marker.is_file():
             try:
                 index.mkdir(parents=True, exist_ok=True)
             except OSError:
                 return []
             for name, meta, _ in self.scan():
                 self._sync_active(name, meta)
+            try:
+                marker.write_text("%s\n" % time.time(), encoding="ascii")
+            except OSError:
+                pass
         result = []
         try:
             entries = list(index.iterdir())
@@ -485,6 +494,19 @@ class Store:
         except (OSError, ValueError):
             return {}
         return data if isinstance(data, dict) else {}
+
+    def meta_live(self, name, meta=None):
+        """Meta overlaid with the heartbeat sidecar (N2): live wins for
+        heartbeat keys (activity_epoch, last_activity, partial_result, ...),
+        which are now written only to NAME.live.json, not refreshed in meta.
+        `meta` may be passed to avoid re-reading the meta file."""
+        data = dict(meta) if meta is not None else self.read(name)
+        if not data:
+            return data
+        overlay = self.live(name)
+        if overlay:
+            data.update(overlay)
+        return data
 
     def maybe_auto_clean(self, force=False):
         """Throttled (1h marker) removal of bulky files of old settled tasks.

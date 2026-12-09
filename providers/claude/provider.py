@@ -59,7 +59,13 @@ class Provider(BaseProvider):
     def command(self, model, effort, cwd, session="", chat_only=False, steer=False):
         chat_only = chat_only or os.environ.get("AGENT_CHAT_ONLY") == "1"
         args = executable(self.engine) + ["-p", "--model", model]
-        if steer and self.supports_steer and os.environ.get("AGENT_NO_STEER") != "1":
+        # Steering is opt-in (root decision): AGENT_STEER=1 required,
+        # AGENT_NO_STEER=1 wins, and never without stream-json output
+        # (AGENT_STREAM_TEXT=0) — input-format stream-json alone never
+        # produces the result events the runtime waits for.
+        if (steer and self.supports_steer and os.environ.get("AGENT_STEER") == "1"
+                and os.environ.get("AGENT_NO_STEER") != "1"
+                and os.environ.get("AGENT_STREAM_TEXT") != "0"):
             args += ["--input-format", "stream-json"]
         if effort:
             args += ["--effort", effort]

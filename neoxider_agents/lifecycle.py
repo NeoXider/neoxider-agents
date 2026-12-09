@@ -103,6 +103,10 @@ def effective(store, name, meta=None, reconcile=True):
             _reconcile_dead(store, name)
             return "stopped"
         return "stalled"
+    # N2: heartbeat activity_epoch lives in NAME.live.json now; meta's copy
+    # is written only at turn start, so overlay the sidecar before judging idle.
+    if hasattr(store, "meta_live"):
+        data = store.meta_live(name, data)
     try:
         idle = time.time() - float(data.get("activity_epoch") or store.path(name, ".log").stat().st_mtime)
     except OSError:
@@ -426,6 +430,7 @@ def send(store, ref, text, opts):
             return 0
         # Unconsumed within ~2s: fall back to interrupt (or queue when the
         # engine cannot interrupt); the inbox line stays for turn-end drain.
+        _remove_steer_line(store, name, steer_sequence)
         if not provider.supports_interrupt:
             print("queued (#%s) task=%s delivers when the current turn ends" % (steer_sequence, name))
             return 0
@@ -513,7 +518,8 @@ def run(store, name, prompt, opts, fresh=False):
                          winpid=os.getpid() if os.name == "nt" else "", control_event="", control_signal="")
         if not fresh:
             atomic_write(store.path(name, ".log"), "")
-            for suffix in (".activity.jsonl", ".history.jsonl", ".answer"):
+            for suffix in (".activity.jsonl", ".history.jsonl", ".answer",
+                           ".steer.jsonl", ".dialog.jsonl", ".live.json"):
                 try:
                     store.path(name, suffix).unlink()
                 except FileNotFoundError:
@@ -685,6 +691,39 @@ def _append_steer(store, name, text, sequence):
         out.write(json.dumps({"text": text, "sequence": sequence}, ensure_ascii=False) + "\n")
         out.flush()
         os.fsync(out.fileno())
+
+
+def _remove_steer_line(store, name, sequence):
+    """Drop one sequence's pending steer line (sender fallback to interrupt/queue).
+
+    Under the inbox lock (the owner renames the queue under the same lock,
+    so this cannot race a drain): rewrite the file without that sequence's
+    line, or remove the file when nothing remains. Torn/invalid lines are
+    kept verbatim.
+    """
+    path = store.path(name, ".steer.jsonl")
+    with Lock(store.path(name, ".inbox")):
+        try:
+            lines = path.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            return
+        kept = []
+        for line in lines:
+            try:
+                if json.loads(line).get("sequence") == sequence:
+                    continue
+            except (ValueError, AttributeError):
+                pass
+            kept.append(line)
+        try:
+            if kept:
+                temporary = path.with_name(path.name + ".tmp.%s" % os.getpid())
+                temporary.write_text("".join(line + "\n" for line in kept), encoding="utf-8", newline="\n")
+                os.replace(str(temporary), str(path))
+            else:
+                path.unlink()
+        except OSError:
+            pass
 
 
 def _steer_consumed(store, name, sequence):

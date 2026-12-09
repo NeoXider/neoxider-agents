@@ -367,7 +367,10 @@ class RecoveryTests(unittest.TestCase):
         report = self.inspect()
         self.assertNotIn('snapshot_partial', report['blockers'])
         self.assertNotIn('baseline_partial', report['blockers'])
-        self.assertEqual(report['blockers'], [])
+        # Round 4: the opt-in git-tree baseline has no text-preimage readers;
+        # recovery says so plainly instead of listing every file as changed.
+        self.assertEqual(report['blockers'], ['git_tree_baseline_no_text_patch'])
+        self.assertFalse(report['snapshot']['partial'])
 
     def test_task_traversal_symlinks_and_corrupt_history_not_erased(self):
         for name in ('../task', 'task/other', 'NUL', 'task.'):

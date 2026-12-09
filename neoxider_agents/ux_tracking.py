@@ -320,7 +320,9 @@ def dashboard_data(store, names=None, fast=False):
             baseline = read_baseline(store, name)
             partial = bool(baseline.get("partial"))
             warning = partial_warning(baseline, current) or meta.get("baseline_warning", "")
-        activity_epoch = _epoch(meta, "last_activity_epoch") or _epoch(meta, "activity_epoch")
+        # N2: heartbeat fields live in NAME.live.json; overlay for active tasks.
+        merged = store.meta_live(name, meta) if state in ACTIVE and hasattr(store, "meta_live") else meta
+        activity_epoch = _epoch(merged, "last_activity_epoch") or _epoch(merged, "activity_epoch")
         if not activity_epoch:
             try:
                 activity_epoch = store.path(name, ".log").stat().st_mtime
@@ -335,7 +337,7 @@ def dashboard_data(store, names=None, fast=False):
         rows.append(dict(name=name, state=state, engine=meta.get("engine", ""), model=meta.get("model", ""),
                          cause="" if state in ACTIVE else failure_cause(store, name, meta, state),
                          age_sec=max(0, round(now - _start(meta, stamp), 1)),
-                         last_activity=_redact(meta.get("last_activity", ""))[:160],
+                         last_activity=_redact(merged.get("last_activity", ""))[:160],
                          activity_age_sec=max(0, round(now - activity_epoch, 1)),
                          files_changed=files_changed,
                          baseline_partial=partial, baseline_warning=warning,

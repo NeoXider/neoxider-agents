@@ -6,6 +6,7 @@ import signal
 import subprocess
 import threading
 import time
+import uuid
 from collections import deque
 from .state import Lock, atomic_write, MARK
 from .reporting import now
@@ -255,6 +256,7 @@ class Turn:
         self._dialog_lock = threading.Lock()
         self._steer_done_at = None
         self._steer_offset = 0
+        self._steer_pending = []  # (text, sequence) written to pipe, journaled only at next successful result
         self.parent_pid = int(os.environ.get("AGENT_LAUNCHER_PID") or os.getppid())
         if os.name == "nt" and not os.environ.get("AGENT_LAUNCHER_PID"):
             from .windows import processes
@@ -294,8 +296,12 @@ class Turn:
 
     # -- steering (stream-json stdin kept open) --------------------------
     def _steer_wanted(self, provider):
-        """Steering is opt-out: AGENT_NO_STEER=1 or provider flag off = one-shot."""
-        if os.environ.get("AGENT_NO_STEER") == "1":
+        """Steering is opt-in (root decision): AGENT_STEER=1 required and
+        AGENT_NO_STEER=1 overrides off; never without stream-json output
+        (AGENT_STREAM_TEXT=0), never for engines without the capability."""
+        if os.environ.get("AGENT_STEER") != "1" or os.environ.get("AGENT_NO_STEER") == "1":
+            return False
+        if os.environ.get("AGENT_STREAM_TEXT") == "0":
             return False
         if getattr(provider, "supports_steer", True) is False:
             return False
@@ -312,8 +318,11 @@ class Turn:
     def steer(self, text, sequence=None):
         """Deliver a follow-up into the live turn WITHOUT killing it.
 
-        Writes one stream-json user line to the provider's still-open stdin
-        and journals a `user` dialog record (source="send", same turn).
+        Writes one stream-json user line to the provider's still-open stdin.
+        Delivery is finalized (dialog `user` record, source="send") only at
+        the next successful `result` event — a pipe write alone proves
+        nothing, and a failed/killed turn releases the message as unknown
+        (no journal record, receipt stays pending for CORE fallback).
         Returns False when no steer channel is open (stdin closed, process
         gone, or steering disabled) so the caller can fall back to
         interrupt/queue.
@@ -330,14 +339,32 @@ class Turn:
                 self._stdin_open = False
                 return False
             self._steer_done_at = None
+            self._steer_pending.append((str(text), sequence))
         with self._dialog_lock:
             try:
-                journal = self._ensure_dialog()
-                journal.flush()  # the steered user line breaks the previous text block
-                journal.user(text, source="send", sequence=sequence)
+                # Break the previous assistant block at the steer boundary
+                # (text only — the user record itself waits for result).
+                self._ensure_dialog().flush()
             except Exception:
                 pass
         return True
+
+    def _finalize_steered(self):
+        """Next successful result: journal pending steered user records (same turn)."""
+        if not self._steer_pending:
+            return
+        pending, self._steer_pending = self._steer_pending, []
+        with self._dialog_lock:
+            try:
+                journal = self._ensure_dialog()
+                for text, sequence in pending:
+                    journal.user(text, source="send", sequence=sequence)
+            except Exception:
+                pass
+
+    def _release_steered(self):
+        """Failed turn: drop pending steer deliveries unjournaled (unknown outcome)."""
+        self._steer_pending = []
 
     def finish_steer(self):
         """Close the provider stdin (EOF): the provider exits after its turn."""
@@ -353,48 +380,71 @@ class Turn:
     # Back-compat/public alias used by tests and future CORE wiring.
     close_stdin = finish_steer
 
-    def _drain_steer_queue(self):
-        """Consume complete NAME.steer.jsonl lines: {"text": str, "sequence": int|null}.
+    def _steer_already_delivered(self, sequence):
+        if sequence is None:
+            return False
+        try:
+            receipt = self.store.receipt(self.name, sequence)
+        except Exception:
+            return False
+        return bool(receipt and receipt.get("delivery_status") == "delivered")
 
-        CORE/send (another process) appends one JSON object per line; the
-        owner loop drains them here. A line is consumed only when steer()
-        succeeds; a torn trailing line stays for the next poll, an invalid
-        complete line is skipped so it cannot head-of-line block the queue.
+    def _drain_steer_queue(self):
+        """Drain NAME.steer.jsonl by atomically renaming it under the inbox lock.
+
+        The renamed file is read fully, then deleted — the queue therefore
+        can never replay in a later turn (each Turn used to restart at
+        offset 0). Lines whose sequence already has a delivered receipt are
+        skipped. A line that cannot be steered (stdin closed mid-drain) is
+        dropped here: the durable inbox receipt remains CORE's fallback
+        delivery path, and the sender removes its queue line when it falls
+        back to interrupt. A torn trailing segment (writer mid-append
+        without the lock) is restored to the fresh queue file.
         """
         path = self.store.path(self.name, ".steer.jsonl")
+        staged = path.with_name(path.name + ".drain." + uuid.uuid4().hex)
         try:
-            size = path.stat().st_size
+            with Lock(self.store.path(self.name, ".inbox")):
+                try:
+                    os.replace(str(path), str(staged))
+                except FileNotFoundError:
+                    return 0
         except OSError:
             return 0
-        if size < self._steer_offset:
-            self._steer_offset = 0
-        if size == self._steer_offset:
-            return 0
-        try:
-            with path.open("rb") as stream:
-                stream.seek(self._steer_offset)
-                data = stream.read()
-        except OSError:
-            return 0
-        complete = data.split(b"\n")[:-1]  # last piece is partial (or b"" at EOF)
         consumed = 0
-        advance = 0
-        for raw in complete:
-            advance += len(raw) + 1
-            if not raw.strip():
-                continue
+        try:
             try:
-                request = json.loads(raw.decode("utf-8"))
-                text = request["text"]
-                if not isinstance(text, str):
-                    raise ValueError("steer text must be a string")
-            except (ValueError, KeyError, TypeError, UnicodeError):
-                continue  # skip invalid complete line (documented above)
-            if not self.steer(text, sequence=request.get("sequence")):
-                advance -= len(raw) + 1
-                break
-            consumed += 1
-        self._steer_offset += advance
+                data = staged.read_bytes()
+            except OSError:
+                return 0
+            complete = data.split(b"\n")[:-1]
+            partial = data.split(b"\n")[-1] if data and not data.endswith(b"\n") else b""
+            for raw in complete:
+                if not raw.strip():
+                    continue
+                try:
+                    request = json.loads(raw.decode("utf-8"))
+                    text = request["text"]
+                    if not isinstance(text, str):
+                        raise ValueError("steer text must be a string")
+                except (ValueError, KeyError, TypeError, UnicodeError):
+                    continue  # skip invalid complete line
+                sequence = request.get("sequence")
+                if self._steer_already_delivered(sequence):
+                    continue
+                if self.steer(text, sequence=sequence):
+                    consumed += 1
+            if partial.strip():
+                try:
+                    with path.open("ab") as out:
+                        out.write(partial + b"\n")
+                except OSError:
+                    pass
+        finally:
+            try:
+                staged.unlink()
+            except OSError:
+                pass
         return consumed
 
     def _write_live(self, output_filter=None, activity=None, force=False):
@@ -465,6 +515,12 @@ class Turn:
         fragments = output_filter.feed(line, event if parsed else None)
         if parsed and isinstance(event, dict) and event.get("type") == "result":
             self._steer_done_at = time.monotonic()
+            if event.get("is_error") or event.get("status") == "error":
+                self._release_steered()
+            else:
+                self._finalize_steered()
+        elif parsed and isinstance(event, dict) and event.get("type") == "turn.failed":
+            self._release_steered()
         # Codex's parser owns the retry/terminal distinction. In particular, a
         # Reconnecting 5/5 notice still announces an attempt, not its outcome.
         # Only error-shaped lines pay for failure classification.
@@ -572,13 +628,18 @@ class Turn:
                     owner_pid=meta.get("pid"), owner_start=meta.get("pid_start"),
                     provider_pid=self.tree.pid, provider_start=self.tree.stamp)))
             if steer_mode:
-                try:
-                    with self._stdin_lock:
-                        self._write_user_line(self.prompt)
-                        self._steer_done_at = None
-                except (OSError, ValueError):
-                    self._steer_enabled = False
-                    self._stdin_open = False
+                # A large prompt can block on a full pipe while the provider
+                # starts; never let that stall the control loop.
+                def _initial_write():
+                    try:
+                        with self._stdin_lock:
+                            self._write_user_line(self.prompt)
+                            self._steer_done_at = None
+                    except (OSError, ValueError):
+                        self._steer_enabled = False
+                        self._stdin_open = False
+
+                threading.Thread(target=_initial_write, daemon=True, name="steer-initial").start()
             heartbeat = ToolHeartbeat(self.provider.engine, self.tree.pid)
             from .logs import TailWriter, enabled, record_digest
             with TailWriter(self.store.path(self.name, ".log"), enabled(self.store.read(self.name).get("keep_logs", "0"))) as log:
@@ -586,6 +647,7 @@ class Turn:
                 pump.start()
                 interval = 0.1
                 own_meta = meta
+                last_log_flush = time.monotonic()
                 next_meta_check = time.monotonic() + 2
                 timeout = number_env("AGENT_TIMEOUT_SEC", 0)
                 if self.provider.engine == "opencode":
@@ -608,6 +670,11 @@ class Turn:
                             # Turn output finished and no steered line arrived
                             # within the grace window: EOF so the provider exits.
                             self.finish_steer()
+                    if now - last_log_flush >= 1.0:
+                        # Flush the buffered tail even after a burst+silence,
+                        # so log readers never wait for the next write.
+                        log.flush()
+                        last_log_flush = now
                     elapsed = now - started
                     activity = heartbeat.poll()
                     if activity:
@@ -664,6 +731,7 @@ class Turn:
             unstage_files(staged)
             try:
                 self.finish_steer()
+                self._release_steered()
             except Exception:
                 pass
             if self.dialog is not None and os.environ.get("AGENT_DIALOG_TURN_END", "1") != "0":

@@ -105,6 +105,8 @@ class DialogJournal:
         self._pending_key = None
         self._thinking_chars = 0
         self._saw_text_delta = False
+        self._user_sequences = set()
+        self._last_user = None  # (turn, text) of the newest user record
         self._load()
 
     # -- persistence ---------------------------------------------------
@@ -115,6 +117,7 @@ class DialogJournal:
             return
         last_turn_end = None
         last_turn = 0
+        last_kind = None
         for line in lines:
             try:
                 record = json.loads(line)
@@ -126,15 +129,26 @@ class DialogJournal:
                 self._seq = max(self._seq, record["seq"])
             if isinstance(record.get("turn"), int):
                 last_turn = record["turn"]
+            last_kind = record.get("kind")
             if record.get("kind") == "turn_end":
                 last_turn_end = record.get("turn")
             elif record.get("kind") == "user":
                 self._has_user = True
+                if isinstance(record.get("sequence"), int):
+                    self._user_sequences.add(record["sequence"])
+                self._last_user = (record.get("turn"), record.get("text"))
             elif record.get("kind") == "tool" and record.get("id"):
                 self._tool_ids.add(record["id"])
                 if record.get("name"):
                     self._tool_names[record["id"]] = record["name"]
-        self._turn = (last_turn_end + 1) if isinstance(last_turn_end, int) else last_turn
+        if last_kind is None:
+            self._turn = 0
+        elif last_kind == "turn_end":
+            self._turn = (last_turn_end + 1) if isinstance(last_turn_end, int) else last_turn
+        else:
+            # A killed owner left no turn_end: the next turn must not reuse
+            # the number of the unfinished turn.
+            self._turn = last_turn + 1
 
     def records(self):
         try:
@@ -188,11 +202,20 @@ class DialogJournal:
             self._user(text, resolved, sequence)
 
     def _user(self, text, source, sequence):
-        fields = {"text": redact(text), "source": source}
+        redacted = redact(text)
+        # Dedupe retries/interrupt replays: same inbox sequence, or the
+        # identical text replayed into the same turn, is journaled once.
+        if sequence is not None and int(sequence) in self._user_sequences:
+            return
+        if self._last_user == (self._turn, redacted):
+            return
+        fields = {"text": redacted, "source": source}
         if sequence is not None:
             fields["sequence"] = int(sequence)
+            self._user_sequences.add(int(sequence))
         self._write("user", fields)
         self._has_user = True
+        self._last_user = (self._turn, redacted)
 
     def user(self, text, source=None, sequence=None):
         self._user(_strip_suffix(str(text)), source or self._default_source or "run", sequence)
