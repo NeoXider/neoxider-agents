@@ -245,6 +245,7 @@ document.querySelectorAll("[data-close-modal]").forEach(button =>
     }
   }
   await refresh(); // CWD/ENGINES/PROVIDERS are needed by the API form
+  if (typeof loadStorage === "function") loadStorage();
   if (!$("#brg-engine").options.length) {
     // default the bridge provider to opencode + big-pickle when present (its dynamic catalog is the point)
     $("#brg-engine").replaceChildren(...ENGINES.map(engine => {

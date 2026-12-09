@@ -560,6 +560,7 @@ class DialogPayloadTests(unittest.TestCase):
         self.assertEqual(p["total_steps"], 1)
         self.assertFalse(p["has_more"])
         self.assertEqual(p["steps"][0]["i"], 0)
+        self.assertEqual((p["handoff_from"], p["handoff_to"]), ("", ""))
 
     def test_default_payload_is_last_n_steps_with_has_more(self):
         log = ""
@@ -2678,6 +2679,9 @@ class DialogRecordsTests(unittest.TestCase):
         self.assertEqual((page["engine"], page["model"], page["parent"]), ("codex", "?", ""))
         self.assertIn("workdir", page["paths"])
         self.assertEqual(page["activity"], [])
+        self.assertEqual((page["handoff_from"], page["handoff_to"]), ("", ""))
+        row = gui.list_tasks()[0]
+        self.assertEqual((row["handoff_from"], row["handoff_to"]), ("", ""))
         self.assertGreater(page["now"], 0)
         # has_more_after: truncated after-page true, drained page false
         truncated = gui.dialog_records_payload("jtask", after=1, limit=2)
@@ -2713,7 +2717,7 @@ class DialogRecordsTests(unittest.TestCase):
         self.assertNotEqual(gui.dialog_records_payload("jtask")["revision"], before_pending)
 
     def test_pending_excludes_sequence_already_a_user_record(self):
-        self._write("ptask", ".meta", "engine=junie\nstate=done\n")
+        self._write("ptask", ".meta", "engine=junie\nstate=done\nhandoff_from=orig-task\nhandoff_to=ptask\n")
         self._write("ptask", ".dialog.jsonl",
                     json.dumps({"seq": 1, "at": 1.0, "turn": 1, "kind": "user",
                                 "text": "already delivered", "source": "send", "sequence": 7}) + "\n")
@@ -2725,6 +2729,7 @@ class DialogRecordsTests(unittest.TestCase):
         self.assertEqual([p["sequence"] for p in page["pending"]], [8])
         self.assertEqual(page["capabilities"], {"supports_interrupt": False,
                                                 "supports_steer": False, "supports_resume": True})
+        self.assertEqual((page["handoff_from"], page["handoff_to"]), ("orig-task", "ptask"))
 
     def test_old_task_without_journal_falls_back_to_raw_log(self):
         from neoxider_agents.lifecycle import TERSE

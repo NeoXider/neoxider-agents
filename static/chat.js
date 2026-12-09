@@ -576,6 +576,7 @@ $("#chat").addEventListener("click", event => {
   if (el.matches("[data-full-prompt]")) { fullPrompts.add(el.dataset.fullPrompt); return rebuildChat({passive: true}); }
   if (el.matches("[data-show-whole]")) return showWholeDialog();
   if (el.matches("[data-load-earlier]")) return loadEarlier();
+  if (el.matches("[data-goto-handoff]")) return select(el.dataset.gotoHandoff);
 });
 
 function chatNearBottom(box) {
@@ -630,6 +631,8 @@ function chatBlocks(task, d) {
   dlgBlocks = new Map();
   const live = isLive(d.state), blocks = [];
   const optimistic = optimisticVisible(task.name, d.steps, d.pending);
+  const handoffFrom = task.handoff_from || d.handoff_from;
+  if (handoffFrom) blocks.push({key: "handoff-from", html: `<details class="handoff-card"><summary><button type="button" class="linkbtn" data-goto-handoff="${esc(handoffFrom)}">↩ ${esc(t("handoff.continued_from").replace("{name}", handoffFrom))}</button></summary><div class="subtitle">${esc(t("handoff.continued_from_hint").replace("{name}", handoffFrom))}</div></details>`});
   if (d.has_more && !dlgFull) {
     blocks.push({key: "earlier", html: `<div class="earlier">${dlgLimit < 1000 || dlgRecordsMode ? `<button class="mini" data-load-earlier>${esc(t("chat.load_earlier").replace("{n}", d.offset))}</button>` : ""}
       <button class="mini ghost" data-show-whole>${esc(t("chat.show_whole").replace("{n}", d.total_steps))}</button></div>`});
@@ -771,8 +774,11 @@ function renderChatHeader(task) {
     : task.parent ? `<span class="pill" title="${esc(t("tree.parent_missing").replace("{parent}", task.parent))}">↑ ${esc(task.parent)}</span>` : "";
   const kids = treeModel && treeModel.byName.has(task.name) ? treeModel.byName.get(task.name).counts.total - 1 : 0;
   const stateBadge = `<span class="badge ${stateClass(task.state)}">${isLive(task.state) ? spin() + " " : ""}${esc(stateLabel(task.state, task.idle_sec))}</span>`;
-  const html = `<div class="ctitle">${parent}<b title="${esc(task.name)}">${esc(task.title || task.name)}</b>${stateBadge}
+  const handoffTo = task.handoff_to || dlgData?.handoff_to;
+  const handoffChip = handoffTo ? `<button class="crumb" data-goto-handoff="${esc(handoffTo)}" title="${esc(t("handoff.continued_in").replace("{name}", handoffTo))}">↪ ${esc(t("handoff.continued_in").replace("{name}", handoffTo))}</button>` : "";
+  const html = `<div class="ctitle">${parent}<b title="${esc(task.name)}">${esc(task.title || task.name)}</b>${stateBadge}${handoffChip}
       <span class="sp"></span>
+      <button class="mini ghost" data-transfer="1">${esc(t("handoff.transfer"))}</button>
       <button class="mini ghost" data-tools="expand">${esc(t("chat.expand_all"))}</button>
       <button class="mini ghost" data-tools="collapse">${esc(t("chat.collapse_all"))}</button>
       <button class="mini ghost${showThinking ? " on" : ""}" id="btn-think" aria-pressed="${showThinking}">💭 ${esc(t("chat.thinking"))}</button></div>
@@ -799,6 +805,12 @@ $("#chead").addEventListener("click", event => {
   if (!el) return;
   if (el.dataset.tools) return setAllTools(el.dataset.tools === "expand");
   if (el.id === "btn-think") return toggleThinking();
+  if (el.dataset.gotoHandoff) return select(el.dataset.gotoHandoff);
+  if (el.dataset.transfer) {
+    const task = CURRENT_TASKS.get(SEL) || dlgPreviewTask;
+    if (task && typeof openHandoffModal === "function") return openHandoffModal(task);
+    return;
+  }
   if (el.dataset.goto) return select(el.dataset.goto);
 });
 

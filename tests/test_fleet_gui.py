@@ -92,6 +92,7 @@ class FleetHTTPTests(unittest.TestCase):
         self.assertTrue(one["controls"]["resume"])
         self.assertEqual(one["capabilities"], {"supports_interrupt": True,
                                                "supports_steer": False, "supports_resume": True})
+        self.assertEqual((one["handoff_from"], one["handoff_to"]), ("", ""))
         self.assertIn("script-src 'self'", headers["Content-Security-Policy"])
         query = urlencode(dict(parent="/root/fleet", group="C:/fixture"))
         self.assertEqual([task["name"] for task in self.request("GET", "/api/fleet?" + query)[1]["tasks"]], ["one"])
@@ -396,6 +397,92 @@ class FleetHTTPTests(unittest.TestCase):
         self.assertIn("unverified", tasks["one"]["conflicts"][0]["note"])
         self.assertIn("do not prove", gui.fleet_payload()["attribution"])
 
+
+    def _cli(self, payload=None, code=0, stderr="", stdout=None):
+        return subprocess.CompletedProcess(
+            [], code, stdout=stdout if stdout is not None else json.dumps(payload or {}), stderr=stderr)
+
+    def test_handoff_success_argv_and_body(self):
+        payload = {"source": "one", "task": "one-h2", "handoff": "C:/x/one--one-h2.md",
+                   "chars": 123, "messages": 5, "launched": True}
+        with patch.object(gui.subprocess, "run", return_value=self._cli(payload)) as run:
+            code, result, _, _ = self.request("POST", "/api/task/handoff", {
+                "task": "one", "engine": "claude", "model": "sonnet", "effort": "high",
+                "name": "one-h2", "messages": 5, "message": "focus", "stop_source": True})
+        self.assertEqual(code, 200)
+        self.assertEqual(result, dict(payload, ok=True))
+        argv = run.call_args.args[0]
+        self.assertEqual(argv[2:], ["handoff", "one", "--to", "claude/sonnet/high", "-t", "one-h2",
+                                    "-n", "5", "--message", "focus", "--stop-source", "--json"])
+        self.assertEqual(run.call_args.kwargs["timeout"], gui.STOP_TIMEOUT_SEC)
+
+    def test_handoff_exit2_refused_and_validation(self):
+        with patch.object(gui.subprocess, "run",
+                          return_value=self._cli(code=2, stdout="", stderr="refused: live source")) as run:
+            code, result, _, _ = self.request("POST", "/api/task/handoff",
+                                              {"task": "one", "engine": "codex"})
+            self.assertEqual(code, 409)
+            self.assertTrue(result["refused"])
+            self.assertIn("live", result["error"])
+            run.reset_mock()
+            for body, expected in (
+                    ({"task": "one", "engine": "no-such"}, 400),
+                    ({"task": "one", "engine": "codex", "model": "--dangerous"}, 400),
+                    ({"task": "one", "engine": "codex", "name": "../x"}, 400),
+                    ({"task": "../x", "engine": "codex"}, 400),
+                    ({"task": "missing", "engine": "codex"}, 404),
+                    ({"task": "one", "engine": "codex", "messages": 0}, 400),
+                    ({"task": "one", "engine": "codex", "messages": True}, 400),
+                    ({"task": "one", "engine": "codex", "effort": "high"}, 400),
+                    ({"task": "one", "engine": "codex", "stop_source": "yes"}, 400)):
+                with self.subTest(body=body):
+                    self.assertEqual(self.request("POST", "/api/task/handoff", body)[0], expected)
+            code, result, _, _ = self.request("POST", "/api/task/handoff",
+                                              {"task": "one", "engine": "codex", "effort": "high"})
+            self.assertEqual((code, result["error"]), (400, "effort requires a model"))
+            run.assert_not_called()
+
+    def test_storage_get_proxies_clean_space(self):
+        payload = {"kinds": {"baselines": {"files": 1, "bytes": 2}}, "tasks": [],
+                   "total_bytes": 2, "older_than_days": 30, "dry_run": False, "freed": {}}
+        with patch.object(gui.subprocess, "run", return_value=self._cli(payload)) as run:
+            code, result, _, _ = self.request("GET", "/api/storage?older_than=30d")
+            self.assertEqual((code, result), (200, payload))
+            self.assertEqual(run.call_args.args[0][2:], ["clean", "--space", "--json", "--older-than", "30d"])
+            run.reset_mock()
+            code, _, _, _ = self.request("GET", "/api/storage?older_than=abc")
+            self.assertEqual(code, 400)
+            run.assert_not_called()
+            with patch.object(gui.subprocess, "run", return_value=self._cli(code=1, stdout="", stderr="boom")):
+                code, result, _, _ = self.request("GET", "/api/storage")
+                self.assertEqual(code, 502)
+                self.assertIn("boom", result["error"])
+
+    def test_storage_free_and_autoclean(self):
+        payload = {"kinds": {}, "tasks": [], "total_bytes": 0, "dry_run": True, "freed": {"files": 1}}
+        with patch.object(gui.subprocess, "run", return_value=self._cli(payload)) as run:
+            code, result, _, _ = self.request("POST", "/api/storage/free", {
+                "kinds": ["baselines", "journals"], "dry_run": True, "older_than": 7})
+            self.assertEqual((code, result), (200, payload))
+            self.assertEqual(run.call_args.args[0][2:],
+                             ["clean", "--space", "--json", "--dry-run", "--kinds",
+                              "baselines,journals", "--older-than", "7d"])
+            run.reset_mock()
+            for body in ({"kinds": ["bogus"]}, {"kinds": "baselines"}, {"dry_run": "yes"},
+                         {"older_than": "soon"}):
+                with self.subTest(body=body):
+                    self.assertEqual(self.request("POST", "/api/storage/free", body)[0], 400)
+            run.assert_not_called()
+        with patch.object(gui.subprocess, "run",
+                          return_value=self._cli(code=0, stdout="auto_clean_days=30")) as run:
+            code, result, _, _ = self.request("POST", "/api/storage/autoclean", {"days": 30})
+            self.assertEqual((code, result), (200, {"ok": True, "days": 30}))
+            self.assertEqual(run.call_args.args[0][2:], ["config", "set", "auto_clean_days", "30"])
+            run.reset_mock()
+            for days in (-1, 3651, "30", True, None):
+                with self.subTest(days=days):
+                    self.assertEqual(self.request("POST", "/api/storage/autoclean", {"days": days})[0], 400)
+            run.assert_not_called()
 
     def test_get_host_allowlist_in_tokenless_mode(self):
         port = self.server.server_port

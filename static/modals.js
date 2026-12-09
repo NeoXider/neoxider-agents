@@ -5,7 +5,7 @@ function closeModal(id) {
   $("#" + id).classList.remove("on");
 }
 document.addEventListener("keydown", e => {
-  if (e.key === "Escape") { closeModal("m-doc"); closeModal("m-hist"); closeModal("m-browse"); }
+  if (e.key === "Escape") { closeModal("m-doc"); closeModal("m-hist"); closeModal("m-browse"); closeModal("m-handoff"); }
 });
 
 /* ---------- doctor (cache-first; structured data, background refresh) ---------- */
@@ -140,6 +140,240 @@ async function goBrowse(path) {
   $("#br-list").querySelectorAll("[data-browse]").forEach(entry =>
     entry.addEventListener("click", () => goBrowse(entry.dataset.browse)));
 }
+/* ---------- task handoff (transfer) modal ---------- */
+let hoTask = null, hoRequest = 0;
+function setSelectOptions(sel, pairs) {
+  if (!sel) return;
+  const previous = sel.value;
+  sel.replaceChildren(...pairs.map(([value, label]) => {
+    const o = document.createElement("option");
+    o.value = value; o.textContent = label;
+    return o;
+  }));
+  sel.value = pairs.some(p => p[0] === previous) ? previous : "";
+}
+function handoffModelPairs(engine) {
+  const details = (typeof modelDetails !== "undefined" && modelDetails[engine]) || [];
+  const ids = details.length ? details.map(d => d && d.id).filter(Boolean)
+    : (((PROVIDERS || {})[engine] || {}).models || []).map(String);
+  return [["", t("form.auto")], ...ids.map(id => [id, id])];
+}
+function handoffEffortPairs(engine, model) {
+  const details = (typeof modelDetails !== "undefined" && modelDetails[engine]) || [];
+  const found = details.find(d => d && d.id === model);
+  const modes = found && found.effort_source === "cli-advertised" && (found.efforts || []).length
+    ? found.efforts : (((PROVIDERS || {})[engine] || {}).efforts || []);
+  return [["", t("form.auto")], ...modes.map(m => [m, m])];
+}
+async function populateHandoffModels(engine) {
+  const request = ++hoRequest;
+  const modelSel = $("#ho-model"), effortSel = $("#ho-effort");
+  if (!modelSel || !effortSel) return;
+  setSelectOptions(modelSel, handoffModelPairs(engine));
+  setSelectOptions(effortSel, handoffEffortPairs(engine, modelSel.value));
+  try {
+    const data = await jget("/api/models?engine=" + encodeURIComponent(engine));
+    if (request !== hoRequest || $("#ho-engine")?.value !== engine) return;
+    if (typeof modelDetails !== "undefined") modelDetails[engine] = data.details || (data.models || []).map(id => ({id: String(id)}));
+    if (data.models && data.models.length) setSelectOptions(modelSel, [["", t("form.auto")], ...data.models.map(id => [String(id), String(id)])]);
+    else setSelectOptions(modelSel, handoffModelPairs(engine));
+    setSelectOptions(effortSel, handoffEffortPairs(engine, modelSel.value));
+  } catch (_) { /* provider fallbacks already shown */ }
+}
+function updateHandoffGating() {
+  const live = !!(hoTask && isLive(hoTask.state));
+  const wrap = $("#ho-stop-wrap"), stop = $("#ho-stop"), hint = $("#ho-stop-hint"), submit = $("#btn-ho-submit");
+  if (wrap) wrap.hidden = !live;
+  if (hint) { hint.hidden = !live; if (live) hint.textContent = t("handoff.stop_hint"); }
+  if (submit) submit.disabled = live && !(stop && stop.checked);
+}
+function openHandoffModal(task) {
+  if (!task) return;
+  hoTask = task;
+  const modal = $("#m-handoff");
+  if (modal) modal.classList.add("on");
+  const err = $("#ho-error"); if (err) err.textContent = "";
+  const stop = $("#ho-stop"); if (stop) stop.checked = false;
+  const messages = $("#ho-messages"); if (messages) messages.value = "30";
+  const name = $("#ho-name"); if (name) name.value = "";
+  const message = $("#ho-message"); if (message) message.value = "";
+  const engines = (typeof ENGINES !== "undefined" && ENGINES.length ? ENGINES : Object.keys(PROVIDERS || {}));
+  const engineSel = $("#ho-engine");
+  setSelectOptions(engineSel, engines.map(e => [e, (PROVIDERS || {})[e]?.label || e]));
+  if (engineSel) engineSel.value = engines.includes(task.engine) ? task.engine : (engines[0] || "");
+  updateHandoffGating();
+  populateHandoffModels(engineSel?.value || task.engine || "");
+}
+function buildHandoffBody() {
+  const body = {task: hoTask.name, engine: $("#ho-engine")?.value || hoTask.engine || ""};
+  const model = $("#ho-model")?.value || "";
+  if (model) body.model = model;
+  const effort = $("#ho-effort")?.value || "";
+  if (effort) body.effort = effort;
+  const name = ($("#ho-name")?.value || "").trim();
+  if (name) body.name = name;
+  const messages = parseInt($("#ho-messages")?.value || "30", 10);
+  body.messages = Number.isFinite(messages) && messages > 0 ? messages : 30;
+  const message = ($("#ho-message")?.value || "").trim();
+  if (message) body.message = message;
+  body.stop_source = !!(isLive(hoTask.state) && $("#ho-stop")?.checked);
+  return body;
+}
+async function submitHandoff() {
+  if (!hoTask) return;
+  if (isLive(hoTask.state) && !$("#ho-stop")?.checked) return;
+  const submit = $("#btn-ho-submit");
+  if (submit) submit.disabled = true;
+  const errBox = $("#ho-error");
+  try {
+    const r = await jpost("/api/task/handoff", buildHandoffBody());
+    if (!r || r.error) throw new Error((r && r.error) || "handoff failed");
+    if (typeof toast === "function") toast("success", t("handoff.started"), r.task || hoTask.name);
+    closeModal("m-handoff");
+    if (r.task) {
+      try { await refresh(); } catch (_) { /* select below still guarded */ }
+      if (typeof CURRENT_TASKS !== "undefined" && CURRENT_TASKS.has(r.task)) select(r.task);
+    }
+  } catch (err) {
+    if (errBox) errBox.textContent = apiErrorMessage(err);
+    if (typeof err === "object" && err) err.reported = true;
+  } finally {
+    updateHandoffGating();
+  }
+}
+
+/* ---------- storage panel ---------- */
+const STORAGE_KINDS = ["baselines", "raw_logs", "activity", "journals", "leftovers"];
+let storagePreviewBody = null;
+function fmtBytes(n) {
+  n = Number(n) || 0;
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let i = 0;
+  while (Math.abs(n) >= 1024 && i < units.length - 1) { n /= 1024; i++; }
+  return (i ? n.toFixed(1) : String(Math.round(n))) + " " + units[i];
+}
+function storageKindsMap(d) {
+  if (!d || typeof d !== "object") return null;
+  for (const key of ["kinds", "by_kind", "kind_bytes", "sizes"])
+    if (d[key] && typeof d[key] === "object") return d[key];
+  return null;
+}
+function storageKindOf(d, kind) {
+  const map = storageKindsMap(d), v = map ? map[kind] : null;
+  if (typeof v === "number") return {files: 0, bytes: v};
+  if (!v || typeof v !== "object") return {files: 0, bytes: 0};
+  return {files: Number(v.files ?? v.count ?? v.n ?? 0) || 0,
+    bytes: Number(v.bytes ?? v.size ?? v.total_bytes ?? 0) || 0};
+}
+function storageKindKeys(d) {
+  const map = storageKindsMap(d);
+  const extra = map ? Object.keys(map).filter(k => !STORAGE_KINDS.includes(k)) : [];
+  return [...STORAGE_KINDS, ...extra];
+}
+function storageTasksCount(d) {
+  if (!d) return 0;
+  const tasks = d.tasks ?? d.task_count;
+  if (typeof tasks === "number") return tasks;
+  return Number(tasks?.count ?? tasks?.total ?? 0) || 0;
+}
+function renderStorage(d) {
+  const body = $("#storage-body");
+  if (!body || !d || typeof d !== "object") return;
+  const rows = storageKindKeys(d).map(kind => {
+    const {files, bytes} = storageKindOf(d, kind);
+    return `<tr><td><label class="chk"><input type="checkbox" class="storage-kind" value="${esc(kind)}" checked> ${esc(t("storage.kind_" + kind))}</label></td><td>${files}</td><td>${esc(fmtBytes(bytes))}</td></tr>`;
+  }).join("");
+  const total = d.total_bytes != null ? Number(d.total_bytes) || 0
+    : storageKindKeys(d).reduce((n, k) => n + storageKindOf(d, k).bytes, 0);
+  body.innerHTML = `<table class="storage-table"><thead><tr><th>${esc(t("storage.kind"))}</th><th>${esc(t("storage.files"))}</th><th>${esc(t("storage.size"))}</th></tr></thead><tbody>${rows}
+    <tr><td><b>${esc(t("storage.total"))}</b></td><td></td><td><b>${esc(fmtBytes(total))}</b></td></tr></tbody></table>
+    <p class="subtitle">${esc(t("storage.tasks"))}: ${storageTasksCount(d)}</p>`;
+  const daysInput = $("#storage-days");
+  const days = Number(d.older_than_days) || 0;
+  if (daysInput && document.activeElement !== daysInput) daysInput.value = String(days);
+  const state = $("#storage-autoclean-state");
+  if (state) state.textContent = days > 0
+    ? t("storage.autoclean_on").replace("{days}", days) : t("storage.autoclean_off");
+}
+async function loadStorage() {
+  try {
+    const d = await jget("/api/storage");
+    renderStorage(d);
+    return d;
+  } catch (err) {
+    const body = $("#storage-body");
+    if (body) body.innerHTML = `<span class="empty">${esc(apiErrorMessage(err))}</span>`;
+  }
+}
+function storageFreeBody(dryRun) {
+  const body = {dry_run: !!dryRun};
+  let boxes = [];
+  try { boxes = [...document.querySelectorAll(".storage-kind")].filter(c => c.checked).map(c => c.value); } catch (_) { boxes = []; }
+  if (boxes.length && boxes.length < STORAGE_KINDS.length) body.kinds = boxes;
+  const days = parseInt($("#storage-days")?.value || "0", 10);
+  if (Number.isFinite(days) && days > 0) body.older_than = days;
+  return body;
+}
+function storagePreviewText(d) {
+  const bytes = d?.total_bytes ?? d?.bytes ?? (typeof d?.freed === "number" ? d.freed : d?.freed?.bytes) ??
+    (d ? storageKindKeys(d).reduce((n, k) => n + storageKindOf(d, k).bytes, 0) : 0);
+  return t("storage.preview").replace("{bytes}", fmtBytes(bytes)).replace("{tasks}", storageTasksCount(d));
+}
+async function previewStorageFree() {
+  storagePreviewBody = storageFreeBody(true);
+  const preview = $("#storage-preview"), confirmBtn = $("#btn-storage-confirm");
+  try {
+    const d = await jpost("/api/storage/free", storagePreviewBody);
+    if (d && d.error) throw new Error(d.error);
+    if (preview) { preview.hidden = false; preview.textContent = storagePreviewText(d); }
+    if (confirmBtn) confirmBtn.hidden = false;
+  } catch (err) {
+    if (preview) { preview.hidden = false; preview.textContent = apiErrorMessage(err); }
+  }
+}
+async function confirmStorageFree() {
+  const body = {...(storagePreviewBody || storageFreeBody(false)), dry_run: false};
+  const preview = $("#storage-preview"), confirmBtn = $("#btn-storage-confirm");
+  try {
+    const d = await jpost("/api/storage/free", body);
+    if (d && d.error) throw new Error(d.error);
+    const freed = (typeof d?.freed === "number" ? d.freed : d?.freed?.bytes) ?? d?.total_bytes ?? d?.bytes;
+    if (preview) { preview.hidden = false; preview.textContent = t("storage.freed").replace("{bytes}", fmtBytes(freed || 0)); }
+    if (confirmBtn) confirmBtn.hidden = true;
+    await loadStorage();
+  } catch (err) {
+    if (preview) { preview.hidden = false; preview.textContent = apiErrorMessage(err); }
+  }
+}
+async function saveStorageAutoclean() {
+  let days = parseInt($("#storage-days")?.value || "0", 10);
+  if (!Number.isFinite(days) || days < 0) days = 0;
+  const state = $("#storage-autoclean-state");
+  try {
+    const d = await jpost("/api/storage/autoclean", {days});
+    if (d && d.error) throw new Error(d.error);
+    const saved = Number(d?.older_than_days ?? d?.days ?? days) || 0;
+    if (state) state.textContent = t("storage.autoclean_saved") + " · " +
+      (saved > 0 ? t("storage.autoclean_on").replace("{days}", saved) : t("storage.autoclean_off"));
+  } catch (err) {
+    if (state) state.textContent = apiErrorMessage(err);
+  }
+}
+function onEl(id, event, fn) {
+  const el = typeof $ === "function" ? $("#" + id) : null;
+  if (el && el.addEventListener) el.addEventListener(event, fn);
+}
+onEl("btn-ho-submit", "click", () => { submitHandoff(); });
+onEl("ho-stop", "change", updateHandoffGating);
+onEl("ho-engine", "change", () => { populateHandoffModels($("#ho-engine")?.value || ""); });
+onEl("ho-model", "change", () => {
+  setSelectOptions($("#ho-effort"), handoffEffortPairs($("#ho-engine")?.value || "", $("#ho-model")?.value || ""));
+});
+onEl("btn-storage-refresh", "click", () => { loadStorage(); });
+onEl("btn-storage-free", "click", () => { previewStorageFree(); });
+onEl("btn-storage-confirm", "click", () => { confirmStorageFree(); });
+onEl("btn-storage-autoclean", "click", () => { saveStorageAutoclean(); });
+
 async function chooseBrowsed() {
   const path = $("#br-path").value;
   if (BROWSE_MODE === "add-project") {

@@ -583,6 +583,8 @@ def _all_task_rows():
             "effort": meta.get("effort"),
             "dir": meta.get("dir", ""),
             "parent": meta.get("parent", ""),
+            "handoff_from": meta.get("handoff_from", ""),
+            "handoff_to": meta.get("handoff_to", ""),
             "title": title,
             "act": activity_emoji(name, st, activity),
             "topic": topic_emoji(title),
@@ -1278,6 +1280,7 @@ def dialog_payload(name, full=False, offset=None, limit=None, since=None):
             "mtime": mtime or (answer_key[0] / 1000000000), "log_size": size,
             "raw_log_available": bool(size), "limit": lim,
             "parent": parent, "pending": pending, "outcome": outcome, "paths": paths,
+            "handoff_from": meta.get("handoff_from", ""), "handoff_to": meta.get("handoff_to", ""),
             "activity": activity, "partial_reply": preview}
 
 
@@ -1467,7 +1470,8 @@ def dialog_records_payload(name, after=None, before=None, limit=None):
             "revision": revision,
             # legacy-parity fields (as dialog_payload computes them); none feed revision
             "outcome": outcome, "paths": paths, "now": time.time(), "engine": engine,
-            "model": model, "parent": parent, "activity": activity}
+            "model": model, "parent": parent, "activity": activity,
+            "handoff_from": meta.get("handoff_from", ""), "handoff_to": meta.get("handoff_to", "")}
 
 
 def _hidden_windows_kwargs(new_process_group=False):
@@ -1601,6 +1605,171 @@ def continuation_options(data):
             raise ValueError("invalid %s" % field)
         args += [flag, value]
     return args
+
+
+def _cli_tail(stdout, stderr, cap=500):
+    def text(value):
+        if isinstance(value, bytes):
+            return value.decode("utf-8", "replace")
+        return value or ""
+    combined = (text(stderr) + text(stdout)).strip()
+    return _activity.redact(combined[-cap:]) if combined else ""
+
+
+def _run_cli_json(args, timeout=STOP_TIMEOUT_SEC):
+    """Run the core CLI capturing JSON stdout. Returns (exit_code, parsed|None, redacted_tail);
+    timeout/unparseable/non-object JSON map to exit_code 502. Never a shell string."""
+    try:
+        result = subprocess.run([PYTHON, SK] + list(args), capture_output=True, text=True,
+                                encoding="utf-8", errors="replace", timeout=timeout, cwd=HERE,
+                                **_hidden_windows_kwargs())
+    except subprocess.TimeoutExpired as exc:
+        return 502, None, _cli_tail(getattr(exc, "stdout", ""), getattr(exc, "stderr", ""))
+    except (OSError, ValueError) as exc:
+        return 502, None, _activity.redact(str(exc))[:500]
+    tail = _cli_tail(result.stdout, result.stderr)
+    if result.returncode != 0:
+        return result.returncode, None, tail
+    try:
+        parsed = json.loads(result.stdout or "")
+    except ValueError:
+        return 502, None, tail
+    if not isinstance(parsed, dict):
+        return 502, None, tail
+    return 0, parsed, tail
+
+
+def handoff_task(data):
+    """POST /api/task/handoff (C5): build the `handoff ... --json` argv and run it."""
+    source = safe_task_name(data.get("task"))
+    if source is None:
+        return 400, {"error": "invalid task name"}
+    if not task_exists(source):
+        return 404, {"error": "task no longer exists"}
+    engine = data.get("engine")
+    if not isinstance(engine, str) or engine not in PROVIDERS:
+        return 400, {"error": "unknown provider"}
+    model, effort = data.get("model") or "", data.get("effort") or ""
+    for field, value in (("model", model), ("effort", effort)):
+        if value and (not isinstance(value, str) or not _OPTION_VALUE.fullmatch(value)):
+            return 400, {"error": "invalid %s" % field}
+    if effort and not model:
+        return 400, {"error": "effort requires a model"}
+    new_name = data.get("name") or ""
+    if new_name and safe_task_name(new_name) is None:
+        return 400, {"error": "invalid task name"}
+    messages = data.get("messages")
+    if messages is not None and (type(messages) is not int or not 1 <= messages <= 1000):
+        return 400, {"error": "messages must be an integer in 1..1000"}
+    stop_source, dry_run = data.get("stop_source", False), data.get("dry_run", False)
+    if not isinstance(stop_source, bool) or not isinstance(dry_run, bool):
+        return 400, {"error": "stop_source and dry_run must be booleans"}
+    message = data.get("message") or ""
+    if message and (not isinstance(message, str) or "\0" in message or len(message) > 4096):
+        return 400, {"error": "invalid message"}
+    dest = engine
+    if model:
+        dest = "%s/%s" % (engine, model)
+        if effort:
+            dest += "/%s" % effort
+    args = ["handoff", source, "--to", dest]
+    if new_name:
+        args += ["-t", new_name]
+    if messages is not None:
+        args += ["-n", str(messages)]
+    if message:
+        args += ["--message", message]
+    if stop_source:
+        args.append("--stop-source")
+    if dry_run:
+        args.append("--dry-run")
+    args.append("--json")
+    code, parsed, tail = _run_cli_json(args)
+    if code == 0:
+        return 200, dict(parsed, ok=True)
+    if code == 2:
+        return 409, {"error": tail or "source task is live; stop it or retry with stop_source",
+                     "refused": True}
+    return 502, {"error": tail or "handoff failed"}
+
+
+STORAGE_KINDS = ("baselines", "raw_logs", "activity", "journals", "leftovers")
+
+
+def _older_than_arg(value):
+    """Normalize an older-than value to '<days>d'; raises ValueError."""
+    if value in (None, ""):
+        return None
+    if type(value) is int:  # bool excluded (type(True) is bool)
+        if value < 0:
+            raise ValueError("older_than must be non-negative")
+        return "%dd" % value
+    if isinstance(value, str):
+        text = value.strip()
+        if re.fullmatch(r"\d{1,6}", text):
+            return "%dd" % int(text)
+        if re.fullmatch(r"\d{1,6}d", text):
+            return text
+    raise ValueError("older_than must be days or '<days>d'")
+
+
+def storage_space(older_arg=None):
+    """GET /api/storage: PERF `clean --space --json` report, returned as-is."""
+    args = ["clean", "--space", "--json"]
+    if older_arg:
+        args += ["--older-than", older_arg]
+    code, parsed, tail = _run_cli_json(args)
+    if code == 0:
+        return 200, parsed
+    return 502, {"error": tail or "storage report failed"}
+
+
+def storage_free(data):
+    """POST /api/storage/free: PERF `clean --space --json` with kind/dry-run filters."""
+    kinds = data.get("kinds")
+    kinds_csv = None
+    if kinds is not None:
+        if not isinstance(kinds, list) or not kinds or \
+                any(not isinstance(kind, str) or kind not in STORAGE_KINDS for kind in kinds):
+            return 400, {"error": "kinds must be a subset of: " + ",".join(STORAGE_KINDS)}
+        kinds_csv = ",".join(kinds)
+    dry_run = data.get("dry_run", False)
+    if not isinstance(dry_run, bool):
+        return 400, {"error": "dry_run must be a boolean"}
+    try:
+        older_arg = _older_than_arg(data.get("older_than"))
+    except ValueError as exc:
+        return 400, {"error": str(exc)}
+    args = ["clean", "--space", "--json"]
+    if dry_run:
+        args.append("--dry-run")
+    if kinds_csv:
+        args += ["--kinds", kinds_csv]
+    if older_arg:
+        args += ["--older-than", older_arg]
+    code, parsed, tail = _run_cli_json(args)
+    if code == 0:
+        return 200, parsed
+    return 502, {"error": tail or "storage clean failed"}
+
+
+def storage_autoclean(data):
+    """POST /api/storage/autoclean: persist auto_clean_days (0=off) via the core config."""
+    days = data.get("days")
+    if type(days) is not int or not 0 <= days <= 3650:
+        return 400, {"error": "days must be an integer in 0..3650"}
+    args = ["config", "set", "auto_clean_days", str(days)]
+    try:
+        result = subprocess.run([PYTHON, SK] + args, capture_output=True, text=True,
+                                encoding="utf-8", errors="replace", timeout=STOP_TIMEOUT_SEC, cwd=HERE,
+                                **_hidden_windows_kwargs())
+    except subprocess.TimeoutExpired as exc:
+        return 502, {"error": _cli_tail(getattr(exc, "stdout", ""), getattr(exc, "stderr", "")) or "config set timed out"}
+    except (OSError, ValueError) as exc:
+        return 502, {"error": _activity.redact(str(exc))[:500]}
+    if result.returncode != 0:
+        return 502, {"error": _cli_tail(result.stdout, result.stderr) or "config set failed"}
+    return 200, {"ok": True, "days": days}
 
 
 def control_task(data, action):
@@ -1921,6 +2090,8 @@ def fleet_payload(parent=None, group=None, limit=100, engine=None):
                      "owns": owns[:4], "owns_omitted": max(0, len(owns) - 4), "declared_overlap": [],
                      "conflicts": [], "receipts": _receipt_view(store, name),
                       "capabilities": provider_capabilities(provider),
+                      "handoff_from": meta.get("handoff_from", "")[:128],
+                      "handoff_to": meta.get("handoff_to", "")[:128],
                      "reason": _activity.redact(meta.get("reason", ""))[:240],
                      "controls": {"send": True, "stop": state in LIVE_STATES,
                                   "flush": state not in LIVE_STATES or bool(
@@ -3070,6 +3241,13 @@ class H(BaseHTTPRequestHandler):
                 return
             self._pending_headers = {"ETag": etag}
             self._send(200, body)
+        elif u.path == "/api/storage":
+            try:
+                older_arg = _older_than_arg((q.get("older_than") or [None])[0])
+            except ValueError as exc:
+                return self._send(400, json.dumps({"error": str(exc)}))
+            code, result = storage_space(older_arg)
+            self._send(code, json.dumps(result))
         elif u.path == "/api/fleet":
             try:
                 result = fleet_payload((q.get("parent") or [None])[0],
@@ -3363,6 +3541,15 @@ class H(BaseHTTPRequestHandler):
             self._send(200, json.dumps({"ok": True, "launcher_started": True, "accepted": False, "status": "pending"}))
         elif u.path in ("/api/task/send", "/api/task/stop", "/api/task/resume", "/api/task/flush"):
             code, result = control_task(data, u.path.rsplit("/", 1)[1])
+            self._send(code, json.dumps(result))
+        elif u.path == "/api/task/handoff":
+            code, result = handoff_task(data)
+            self._send(code, json.dumps(result))
+        elif u.path == "/api/storage/free":
+            code, result = storage_free(data)
+            self._send(code, json.dumps(result))
+        elif u.path == "/api/storage/autoclean":
+            code, result = storage_autoclean(data)
             self._send(code, json.dumps(result))
         elif u.path == "/api/reply":
             code, result = control_task(dict(data, message=data.get("answer")), "send")
