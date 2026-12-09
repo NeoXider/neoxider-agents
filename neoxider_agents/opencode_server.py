@@ -100,7 +100,7 @@ def session_environment(env):
 class Client:
     """Minimal JSON-over-HTTP client of the OpenCode server (stdlib only, one connection per call)."""
 
-    def __init__(self, url, password="", timeout=30.0):
+    def __init__(self, url, password="", timeout=120.0):
         parsed = urllib.parse.urlparse(url)
         if parsed.scheme not in ("http", "https") or not parsed.hostname:
             raise ValueError("unsupported OpenCode server URL: %s" % url)
@@ -728,8 +728,17 @@ class ServerLaunch:
         return start(self.client, self.model, self.effort, self.directory, self.session, prompt, env)
 
 
-def connect(env=None, timeout=3.0):
-    """A Client for the configured or discovered server that answered /api/info, else ServerUnavailable."""
+def connect(env=None, timeout=None):
+    """A Client for the configured or discovered server that answered /api/info, else ServerUnavailable.
+
+    WHY the generous default (AGENT_OPENCODE_SERVER_CONNECT_SEC, 15 s): the background service is shared
+    by every OpenCode task on the machine and answered /api/info only after >3 s under load (measured)."""
+    env = os.environ if env is None else env
+    if timeout is None:
+        try:
+            timeout = max(0.5, float(env.get("AGENT_OPENCODE_SERVER_CONNECT_SEC") or 15))
+        except ValueError:
+            timeout = 15.0
     found = endpoint(env)
     if not found:
         raise ServerUnavailable("no OpenCode server configured (AGENT_OPENCODE_SERVER_URL) or discovered (%s)"

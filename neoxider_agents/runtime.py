@@ -666,7 +666,7 @@ class Turn:
             from .logs import TailWriter, enabled, record_digest
             with TailWriter(self.store.path(self.name, ".log"), enabled(self.store.read(self.name).get("keep_logs", "0"))) as log:
                 if transport_note:
-                    log.write("[opencode-server] %s\n" % transport_note)
+                    log.write("[server-transport] %s\n" % transport_note)
                 pump = threading.Thread(target=self._pump, args=(self.tree.process.stdout, log, output_filter), daemon=True)
                 pump.start()
                 interval = 0.1
