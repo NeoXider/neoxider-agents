@@ -145,9 +145,12 @@ def _posix_rows():
 def _kill_posix_tree(pid, stamp=""):
     expected = stamp or pid_stamp(pid)
     rows = _posix_rows()
+    from .shared_servers import protected
+    spared = set(protected()) - {pid}  # shared provider servers outlive the owner that started them
     owned = {pid: expected}
     while True:
-        added = {child: fingerprint for child, parent, fingerprint in rows if parent in owned and child not in owned}
+        added = {child: fingerprint for child, parent, fingerprint in rows
+                 if parent in owned and child not in owned and child not in spared}
         if not added:
             break
         owned.update(added)

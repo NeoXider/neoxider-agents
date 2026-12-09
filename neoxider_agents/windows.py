@@ -117,11 +117,12 @@ def pid_alive(pid, stamp=""):
 
 
 class Job:
-    def __init__(self, name=None):
+    def __init__(self, name=None, breakaway_ok=False):
         self.name = name or "Local\\NeoxiderProvider-%s-%s" % (os.getpid(), uuid.uuid4().hex)
         self.handle = _check(CreateJobObject(None, self.name))
         limits = ExtendedLimits()
-        limits.BasicLimitInformation.LimitFlags = 0x2000  # KILL_ON_JOB_CLOSE
+        # KILL_ON_JOB_CLOSE; BREAKAWAY_OK lets only a child created with CREATE_BREAKAWAY_FROM_JOB leave.
+        limits.BasicLimitInformation.LimitFlags = 0x2000 | (0x800 if breakaway_ok else 0)
         try:
             _check(SetJobInformation(self.handle, 9, ctypes.byref(limits), ctypes.sizeof(limits)))
         except BaseException:
@@ -146,7 +147,9 @@ def ensure_lifetime_job():
     global _lifetime_job
     with _lifetime_lock:
         if _lifetime_job is None:
-            job = Job("Local\\NeoxiderLauncher-%s-%s" % (os.getpid(), uuid.uuid4().hex))
+            # WHY breakaway_ok: a shared provider server started by this owner (shared_servers.spawn_detached)
+            # must outlive it; ordinary children never ask to break away and still die with the job.
+            job = Job("Local\\NeoxiderLauncher-%s-%s" % (os.getpid(), uuid.uuid4().hex), breakaway_ok=True)
             try:
                 job.assign(GetCurrentProcess())
             except BaseException:
@@ -287,9 +290,13 @@ def kill_tree(pid, stamp="", job_name=""):
     if not pid_alive(pid, stamp):
         return False
     rows = processes()
+    from .shared_servers import protected
+    # WHY: shared provider servers keep their starter as parent pid; a forced stop of that owner must not
+    # kill a server every other task is using. Killing a server on purpose passes it as the root.
+    spared = set(protected()) - {pid}
     descendants = {pid}
     while True:
-        added = {child for child, parent, unused in rows if parent in descendants}
+        added = {child for child, parent, unused in rows if parent in descendants and child not in spared}
         if added <= descendants:
             break
         descendants.update(added)
