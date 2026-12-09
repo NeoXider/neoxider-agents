@@ -365,6 +365,46 @@ assert.equal(run(`dlgData.steps.map(s => s.prompt).join("|")`), beforeSteps);
   assert.ok(html6r.includes("fallback answer") && html6r.includes("second ans") && html6r.includes("journal ans"), "all answers rendered across the boundary");
   assert.equal((html6r.match(/journal ask/g) || []).length, 1, "turn2 user record rendered exactly once");
 
+  // r11: negative/zero fallback seqs (server renumbers prepended fallback BELOW journal seqs)
+  run(`dlgRecords.clear(); dlgLastSeq = 0; dlgFirstSeq = 0; dlgData = null; dlgRecordsMode = false; dlgStepCache = new Map();`);
+  context.__neg6 = [
+    {seq: -2, turn: 0, kind: "user", text: "fb ask", source: "run"},
+    {seq: -1, turn: 0, kind: "assistant", text: "fb ans"},
+    {seq: 0, turn: 0, kind: "assistant", text: "zero ans"},
+    {seq: 1, turn: 1, kind: "user", text: "journal ask", sequence: 3},
+    {seq: 2, turn: 1, kind: "assistant", text: "journal ans"},
+  ];
+  run(`dlgData = mergeDialogPayload({name: "orch", state: "running", revision: "neg1", pending: [], last_seq: 2, first_seq: -2, has_more_before: true, records: __neg6}, {}); rebuildChat({forceBottom: true});`);
+  assert.equal(run("dlgData.steps.map(s => s.prompt).join('|')"), "fb ask|journal ask", "negative fallback + journal render in order");
+  const htmlNeg = run("chatHtml(CURRENT_TASKS.get('orch'), dlgData)");
+  assert.ok(htmlNeg.includes("fb ans") && htmlNeg.includes("zero ans") && htmlNeg.includes("journal ans"), "seq -1 and seq 0 records render");
+  assert.equal((htmlNeg.match(/journal ask/g) || []).length, 1, "boundary user record once");
+  assert.equal(run("dlgFirstSeq"), -2);
+  assert.equal(run("dlgLastSeq"), 2, "cursor tracks journal head, unaffected by negative fallback seqs");
+  assert.ok(run("dlgRecords.has(0) && dlgRecords.has(-2)"), "seq 0 / negative kept as-is (no synth reassignment)");
+  assert.equal(run("dialogEarlierCount(dlgData)"), 1, "has_more_before governs count for negative first_seq (not clamped to 0)");
+  const fbNode = box.children.find(n => n.dataset.dlgKey === "step:-2");
+  assert.ok(fbNode, "fallback step node keyed by negative seq");
+
+  // incremental journal append must not recreate fallback nodes
+  run(`dlgData = mergeDialogPayload({name: "orch", state: "running", revision: "neg2", pending: [], last_seq: 3,
+    records: [{seq: 3, turn: 1, kind: "assistant", text: "journal more"}]}, {}); rebuildChat({});`);
+  assert.strictEqual(box.children.find(n => n.dataset.dlgKey === "step:-2"), fbNode, "fallback node preserved across incremental append");
+  assert.equal(run("dlgLastSeq"), 3);
+
+  // load-earlier with negative first rendered seq sends before=<negative> and prepends
+  context.__urls11 = [];
+  run(`dlgHasMore = true; dlgFull = false;
+    jget = async url => { __urls11.push(url);
+      return {name: "orch", state: "running", revision: "neg0", pending: [], last_seq: 3, first_seq: -4, has_more_before: false,
+        records: [{seq: -4, turn: 0, kind: "user", text: "earlier ask", source: "run"},
+                  {seq: -3, turn: 0, kind: "assistant", text: "earlier ans"}]}; };`);
+  run("loadEarlier()");
+  await tick(); await tick(); await tick();
+  assert.ok(context.__urls11.some(u => u.includes("before=-2")), "load-earlier sends before=<first rendered seq> negative: " + context.__urls11.join(" | "));
+  assert.equal(run("dlgFirstSeq"), -4, "prepended page becomes new first seq");
+  assert.equal(run("dlgData.steps.map(s => s.prompt).join('|')"), "earlier ask|fb ask|journal ask", "prepended page renders before existing, all turns kept");
+
   // B19 stable fleet consumer
   run(`localStorage.removeItem("agentgui_fleet_consumer");`);
   const c1 = run("stableConsumerId()"), c2 = run("stableConsumerId()");

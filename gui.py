@@ -1512,24 +1512,54 @@ def dialog_records_payload(name, after=None, before=None, limit=None):
         stamp = tuple(_dialog_file_stamp(safe_task_path(name, suffix))
                       for suffix in (".log", ".answer", ".original.prompt"))
     if records_all is not None:
-        first = records_all[0] if records_all else None
-        starts_at_launch = (first is not None and first.get("kind") == "user"
-                            and type(first.get("turn")) is int and first["turn"] == 0)
-        if not starts_at_launch:
-            # Pre-upgrade journal (N6): prepend raw-log fallback for earlier turns,
-            # deduped by turn, then renumber the merged list contiguously.
+        first_user = next((r for r in records_all if r.get("kind") == "user"), None)
+        covers_launch = first_user is not None and first_user.get("source") == "run"
+        if not covers_launch:
+            # Pre-upgrade journal (R3-2/N6): the real writer always starts at turn 0
+            # with source="send" on resume, so turn==0 does NOT prove launch coverage.
+            # Prepend earlier raw-log fallback records (by time, seam-deduped); journal
+            # seqs stay unchanged and pre records are numbered below the first journal seq.
             steps = dialog_payload(name, full=True)["steps"]
             fallback = _fallback_dialog_records(name, steps)
-            if first is None:
+            if not records_all:
                 pre = list(fallback)
             else:
-                first_turn = first.get("turn") if type(first.get("turn")) is int else 0
-                pre = [r for r in fallback if type(r.get("turn")) is int and r["turn"] < first_turn]
+                first_at = records_all[0].get("at")
+                if isinstance(first_at, (int, float)) and not isinstance(first_at, bool) \
+                        and math.isfinite(first_at) and first_at > 0:
+                    pre = [r for r in fallback
+                           if (r.get("at") if isinstance(r.get("at"), (int, float)) else 0) < first_at]
+                else:
+                    first_turn = records_all[0].get("turn") if type(records_all[0].get("turn")) is int else 0
+                    pre = [r for r in fallback if type(r.get("turn")) is int and r["turn"] < first_turn]
+                # Seam dedupe: drop trailing pre records duplicating the journal boundary.
+                first_asst = next((r for r in records_all if r.get("kind") == "assistant"), None)
+                def _seam_text(record):
+                    return str(record.get("text") or "").strip()
+                while pre:
+                    tail = pre[-1]
+                    if tail.get("kind") == "user" and first_user is not None and (
+                            (type(tail.get("sequence")) is int
+                             and type(first_user.get("sequence")) is int
+                             and tail["sequence"] == first_user["sequence"])
+                            or (_seam_text(tail) and _seam_text(tail) == _seam_text(first_user))):
+                        pre.pop()
+                    elif tail.get("kind") == "assistant" and first_asst is not None \
+                            and _seam_text(tail) and _seam_text(tail) == _seam_text(first_asst):
+                        pre.pop()
+                    else:
+                        break
             if pre:
-                merged = [dict(r) for r in pre] + [dict(r) for r in records_all]
-                for index, record in enumerate(merged, 1):
-                    record["seq"] = index
-                records_all = merged
+                if records_all:
+                    first_seq = records_all[0]["seq"]
+                    numbered = []
+                    for index, record in enumerate(pre):
+                        copied = dict(record)
+                        copied["seq"] = first_seq - len(pre) + index
+                        numbered.append(copied)
+                    records_all = numbered + [dict(r) for r in records_all]
+                else:
+                    records_all = [dict(r) for r in pre]
                 stamp = (stamp,) + tuple(_dialog_file_stamp(safe_task_path(name, suffix))
                                           for suffix in (".log", ".answer", ".original.prompt"))
     last_seq = records_all[-1]["seq"] if records_all else 0
@@ -3502,8 +3532,10 @@ class H(BaseHTTPRequestHandler):
             if raw_limit and not (raw_limit.isascii() and raw_limit.isdigit() and len(raw_limit) <= 6):
                 return self._send(400, json.dumps({"error": "limit must be a positive integer"}))
             for raw_seq in (raw_after, raw_before):
-                if raw_seq and not (raw_seq.isascii() and raw_seq.isdigit() and len(raw_seq) <= 12):
-                    return self._send(400, json.dumps({"error": "after/before must be non-negative integers"}))
+                digits = raw_seq[1:] if raw_seq.startswith("-") else raw_seq
+                if raw_seq and not (raw_seq.isascii() and digits.isdigit() and len(digits) <= 12):
+                    # merged pre-journal records legitimately carry seq <= 0 (R3-2)
+                    return self._send(400, json.dumps({"error": "after/before must be integers"}))
             if full or since or "offset" in q:
                 # Legacy step payload (pre-C2 frontend / "show whole dialog").
                 try:

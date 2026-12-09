@@ -134,6 +134,28 @@ class HandoffTests(unittest.TestCase):
         self.assertNotIn("answer 0 ", body)                    # only last N
         self.assertNotIn("finished task beta", body)           # completed todo filtered
 
+    def test_dialog_items_prepends_prejournal_history(self):
+        from neoxider_agents.dialog import DialogJournal
+        from neoxider_agents.state import Store
+        self.write_meta()
+        self.path(".original.prompt").write_text("first ask", encoding="utf-8")
+        log = ["", "========== [run] %s | task=demo engine=codex session=s-1 ==========" % stamp(START),
+               "> PROMPT:", "first ask", MARK, MARK, "first answer",
+               "========== [reply] %s | task=demo engine=codex session=s-1 ==========" % stamp(START + 300),
+               "> ANSWER:", "Message #3:", "second ask", MARK, MARK, "second answer"]
+        self.path(".log").write_text("\n".join(log) + "\n", encoding="utf-8")
+        store = Store(str(self.state))
+        journal = DialogJournal(store, "demo")
+        journal.begin_turn("third ask", source="send")
+        journal.feed(None, "third answer")
+        journal.turn_end("done", 0)
+        items = handoff.dialog_items(store, "demo")
+        got = [(item["role"], item["text"].strip()) for item in items]
+        self.assertEqual(got, [("user", "first ask"), ("assistant", "first answer"),
+                               ("user", "second ask"), ("assistant", "second answer"),
+                               ("user", "third ask"), ("assistant", "third answer")])
+        self.assertEqual([text for _role, text in got].count("third ask"), 1)
+
     def test_fallback_transcript_without_journal(self):
         self.write_meta()
         original = "Build the fallback thing."
