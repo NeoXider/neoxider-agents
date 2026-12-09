@@ -193,10 +193,10 @@ function updateComposer(task) {
   if (!live) queue.checked = false;
   const sendNow = live && !queue.checked;
   const caps = (typeof dlgCapabilities !== "undefined" && dlgCapabilities) || task.capabilities || {};
-  $("#answer").placeholder = t(live ? (sendNow ? "composer.ph_now" : "composer.ph_queue") : "composer.ph_resume");
-  const sendKey = !live ? "chat.send_message" : !sendNow ? "composer.send_after_turn"
-    : caps.supports_steer ? "composer.send_plain"
-    : caps.supports_interrupt ? "composer.send_interrupt" : "composer.send_delivers_after";
+  // placeholder and button label share the ONE capability rule (util.sendCapabilityBranch)
+  const branch = !live ? null : !sendNow ? "after" : sendCapabilityBranch(caps);
+  $("#answer").placeholder = t(live ? "composer.ph_" + branch : "composer.ph_resume");
+  const sendKey = !live ? "chat.send_message" : "composer.send_" + branch;
   $("#btn-reply").textContent = t(sendKey);
   $("#btn-reply").title = t(sendKey);
 }

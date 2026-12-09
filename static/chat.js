@@ -483,7 +483,7 @@ function mergeDialogPayload(d, opts = {}) {
   merged.has_more_after = !!d.has_more_after;
   if (dlgRecordsMode) {
     merged.offset = dlgFirstSeq > 0 ? dlgFirstSeq - 1 : (d.offset || 0);
-    merged.has_more = d.has_more_before != null ? !!d.has_more_before : (dlgFirstSeq > 1 || !!d.has_more);
+    merged.has_more = dialogEarlierCount(merged) > 0;
     merged.total_steps = d.total_steps ?? steps.length;
   }
   if (merged.capabilities) dlgCapabilities = merged.capabilities;
@@ -625,17 +625,33 @@ function partialIsDuplicatesStep(d) {
     b.type === "text" && normDlgText(b.text) && (normDlgText(b.text).includes(cand) || cand.includes(normDlgText(b.text)))));
 }
 
+/* Records/steps actually earlier than what is rendered (0 = nothing earlier, so no
+   phantom paging controls). Records: has_more_before/first_seq vs rendered head;
+   steps (legacy): offset into the full step list. */
+function dialogEarlierCount(d) {
+  if (!d || dlgFull) return 0;
+  if (d.has_more_before != null || d.first_seq != null || Array.isArray(d.records)) {
+    if (d.has_more_before === false) return 0;
+    return Math.max(0, (d.first_seq ?? dlgFirstSeq ?? 1) - 1);
+  }
+  if (dlgRecordsMode) return Math.max(0, (dlgFirstSeq || 1) - 1);
+  return d.has_more === false ? 0 : Math.max(0, d.offset || 0);
+}
+
 /* Ordered top-level blocks for reconciliation. Step blocks carry their step for segment
    building; everything else is an html block keyed so its node survives polls. */
 function chatBlocks(task, d) {
   dlgBlocks = new Map();
   const live = isLive(d.state), blocks = [];
   const optimistic = optimisticVisible(task.name, d.steps, d.pending);
-  const handoffFrom = task.handoff_from || d.handoff_from;
-  if (handoffFrom) blocks.push({key: "handoff-from", html: `<details class="handoff-card"><summary><button type="button" class="linkbtn" data-goto-handoff="${esc(handoffFrom)}">↩ ${esc(t("handoff.continued_from").replace("{name}", handoffFrom))}</button></summary><div class="subtitle">${esc(t("handoff.continued_from_hint").replace("{name}", handoffFrom))}</div></details>`});
-  if (d.has_more && !dlgFull) {
-    blocks.push({key: "earlier", html: `<div class="earlier">${dlgLimit < 1000 || dlgRecordsMode ? `<button class="mini" data-load-earlier>${esc(t("chat.load_earlier").replace("{n}", d.offset))}</button>` : ""}
-      <button class="mini ghost" data-show-whole>${esc(t("chat.show_whole").replace("{n}", d.total_steps))}</button></div>`});
+  const earlierCount = dialogEarlierCount(d);
+  if (earlierCount > 0) {
+    const showWhole = d.total_steps == null || d.steps.length < d.total_steps || dlgRecordsMode;
+    const loadBtn = dlgRecordsMode || dlgLimit < 1000
+      ? `<button class="mini" data-load-earlier>${esc(t("chat.load_earlier").replace("{n}", earlierCount))}</button>` : "";
+    const wholeBtn = showWhole
+      ? `<button class="mini ghost" data-show-whole>${esc(t("chat.show_whole").replace("{n}", d.total_steps))}</button>` : "";
+    if (loadBtn || wholeBtn) blocks.push({key: "earlier", html: `<div class="earlier">${loadBtn}${wholeBtn}</div>`});
   }
   const last = d.steps[d.steps.length - 1];
   for (const st of d.steps) blocks.push({key: "step:" + (st.seq ?? st.i), step: st, lastLive: live && st === last});
@@ -739,9 +755,33 @@ function reconcileChat(task, d, box) {
   reconcileChildren(box, nodes);
 }
 
+/* Continued-from card is PINNED outside the reconciled #chat container (r9): rendered
+   deterministically from task-row/payload handoff_from on every header/dialog render,
+   so incremental records updates can never drop it. innerHTML is only rewritten when
+   the source actually changes (collapsed default + user-opened state preserved). */
+let lastHandoffPinHtml = null;
+function updateHandoffPin(task, d) {
+  const pin = typeof document !== "undefined" ? document.querySelector("#handoff-pin") : null;
+  if (!pin) return;
+  const from = (task && task.handoff_from) || (d && d.handoff_from) || "";
+  if (!from) {
+    if (lastHandoffPinHtml !== null) { pin.innerHTML = ""; lastHandoffPinHtml = null; }
+    pin.hidden = true;
+    return;
+  }
+  pin.hidden = false;
+  const html = `<details class="handoff-card"><summary><button type="button" class="linkbtn" data-goto-handoff="${esc(from)}">↩ ${esc(t("handoff.continued_from").replace("{name}", from))}</button></summary><div class="subtitle">${esc(t("handoff.continued_from_hint").replace("{name}", from))}</div></details>`;
+  if (html !== lastHandoffPinHtml) { pin.innerHTML = html; lastHandoffPinHtml = html; }
+}
+document.querySelector("#handoff-pin")?.addEventListener("click", event => {
+  const el = event.target.closest?.("[data-goto-handoff]");
+  if (el) select(el.dataset.gotoHandoff);
+});
+
 function rebuildChat(opts) {
   const task = CURRENT_TASKS.get(SEL) || dlgPreviewTask;
   if (!task || !dlgData || dlgData.name !== task.name) return;
+  updateHandoffPin(task, dlgData);
   const box = $("#chat");
   if (chatNearBottom(box)) dlgStickBottom = true;
   const prevHeight = box.scrollHeight, prevTop = box.scrollTop;
@@ -798,6 +838,7 @@ function renderChatHeader(task) {
   const header = html + (paths.length ? `<dl class="task-paths">${paths.map(([label, path]) =>
     `<dt>${esc(label)}</dt><dd><code>${esc(path)}</code></dd>`).join("")}</dl>` : "");
   if (header !== lastChatHeader) $("#chead").innerHTML = lastChatHeader = header;
+  updateHandoffPin(task, dlgData);
 }
 
 $("#chead").addEventListener("click", event => {
@@ -815,7 +856,7 @@ $("#chead").addEventListener("click", event => {
 });
 
 function resetDialogState() {
-  dlgData = null; dlgLastSeq = 0; dlgFirstSeq = 0; dlgRevisionHint = "";
+  dlgData = null; dlgLastSeq = 0; dlgFirstSeq = 0; dlgRevisionHint = ""; lastHandoffPinHtml = null;
   dlgRecords.clear(); dlgRecordsMode = false; dlgCapabilities = null;
   dlgStepCache = new Map(); dlgStickBottom = true; dlgActivityOpen = false;
 }
@@ -884,10 +925,10 @@ async function loadThread(task, opts = {}) {
       fullForRequest !== dlgFull || limitForRequest !== dlgLimit) return;
   clockSkew = (d.now || Date.now() / 1000) - Date.now() / 1000;
   if (d.unchanged) return;
-  dlgHasMore = d.has_more_before != null ? !!d.has_more_before : (d.first_seq ? d.first_seq > 1 : !!d.has_more);
   const pendingKey = (d.pending || []).map(p => p.sequence + "/" + (p.receipt_state || "") + (p.inflight ? "i" : "")).join(",");
   const first = !dlgData;
   const merged = mergeDialogPayload(d, {beforeSeq, replace: fullForRequest || modeChanged || undefined});
+  dlgHasMore = dialogEarlierCount(merged) > 0;
   const key = [merged.revision || "", dlgLastSeq, pendingKey, merged.state || "", dlgRecords.size].join(":");
   if (key === lastLog && !first && !beforeSeq) { dlgData = {...merged, requestQuery: query, _fetchMode: fetchMode}; return; }
   lastLog = key;

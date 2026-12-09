@@ -168,6 +168,8 @@ label.chk.disabled{opacity:.5;cursor:default}
 .storage-table{width:100%;border-collapse:collapse;font-size:12px}
 .storage-table th,.storage-table td{padding:3px 4px;text-align:left;border-bottom:1px solid var(--line)}
 .errtext{color:var(--err);min-height:1em}
+#handoff-pin{padding:8px 14px 0}
+#handoff-pin .handoff-card{max-width:none}
 #tabview-bridge.on{overflow:auto}
 .apiwrap{max-width:760px;margin:0 auto;padding:16px;width:100%}
 .apiwrap .subtitle{color:var(--dim);font-size:12px;margin:0 0 10px}

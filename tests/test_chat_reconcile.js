@@ -233,6 +233,68 @@ assert.equal(run(`dlgData.steps.map(s => s.prompt).join("|")`), beforeSteps);
   assert.match(htmlParity, /<details class="chat-activity">/, "records-mode activity renders in collapsed details");
   assert.ok(htmlParity.includes("booted"), "payload activity rows rendered");
 
+  // r9 defect1: phantom paging controls gated on real earlier count
+  context.__taskRef = {name: "orch", engine: "codex", state: "running"};
+  const cntOf = obj => { context.__cntD = obj; return run("dialogEarlierCount(__cntD)"); };
+  const htmlOf = obj => { context.__cntD = obj; return run("chatHtml(__taskRef, __cntD)"); };
+  const oneStep = {i: 0, kind: "run", prompt: "x", blocks: []};
+  let d = {name: "orch", state: "running", steps: [oneStep], pending: [], has_more_before: false, first_seq: 1, has_more: true, total_steps: 1, offset: 0};
+  assert.equal(cntOf(d), 0, "records first_seq=1/no has_more_before -> 0 earlier");
+  assert.ok(!htmlOf(d).includes("data-load-earlier") && !htmlOf(d).includes("data-show-whole"), "no phantom paging controls at 0 earlier");
+  d = {...d, has_more_before: true, first_seq: 41};
+  assert.equal(cntOf(d), 40, "records earlier count = first_seq-1");
+  assert.ok(htmlOf(d).includes("data-load-earlier") && htmlOf(d).includes("data-show-whole"), "controls shown when earlier exist");
+  run("dlgRecordsMode = false");
+  d = {name: "orch", state: "running", steps: [oneStep], pending: [], offset: 0, total_steps: 1, has_more: true};
+  assert.equal(cntOf(d), 0, "steps offset=0 -> 0 earlier even if has_more set");
+  assert.ok(!htmlOf(d).includes("data-load-earlier") && !htmlOf(d).includes("data-show-whole"), "whole-dialog hidden when already all shown (steps)");
+  d = {name: "orch", state: "running", steps: [oneStep, {...oneStep, i: 1}], pending: [], offset: 30, total_steps: 32, has_more: true};
+  assert.equal(cntOf(d), 30, "steps earlier count = offset");
+  assert.ok(htmlOf(d).includes("data-load-earlier") && htmlOf(d).includes("data-show-whole"), "steps paging shown when earlier exist");
+  run("dlgRecordsMode = true");
+
+  // r9 defect2: continued-from pin survives incremental records updates, outside #chat
+  run(`CURRENT_TASKS.get("orch").handoff_from = "src";
+    dlgData = mergeDialogPayload({name: "orch", state: "running", revision: "pin1", pending: [],
+      records: [{seq: 452, turn: 0, kind: "assistant", text: "pincheck"}]}, {}); rebuildChat({});`);
+  const pinEl = elements["#handoff-pin"];
+  assert.equal(pinEl.hidden, false, "pin visible on first render");
+  assert.ok(pinEl.innerHTML.includes("handoff.continued_from") && pinEl.innerHTML.includes('data-goto-handoff="src"'), "pin card links to source");
+  const pinHtml1 = pinEl.innerHTML;
+  run(`dlgData = mergeDialogPayload({name: "orch", state: "running", revision: "pin2", pending: [],
+    records: [{seq: 453, turn: 0, kind: "assistant", text: "more"}]}, {}); rebuildChat({});`);
+  assert.equal(pinEl.hidden, false, "pin still visible after incremental update");
+  assert.equal(pinEl.innerHTML, pinHtml1, "pin node content untouched by records reconciliation");
+  assert.ok(!box.children.includes(pinEl), "pin lives outside the reconciled chat container");
+  assert.ok(!collectHtml(box).includes("handoff-card"), "continued card not part of chat blocks anymore");
+
+  // r9 defect3: ONE capability rule drives placeholder AND button label
+  for (const [caps, branch] of [[{supports_steer: true}, "steer"], [{supports_interrupt: true}, "interrupt"], [{}, "after"], [null, "after"]]) {
+    context.__caps = caps;
+    run(`dlgCapabilities = null; CURRENT_TASKS.get("orch").capabilities = __caps; $("#r-queue").checked = false;
+      updateComposer(CURRENT_TASKS.get("orch"));`);
+    assert.equal(elements["#answer"].placeholder, "composer.ph_" + branch, "placeholder follows capability rule: " + branch);
+    assert.equal(elements["#btn-reply"].textContent, "composer.send_" + branch, "button label follows same rule: " + branch);
+  }
+  run(`CURRENT_TASKS.get("orch").capabilities = {supports_steer: true}; $("#r-queue").checked = true;
+    updateComposer(CURRENT_TASKS.get("orch"));`);
+  assert.equal(elements["#answer"].placeholder, "composer.ph_after", "explicit queue overrides to after-turn wording");
+  run(`$("#r-queue").checked = false;`);
+  for (const loc of ["en", "ru"]) {
+    const dict = JSON.parse(fs.readFileSync(path.join(__dirname, "../locales", loc + ".json"), "utf8"));
+    for (const k of ["composer.ph_steer", "composer.ph_interrupt", "composer.ph_after",
+      "composer.send_steer", "composer.send_interrupt", "composer.send_delivers_after",
+      "fleet.send_steer", "fleet.send_interrupt", "fleet.send_delivers_after"]) {
+      assert.ok(typeof dict[k] === "string" && dict[k].length > 0, loc + " has " + k);
+    }
+    if (loc === "en") {
+      assert.ok(dict["composer.ph_steer"].includes("delivers into the running turn"));
+      assert.ok(dict["composer.ph_interrupt"].includes("interrupts the turn and delivers now"));
+      assert.ok(dict["composer.ph_after"].includes("delivers after this turn"));
+      assert.ok(dict["fleet.send_steer"].includes("Delivers into the running turn"));
+    }
+  }
+
   // B19 stable fleet consumer
   run(`localStorage.removeItem("agentgui_fleet_consumer");`);
   const c1 = run("stableConsumerId()"), c2 = run("stableConsumerId()");
