@@ -386,6 +386,12 @@ Path.read_text = block_control
         self.until(lambda: not pid_alive(child))
         if os.name == "nt":
             # B3: the dead owner is reconciled persistently as stopped/launcher died.
+            # N10a: age the meta/live files past the 120 s freshness guard first.
+            stale = time.time() - 300
+            for suffix in (".meta", ".live.json"):
+                meta_path = self.store.path("task", suffix)
+                if meta_path.exists():
+                    os.utime(meta_path, (stale, stale))
             self.assertIn("launcher died", self.okay("status", "task"))
         self.assertIn("■ STOPPED", self.okay("result", "task"))
         self.okay("send", "task", "--no-progress", "RECOVER")

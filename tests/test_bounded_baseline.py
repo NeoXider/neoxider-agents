@@ -478,6 +478,11 @@ class BoundedBaselineTests(unittest.TestCase):
         # (state=stopped, reason="launcher died") — no snapshot, no record_stop.
         meta = dict(state='running', core_version='2', pid='99999999', provider_pid='', dir=self.work.as_posix())
         self.store.update('task', **meta)
+        stale = time.time() - 300  # N10a: reconcile skips recently-written meta/live files
+        for suffix in ('.meta', '.live.json'):
+            path = self.store.path('task', suffix)
+            if path.exists():
+                os.utime(path, (stale, stale))
         with mock.patch.object(reporting, 'snapshot', side_effect=AssertionError('read path snapshot')), \
                 mock.patch.object(lifecycle, 'record_stop', side_effect=AssertionError('read path record_stop')):
             start = time.perf_counter()

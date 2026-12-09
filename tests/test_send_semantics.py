@@ -291,11 +291,20 @@ class SendSemanticsTests(unittest.TestCase):
         self.assertFalse(self.store.inbox("task"))
         self.assertNotIn("last_send_error", self.store.read("fixture"))
 
+    def _age_meta(self, name, seconds=300):
+        """Backdate .meta/.live.json so the N10a freshness guard lets reconcile run."""
+        stamp = time.time() - seconds
+        for suffix in (".meta", ".live.json"):
+            path = self.store.path(name, suffix)
+            if path.exists():
+                os.utime(path, (stamp, stamp))
+
     # B3 core: dead core owner is reconciled persistently, exactly once.
     def test_effective_persists_dead_owner_reconcile_once(self):
         pid, stamp = self.dead_pid()
         self.store.update("task", state="running", core_version="2", engine="fixture", session="ses_saved",
                           dir=self.work.as_posix(), pid=pid, pid_start=stamp, provider_pid="")
+        self._age_meta("task")
         self.assertEqual(lifecycle.effective(self.store, "task"), "stopped")
         meta = self.store.read("task")
         self.assertEqual(meta.get("state"), "stopped")
@@ -509,6 +518,92 @@ class SendSemanticsTests(unittest.TestCase):
         self.assertIn('"sequence": 1', steer)
         self.assertEqual(len(self.store.inbox("task")), 1)
         self.assertEqual(self.store.receipt("task", 1)["delivery_status"], "pending")
+
+
+    # N5: stop() bounds the wait for a live-but-nonpolling owner, then kills the
+    # provider tree and the owner and records the stop exactly once.
+    def test_stop_bounded_force_kills_live_nonpolling_owner(self):
+        owner = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], **hidden_kwargs())
+        provider = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], **hidden_kwargs())
+        for proc in (owner, provider):
+            self.addCleanup(lambda p=proc: p.poll() is None and (p.kill(), p.wait(timeout=5)))
+        self.store.update("task", state="running", core_version="2", engine="fixture", session="ses_saved",
+                          dir=self.work.as_posix(), pid=owner.pid, pid_start=pid_stamp(owner.pid),
+                          provider_pid=provider.pid, provider_start=pid_stamp(provider.pid),
+                          generation="gen1", activity_epoch=time.time())
+        started = time.monotonic()
+        with patch.dict(os.environ, {"AGENT_STOP_WAIT_SEC": "1"}), contextlib.redirect_stdout(io.StringIO()):
+            code = lifecycle.stop(self.store, "task")
+        elapsed = time.monotonic() - started
+        self.assertEqual(code, 0)
+        self.assertLess(elapsed, 20)
+        for proc in (owner, provider):
+            proc.wait(timeout=10)
+            self.assertIsNotNone(proc.poll())
+        meta = self.store.read("task")
+        self.assertEqual(meta.get("state"), "stopped")
+        history = self.store.path("task", ".history.jsonl")
+        stop_rows = [line for line in history.read_text(encoding="utf-8").splitlines() if '"stop"' in line] \
+            if history.exists() else []
+        self.assertEqual(len(stop_rows), 1, stop_rows)
+
+    # N14: stop() on an admission-queued task stops it (no live turn to poll control).
+    def test_stop_queued_task_stops_it(self):
+        owner = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], **hidden_kwargs())
+        self.addCleanup(lambda: owner.poll() is None and (owner.kill(), owner.wait(timeout=5)))
+        self.store.update("task", state="queued", core_version="2", engine="fixture", session="",
+                          dir=self.work.as_posix(), pid=owner.pid, pid_start=pid_stamp(owner.pid),
+                          generation="gen1", activity_epoch=time.time())
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = lifecycle.stop(self.store, "task")
+        self.assertEqual(code, 0)
+        self.assertNotIn("already queued", out.getvalue())
+        owner.wait(timeout=10)
+        self.assertIsNotNone(owner.poll())
+        self.assertEqual(self.store.read("task").get("state"), "stopped")
+
+    # N10a: reconcile never persists stopped while meta/live were written recently;
+    # once stale, the same dead owner reconciles exactly as before.
+    def test_reconcile_skips_recently_written_meta(self):
+        pid, stamp = self.dead_pid()
+        self.store.update("task", state="running", core_version="2", engine="fixture", session="ses_saved",
+                          dir=self.work.as_posix(), pid=pid, pid_start=stamp, provider_pid="")
+        self.assertEqual(lifecycle.effective(self.store, "task"), "stopped")  # computed, not persisted
+        self.assertEqual(self.store.read("task").get("state"), "running")
+        self._age_meta("task")
+        self.assertEqual(lifecycle.effective(self.store, "task"), "stopped")
+        self.assertEqual(self.store.read("task").get("state"), "stopped")
+        self.assertEqual(self.store.read("task").get("reason"), "launcher died")
+
+    # N10c: a live owner that sees its own persisted "launcher died" reconcile
+    # rewrites state=running and continues; a genuine stop still applies.
+    def test_owner_rewrites_running_on_launcher_died_reconcile(self):
+        from neoxider_agents.runtime import Turn
+        self.store.update("task", state="stopped", reason="launcher died", generation="gen1")
+        turn = Turn.__new__(Turn)
+        turn.store, turn.name = self.store, "task"
+        turn.action, turn.reason, turn.by = None, "", ""
+        turn.apply_control_locked(self.store.read("task"))
+        self.assertIsNone(turn.action)
+        self.assertEqual(self.store.read("task").get("state"), "running")
+        self.store.update("task", state="stopped", reason="stopped by orchestrator", stopped_by="gui")
+        turn.apply_control_locked(self.store.read("task"))
+        self.assertEqual(turn.action, "stop")
+
+    # N10b: pid_alive treats OpenProcess access-denied (error 5) as alive,
+    # while a missing process (error 87) stays dead. (Windows only.)
+    def test_pid_alive_access_denied_is_alive(self):
+        if os.name != "nt":
+            self.skipTest("windows pid_alive")
+        import ctypes
+        from neoxider_agents import windows
+        with patch.object(windows, "OpenProcess", return_value=None), \
+                patch.object(ctypes, "get_last_error", return_value=5):
+            self.assertTrue(windows.pid_alive(424242))
+        with patch.object(windows, "OpenProcess", return_value=None), \
+                patch.object(ctypes, "get_last_error", return_value=87):
+            self.assertFalse(windows.pid_alive(424242))
 
 
 if __name__ == "__main__":

@@ -106,7 +106,10 @@ def pid_stamp(pid):
 def pid_alive(pid, stamp=""):
     handle = OpenProcess(PROCESS_QUERY | SYNCHRONIZE, False, int(pid))
     if not handle:
-        return False
+        # N10b: ERROR_ACCESS_DENIED means the process exists but is unobservable
+        # from here; treating it as dead would let a reader reconcile (stop) a
+        # healthy task. A missing process (ERROR_INVALID_PARAMETER) stays dead.
+        return ctypes.get_last_error() == 5
     try:
         return WaitForSingleObject(handle, 0) == 258 and (not stamp or creation_stamp(handle) == str(stamp))
     finally:
