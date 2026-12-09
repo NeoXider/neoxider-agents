@@ -628,6 +628,8 @@ class Turn:
                 meta = self.store.read(self.name)
                 self.apply_control_locked(meta)
                 if self.action:
+                    if server is not None and callable(getattr(server, "close", None)):
+                        server.close()  # a launch may hold a connection to its shared server
                     return 130, output_filter, self.action, self.reason, self.by
                 if server is not None:
                     self.tree = server.start(self.prompt, env)

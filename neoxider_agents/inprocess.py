@@ -7,7 +7,7 @@ LineStream. InProcessTree/InProcessProcess expose the subset of `process.Process
 returncode, stdout.read1), so watchdogs, control polling, logs and the dialog journal stay the same.
 
 A turn object provides: `stdout` (LineStream), `thread`, `alive()`, `abort()`, `returncode` and
-`label`. The provider "process" is the owner itself, so a forced kill of the provider pid ends the
+`label`, and optionally `join(timeout)` when stopping involves more than its thread. The provider "process" is the owner itself, so a forced kill of the provider pid ends the
 owner, which is what a forced stop does anyway.
 """
 import os
@@ -66,7 +66,7 @@ class InProcessProcess:
         return self.returncode
 
     def wait(self, timeout=None):
-        self.turn.thread.join(timeout)
+        (getattr(self.turn, "join", None) or self.turn.thread.join)(timeout)
         if self.turn.alive():
             import subprocess
             raise subprocess.TimeoutExpired(self.turn.label, timeout)
@@ -104,5 +104,5 @@ class InProcessTree:
         _trees.discard(self)
         if self.turn.alive():
             self.turn.abort()
-            self.turn.thread.join(5)
+            (getattr(self.turn, "join", None) or self.turn.thread.join)(5)
         self.turn.stdout.close()

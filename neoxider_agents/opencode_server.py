@@ -20,6 +20,7 @@ import http.client
 import json
 import os
 import queue
+import re
 import socket
 import threading
 import time
@@ -40,6 +41,9 @@ EVENT_TYPES = (
 QUESTION_CANCELLED = ("This non-interactive run cannot ask the user questions, so the question was cancelled. "
                       "Continue without an answer; make reasonable assumptions and state them.")
 ABORTED = 130
+# The server API versions (major, minor) this transport was written against and verified on (OpenCode 2.4.0).
+# A service outside this range runs the turn on the per-task `opencode run` client instead.
+SUPPORTED_SERVER_VERSIONS = ((2, 4),)
 
 
 class ServerUnavailable(RuntimeError):
@@ -91,10 +95,18 @@ def split_model(model, effort=""):
     return ref
 
 
+SECRET_NAME = re.compile(r"(?:^|_)(?:TOKEN|SECRET|PASSWORD|PASSWD|KEY|APIKEY|CREDENTIALS?|COOKIE|PRIVATE)(?:_|$)",
+                         re.IGNORECASE)
+
+
 def session_environment(env):
-    """The variables `opencode run` hands a service session: the client environment without passwords."""
+    """The task variables handed to the service session, without secret-looking names.
+
+    `opencode run` uploads its whole environment; here API keys, tokens, passwords, cookies and credentials
+    stay out of the session (the service keeps its own environment for them), so they are never stored
+    as session variables or sent to a remote server."""
     return {str(key): str(value) for key, value in (env or {}).items()
-            if value is not None and key not in PASSWORD_KEYS}
+            if value is not None and key not in PASSWORD_KEYS and not SECRET_NAME.search(str(key))}
 
 
 class Client:
@@ -114,6 +126,29 @@ class Client:
         if password:
             token = base64.b64encode(("opencode:%s" % password).encode("utf-8")).decode("ascii")
             self.headers["Authorization"] = "Basic " + token
+        self._lock = threading.Lock()
+        self._active = set()
+
+    def clone(self, timeout=None):
+        """A second client of the same server with its own (interruptible) connections."""
+        twin = Client.__new__(Client)
+        twin.__dict__.update(self.__dict__)
+        twin.timeout = self.timeout if timeout is None else timeout
+        twin._lock = threading.Lock()
+        twin._active = set()
+        return twin
+
+    def interrupt(self):
+        """Shut down every call in flight; their callers get ServerUnavailable at once."""
+        with self._lock:
+            connections = list(self._active)
+        for connection in connections:
+            sock = getattr(connection, "sock", None)
+            if sock is not None:
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
 
     def connection(self, timeout=None):
         factory = http.client.HTTPSConnection if self.scheme == "https" else http.client.HTTPConnection
@@ -132,6 +167,8 @@ class Client:
             payload = json.dumps(body, ensure_ascii=False).encode("utf-8")
             headers["Content-Type"] = "application/json"
         connection = self.connection(timeout)
+        with self._lock:
+            self._active.add(connection)
         try:
             connection.request(method, self.path(path, query), body=payload, headers=headers)
             response = connection.getresponse()
@@ -139,6 +176,8 @@ class Client:
         except (OSError, http.client.HTTPException) as error:
             raise ServerUnavailable("%s %s: %s" % (method, path, error)) from error
         finally:
+            with self._lock:
+                self._active.discard(connection)
             connection.close()
         text = raw.decode("utf-8", "replace")
         if response.status >= 400:
@@ -241,9 +280,17 @@ def _content_text(content):
 class ServerTurn:
     """One prompt on the shared server, run on a thread; emits `opencode run --format json` lines."""
 
+    # In-loop lookups get a short budget: the thread must notice a stop quickly and never hang on one call.
+    CALL_TIMEOUT = 15.0
+    CANCEL_TIMEOUT = 2.0
+    CANCEL_BUDGET = 4.0
+    PROBE_EVERY = 15.0
+    MAX_RECONNECTS = 5
+
     def __init__(self, client, model, effort, directory, session, prompt, env, agent="", thinking=False,
                  auto=True, poll=2.0):
         self.client = client
+        self.cancel_client = client.clone(timeout=self.CANCEL_TIMEOUT)
         self.model = model
         self.effort = effort
         self.directory = str(Path(directory).resolve()) if directory else os.getcwd()
@@ -259,6 +306,10 @@ class ServerTurn:
         self.session_id = ""
         self.inbox_id = ""
         self.admitted = 0.0
+        self.prompt_sent = False
+        self.settled = False
+        self.quiet_probes = 0
+        self.stats = {"events": 0, "own": 0, "lookups": 0}
         self.promoted = False
         self.failure = None
         self.outcomes = []
@@ -268,6 +319,9 @@ class ServerTurn:
         self.events = queue.Queue()
         self.stream = None
         self.aborting = threading.Event()
+        self.cancel_lock = threading.Lock()
+        self.cancelled = False
+        self.cancel_thread = None
         self.label = "opencode-server"
         self.thread = threading.Thread(target=self._main, daemon=True, name="opencode-server-turn")
         self._steps = {}
@@ -282,11 +336,27 @@ class ServerTurn:
         return self
 
     def abort(self):
+        """Stop now: unblock the turn thread and interrupt the session from a separate thread.
+
+        WHY not on the turn thread: it may sit in a blocking HTTP call; the runner waits only 5 s."""
+        if self.aborting.is_set():
+            return
         self.aborting.set()
         self.events.put(None)
+        self.client.interrupt()
+        if self.stream is not None:
+            self.stream.close()
+        self.cancel_thread = threading.Thread(target=self._cancel, daemon=True, name="opencode-server-cancel")
+        self.cancel_thread.start()
 
     def alive(self):
-        return self.thread.is_alive()
+        return self.thread.is_alive() or bool(self.cancel_thread and self.cancel_thread.is_alive())
+
+    def join(self, timeout=None):
+        deadline = None if timeout is None else time.monotonic() + timeout
+        self.thread.join(timeout)
+        if self.cancel_thread is not None:
+            self.cancel_thread.join(None if deadline is None else max(0.0, deadline - time.monotonic()))
 
     # -- output --------------------------------------------------------------
     def emit(self, kind, timestamp, **fields):
@@ -303,23 +373,60 @@ class ServerTurn:
         try:
             code = self._turn()
         except ServerError as error:
-            self.emit("error", None, error={"type": "server", "message": str(error), "status": error.status})
+            if not self.aborting.is_set():
+                self.emit("error", None, error={"type": "server", "message": str(error), "status": error.status})
         except ServerUnavailable as error:
-            self.emit("error", None, error={"type": "transport", "message": "OpenCode server unreachable: %s" % error})
+            if not self.aborting.is_set():
+                self.emit("error", None, error={"type": "transport",
+                                                "message": "OpenCode server unreachable: %s" % error})
         except Exception as error:  # the facade must always settle; the runner reads the exit code
             self.emit("error", None, error={"type": "unknown", "message": "%s: %s" % (type(error).__name__, error)})
         finally:
             if self.stream is not None:
                 self.stream.close()
+            if self.stats["events"]:
+                # Fan-out telemetry: every owner reads the type-filtered events of every session on the service.
+                self.note("events received %(events)d, for this session %(own)d, session lookups %(lookups)d"
+                          % self.stats)
+            if self.prompt_sent and not self.settled and not self.aborting.is_set():
+                # WHY: any exit after the prompt reached the server that did not see the session finish
+                # interrupts it; otherwise the session keeps running unattended (and a retry would run twice).
+                self._cancel()
             self.returncode = ABORTED if self.aborting.is_set() and code != 0 else code
             self.stdout.close()
+
+    def _call(self, method, path, body=None, query=None, timeout=None):
+        """One server call that a stop interrupts at once.
+
+        WHY a helper thread: a socket read blocked in another thread does not wake on Windows when the socket
+        is shut down, and the runner gives a stopped turn only 5 s; the abandoned call ends by its timeout."""
+        if self.aborting.is_set():
+            raise ServerUnavailable("stopped")
+        result, done = {}, threading.Event()
+
+        def work():
+            try:
+                result["value"] = self.client.call(method, path, body, query=query,
+                                                   timeout=self.CALL_TIMEOUT if timeout is None else timeout)
+            except BaseException as error:  # handed to the waiting turn thread
+                result["error"] = error
+            finally:
+                done.set()
+
+        threading.Thread(target=work, daemon=True, name="opencode-server-call").start()
+        while not done.wait(0.1):
+            if self.aborting.is_set():
+                raise ServerUnavailable("stopped")
+        if "error" in result:
+            raise result["error"]
+        return result["value"]
 
     def _session(self):
         model = split_model(self.model, self.effort)
         info = None
         if self.session:
             try:
-                info = self.client.call("GET", "/api/session/" + urllib.parse.quote(self.session)).get("data")
+                info = self._call("GET", "/api/session/" + urllib.parse.quote(self.session)).get("data")
             except ServerError as error:
                 if error.status != 404:
                     raise
@@ -332,96 +439,173 @@ class ServerTurn:
                 body["model"] = model
             if self.agent:
                 body["agent"] = self.agent
-            info = self.client.call("POST", "/api/session", body).get("data") or {}
+            info = self._call("POST", "/api/session", body, timeout=60).get("data") or {}
         self.session_id = str(info.get("id") or "")
         if not self.session_id:
             raise ServerError(500, "session create returned no id")
         self.ancestry[self.session_id] = True
         self.job_sessions.add(self.session_id)
         sid = urllib.parse.quote(self.session_id)
-        self.client.call("PUT", "/api/session/%s/environment" % sid, {"variables": session_environment(self.env)})
+        if not created:
+            self._settle_orphan()
+        self._call("PUT", "/api/session/%s/environment" % sid, {"variables": session_environment(self.env)}, timeout=60)
         if not created:
             if self.agent:
-                self.client.call("POST", "/api/session/%s/agent" % sid, {"agent": self.agent})
+                self._call("POST", "/api/session/%s/agent" % sid, {"agent": self.agent}, timeout=60)
             if model:
-                self.client.call("POST", "/api/session/%s/model" % sid, {"model": model})
+                self._call("POST", "/api/session/%s/model" % sid, {"model": model}, timeout=60)
 
-    def _reader(self, stream):
+    def _settle_orphan(self):
+        """A resumed session still running an earlier execution (its owner died) is interrupted first,
+        so the new prompt never runs next to an unattended copy."""
         try:
-            for event in stream:
-                self.events.put(event)
-        finally:
-            self.events.put({"type": "_disconnected"})
+            active = self._call("GET", "/api/session/active").get("data") or {}
+        except (ServerError, ServerUnavailable):
+            return
+        if active.get(self.session_id) is None:
+            return
+        self.note("interrupting a still-running earlier execution of %s before the new prompt" % self.session_id)
+        try:
+            self._call("POST", "/api/session/%s/interrupt" % urllib.parse.quote(self.session_id), timeout=5)
+        except (ServerError, ServerUnavailable):
+            return
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and not self.aborting.is_set():
+            try:
+                if (self._call("GET", "/api/session/active").get("data") or {}).get(self.session_id) is None:
+                    return
+            except (ServerError, ServerUnavailable):
+                return
+            time.sleep(0.25)
 
-    def _subscribe(self):
-        self.stream = self.client.events()
-        first = next(iter(self.stream), None)
-        if first is None:
-            raise ServerUnavailable("event stream disconnected before prompt admission")
-        threading.Thread(target=self._reader, args=(self.stream,), daemon=True, name="opencode-server-events").start()
+    def _subscribe(self, wait=30.0):
+        """Open a new event stream on a reader thread and wait (abortably) for its first event.
+
+        Only the `server.connected` greeting is skipped; a real first event is kept."""
+        ready, state = threading.Event(), {}
+
+        def reader():
+            try:
+                stream = self.client.events()
+            except Exception as error:  # handed to the waiting turn thread
+                state["error"] = error
+                ready.set()
+                return
+            self.stream = stream
+            if self.aborting.is_set():
+                stream.close()
+            try:
+                for event in stream:
+                    if not state.get("first"):
+                        state["first"] = True
+                        ready.set()
+                        if event.get("type") == "server.connected":
+                            continue
+                    self.events.put(event)
+            finally:
+                ready.set()
+                self.events.put({"type": "_disconnected", "stream": id(stream)})
+
+        threading.Thread(target=reader, daemon=True, name="opencode-server-events").start()
+        deadline = time.monotonic() + wait
+        while not ready.wait(0.1):
+            if self.aborting.is_set():
+                raise ServerUnavailable("stopped")
+            if time.monotonic() > deadline:
+                raise ServerUnavailable("no event stream greeting within %ds" % wait)
+        if "error" in state:
+            raise state["error"]
+        if not state.get("first"):
+            raise ServerUnavailable("event stream ended before its first event")
 
     def _turn(self):
         self._session()
         if self.aborting.is_set():
             return ABORTED
         self._subscribe()
+        if self.aborting.is_set():
+            return ABORTED
         sid = urllib.parse.quote(self.session_id)
-        admission = self.client.call("POST", "/api/session/%s/prompt" % sid,
-                                     {"text": self.prompt, "delivery": "steer"}).get("data") or {}
+        self.prompt_sent = True
+        admission = self._call("POST", "/api/session/%s/prompt" % sid, {"text": self.prompt, "delivery": "steer"},
+                               timeout=60).get("data") or {}
         self.inbox_id = str(admission.get("id") or "")
         self.admitted = float(((admission.get("time") or {}).get("created")) or 0)
-        for request in self._list("/api/session/%s/permission" % sid):
+        for request in self._list("/api/session/%s/permission" % sid) or []:
             self._permission(request)
-        for form in self._list("/api/session/%s/form" % sid):
+        for form in self._list("/api/session/%s/form" % sid) or []:
             self._form(form)
-        reconnects = 0
+        reconnects, last_drop = 0, 0.0
         next_check = None
+        next_probe = time.monotonic() + self.PROBE_EVERY
         while True:
             try:
                 event = self.events.get(timeout=self.poll)
             except queue.Empty:
                 event = {}
             if self.aborting.is_set() or event is None:
-                return self._cancel()
+                return ABORTED
+            now = time.monotonic()
             kind = event.get("type")
+            if kind and kind != "_disconnected":
+                self.stats["events"] += 1
             if kind == "_disconnected":
-                if reconnects >= 3:
-                    raise ServerUnavailable("event stream disconnected during prompt execution")
+                if event.get("stream") not in (None, id(self.stream)):
+                    continue  # a stream replaced earlier
+                if now - last_drop > 120:
+                    reconnects = 0  # WHY: a healthy stretch resets the budget; only a burst of drops fails
                 reconnects += 1
+                last_drop = now
+                if reconnects > self.MAX_RECONNECTS:
+                    raise ServerUnavailable("event stream dropped %d times within two minutes" % reconnects)
                 self.stream.close()
                 time.sleep(min(2.0, 0.25 * reconnects))
                 self._subscribe()
-                next_check = time.monotonic()
+                next_probe = time.monotonic()  # whatever happened in the gap is read back from the server
                 continue
             if kind:
-                done = self._event(event)
-                if done:
-                    next_check = time.monotonic()
-            if next_check is not None and time.monotonic() >= next_check:
+                if self._event(event):
+                    next_check = now
+            if now >= next_probe:
+                next_probe = now + self.PROBE_EVERY
+                if self._probe():
+                    next_check = now
+                elif self.quiet_probes == 1:
+                    next_probe = now + min(2.0, self.PROBE_EVERY)  # confirm a quiet session soon
+            if next_check is not None and now >= next_check:
                 state = self._settled()
                 if state is not None:
+                    self.settled = True
                     return state
                 next_check = time.monotonic() + self.poll * 5
 
     def _list(self, path, query=None):
+        """The `data` list, or None when the call failed (an error is not an empty answer)."""
         try:
-            data = self.client.call("GET", path, query=query).get("data")
+            data = self._call("GET", path, query=query).get("data")
         except (ServerError, ServerUnavailable):
-            return []
+            return None
         return data if isinstance(data, list) else []
 
     def _ours(self, session_id):
-        """True for this turn's session and its descendants (subagent sessions)."""
+        """True for this turn's session and its descendants (subagent sessions).
+
+        Only answered lookups are cached; a failed lookup is retried on the next event."""
         if not session_id:
             return False
         seen = []
         current = session_id
         while current and current not in self.ancestry and len(seen) < 16:
             seen.append(current)
+            self.stats["lookups"] += 1
             try:
-                info = self.client.call("GET", "/api/session/" + urllib.parse.quote(current)).get("data") or {}
-            except (ServerError, ServerUnavailable):
+                info = self._call("GET", "/api/session/" + urllib.parse.quote(current)).get("data") or {}
+            except ServerError as error:
+                if error.status != 404:
+                    return False
                 info = {}
+            except ServerUnavailable:
+                return False
             current = info.get("parentID") or ""
         verdict = bool(current) and self.ancestry.get(current, False)
         for item in seen:
@@ -435,7 +619,7 @@ class ServerTurn:
         if not self.auto:
             body["message"] = "This non-interactive run cannot ask the user for permission, so the request was rejected."
         try:
-            self.client.call("POST", "/api/session/%s/permission/%s/reply" % (
+            self._call("POST", "/api/session/%s/permission/%s/reply" % (
                 urllib.parse.quote(request["sessionID"]), urllib.parse.quote(str(request.get("id")))), body)
         except (ServerError, ServerUnavailable, KeyError):
             pass
@@ -446,7 +630,7 @@ class ServerTurn:
         question = (form.get("metadata") or {}).get("kind") == "question"
         query = {"message": QUESTION_CANCELLED} if question else None
         try:
-            self.client.call("DELETE", "/api/session/%s/form/%s" % (
+            self._call("DELETE", "/api/session/%s/form/%s" % (
                 urllib.parse.quote(form["sessionID"]), urllib.parse.quote(str(form.get("id")))), query=query)
         except (ServerError, ServerUnavailable, KeyError):
             pass
@@ -484,33 +668,75 @@ class ServerTurn:
         wake = bool(outcome) and session in self.job_sessions
         if session != self.session_id:
             return wake
+        self.stats["own"] += 1
         if kind == "session.inbox.delivered" and data.get("inboxID") == self.inbox_id:
             self.promoted = True
         if outcome and not self.promoted and outcome.get("error") and self.failure is None:
-            self.failure = outcome["error"]
+            created = event.get("created")
+            # WHY: a late outcome of an earlier execution (resumed session) is not this prompt's failure.
+            if not isinstance(created, (int, float)) or not self.admitted or created >= self.admitted:
+                self.failure = outcome["error"]
         if outcome and self.promoted:
             self.outcomes.append(outcome)
         if self.promoted:
             self._translate(event)
         return bool(outcome) and (self.promoted or self.failure is not None)
 
+    def _probe(self):
+        """Read promotion and outcome back from the server (events lost in a stream gap).
+
+        The stored messages say whether the prompt was delivered and whether its execution ended (idle
+        record). A delivered prompt whose session has not been active on two probes in a row, with no idle
+        record, ended without a recorded outcome (as `opencode run` reports it)."""
+        stored = self._stored_after_prompt()
+        if stored is None:
+            return False
+        found, messages = stored
+        if found:
+            self.promoted = True
+        idle = [item for item in messages if isinstance(item, dict) and item.get("type") == "idle"]
+        if found and idle:
+            if not self.outcomes:
+                self.outcomes.extend({"outcome": item.get("outcome"), "error": item.get("error")} for item in idle)
+            return True
+        if not self.promoted or self.outcomes or self.failure is not None:
+            return False
+        try:
+            active = self._call("GET", "/api/session/active").get("data") or {}
+        except (ServerError, ServerUnavailable):
+            return False
+        if active.get(self.session_id) is not None:
+            self.quiet_probes = 0
+            return False
+        self.quiet_probes += 1
+        if self.quiet_probes < 2:
+            return False
+        self.outcomes.append({"outcome": "unknown",
+                              "error": {"type": "unknown", "message": "Session ended without a recorded outcome"}})
+        return True
+
     def _settled(self):
-        """Exit code once the prompt and every background job it started have finished, else None."""
+        """Exit code once the prompt and every background job it started have finished, else None.
+
+        Any failed check answers "not yet": completion never fails open on a server error."""
         if self.failure is None and not self.outcomes:
             return None
         if self.failure is None:
             # Like `opencode run`: let the server report the session idle before judging jobs and inbox
             # (a finished subagent hands its result back through the parent's inbox).
             try:
-                self.client.call("POST", "/api/experimental/session/%s/wait" % urllib.parse.quote(self.session_id),
-                                 timeout=self.poll * 5)
+                self._call("POST", "/api/experimental/session/%s/wait" % urllib.parse.quote(self.session_id),
+                           timeout=self.poll * 5)
             except ServerUnavailable:
                 return None
-            except ServerError:
-                pass
-            jobs = [job for job in self._list("/api/experimental/job",
-                                              {"sessionID": self.session_id, "descendants": "true",
-                                               "status": "running"})
+            except ServerError as error:
+                if error.status not in (404, 405, 501):
+                    return None
+            listed = self._list("/api/experimental/job", {"sessionID": self.session_id, "descendants": "true",
+                                                          "status": "running"})
+            if listed is None:
+                return None
+            jobs = [job for job in listed
                     if isinstance(job, dict) and float((job.get("time") or {}).get("started") or 0) >= self.admitted]
             for job in jobs:
                 self.job_sessions.add(job.get("sessionID"))
@@ -520,24 +746,29 @@ class ServerTurn:
                 self.background = True
                 return None
             for session in list(self.job_sessions):
-                if self._list("/api/session/%s/inbox" % urllib.parse.quote(str(session))):
+                pending = self._list("/api/session/%s/inbox" % urllib.parse.quote(str(session)))
+                if pending is None or pending:
                     return None
             try:
-                active = self.client.call("GET", "/api/session/active").get("data") or {}
+                active = self._call("GET", "/api/session/active").get("data") or {}
             except (ServerError, ServerUnavailable):
-                active = {}
+                return None
             # WHY: only sessions this turn already knows (its own, subagent children from the job list);
             # resolving every active session of a shared server costs one request per foreign session.
             known = self.job_sessions | {key for key, mine in self.ancestry.items() if mine}
-            if any(state == "running" and key in known for key, state in active.items()):
+            if any(state is not None and key in known for key, state in active.items()):
                 return None
-        messages = self._messages_after_prompt()
-        self._reconcile(messages)
+        stored = self._stored_after_prompt()
+        if stored is None:
+            return None
+        found, messages = stored
+        if found:
+            self._reconcile(messages)
         error = self.failure
         if error is None:
             # The stored idle records are authoritative (as in `opencode run`); event outcomes otherwise.
             idle = [{"outcome": item.get("outcome"), "error": item.get("error")}
-                    for item in messages if item.get("type") == "idle"]
+                    for item in messages if isinstance(item, dict) and item.get("type") == "idle"]
             outcomes = idle or self.outcomes
             if not self.background:
                 outcomes = outcomes[:1]
@@ -550,26 +781,28 @@ class ServerTurn:
         self.emit("error", None, error=error if isinstance(error, dict) else {"type": "unknown", "message": str(error)})
         return 1
 
-    def _messages_after_prompt(self):
-        """Stored messages after this turn's prompt, oldest first; [] when the prompt is not found."""
+    def _stored_after_prompt(self):
+        """(found, messages after this turn's prompt, oldest first); None when the server did not answer.
+
+        The stored user message keeps the prompt's admission id (checked live on 2.4.0)."""
         if not self.inbox_id:
-            return []
+            return False, []
         collected, cursor = [], None
         path = "/api/session/%s/message" % urllib.parse.quote(self.session_id)
         for _ in range(50):
             query = {"limit": 200, "cursor": cursor} if cursor else {"limit": 200, "order": "desc"}
             try:
-                page = self.client.call("GET", path, query=query)
+                page = self._call("GET", path, query=query)
             except (ServerError, ServerUnavailable):
-                return []
+                return None
             for message in page.get("data") or []:
                 if isinstance(message, dict) and message.get("id") == self.inbox_id:
-                    return list(reversed(collected))
+                    return True, list(reversed(collected))
                 collected.append(message)
             cursor = (page.get("cursor") or {}).get("next")
             if not cursor:
-                return []
-        return []
+                return False, []
+        return False, []
 
     def _reconcile(self, messages):
         """Emit stored parts the event stream did not deliver before the outcome (as `opencode run`)."""
@@ -615,20 +848,28 @@ class ServerTurn:
                     "tokens": message.get("tokens")})
 
     def _cancel(self):
-        sid = urllib.parse.quote(self.session_id) if self.session_id else ""
-        if sid:
-            if self.inbox_id and not self.promoted:
-                try:
-                    self.client.call("DELETE", "/api/session/%s/inbox/%s" % (sid, urllib.parse.quote(self.inbox_id)),
-                                     timeout=3)
-                except (ServerError, ServerUnavailable):
-                    pass
-            targets = [self.session_id] + [item for item in self.job_sessions if item and item != self.session_id]
-            for target in targets:
-                try:
-                    self.client.call("POST", "/api/session/%s/interrupt" % urllib.parse.quote(str(target)), timeout=3)
-                except (ServerError, ServerUnavailable):
-                    pass
+        """Interrupt this turn's session and every descendant it knows; bounded, at most once."""
+        with self.cancel_lock:
+            if self.cancelled or not self.session_id:
+                return ABORTED
+            self.cancelled = True
+        deadline = time.monotonic() + self.CANCEL_BUDGET
+        sid = urllib.parse.quote(self.session_id)
+        calls = []
+        if self.inbox_id and not self.promoted:
+            calls.append(("DELETE", "/api/session/%s/inbox/%s" % (sid, urllib.parse.quote(self.inbox_id))))
+        targets = [self.session_id] + sorted({item for item in self.job_sessions if item and item != self.session_id}
+                                             | {key for key, mine in self.ancestry.items()
+                                                if mine and key != self.session_id})
+        calls += [("POST", "/api/session/%s/interrupt" % urllib.parse.quote(str(target))) for target in targets]
+        for method, path in calls:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.05:
+                break
+            try:
+                self.cancel_client.call(method, path, timeout=min(self.CANCEL_TIMEOUT, remaining))
+            except (ServerError, ServerUnavailable):
+                pass
         return ABORTED
 
     # -- event -> `opencode run --format json` line ---------------------------------
@@ -729,6 +970,9 @@ class ServerLaunch:
     def start(self, prompt, env):
         return start(self.client, self.model, self.effort, self.directory, self.session, prompt, env)
 
+    def close(self):
+        """Nothing to release before start(); the turn runner calls it when it returns early."""
+
 
 def connect(env=None, timeout=None):
     """A Client for the configured or discovered server that answered /api/info, else ServerUnavailable.
@@ -745,12 +989,44 @@ def connect(env=None, timeout=None):
     if not found:
         raise ServerUnavailable("no OpenCode server configured (AGENT_OPENCODE_SERVER_URL) or discovered (%s)"
                                 % state_file(env))
+    parsed = urllib.parse.urlparse(found[0])
+    if (parsed.scheme == "http" and parsed.hostname not in ("127.0.0.1", "localhost", "::1")
+            and env.get("AGENT_OPENCODE_SERVER_INSECURE") != "1"):
+        # WHY: Basic auth and the task's session variables would cross the network in plain text.
+        raise ServerUnavailable("refusing plain-http OpenCode server %s that is not on this machine "
+                                "(use https, or AGENT_OPENCODE_SERVER_INSECURE=1)" % found[0])
     client = Client(found[0], found[1])
     try:
-        client.info(timeout=timeout)
+        info = client.info(timeout=timeout)
     except ServerError as error:
         raise ServerUnavailable("OpenCode server at %s refused /api/info: %s" % (found[0], error)) from error
+    check_version(info if isinstance(info, dict) else {}, found[0])
     return client
+
+
+def server_version(info):
+    """(major, minor) from /api/info's `version`, or None when it is missing or unreadable."""
+    value = info.get("version") if isinstance(info, dict) else None
+    if not isinstance(value, str):
+        return None
+    parts = value.strip().lstrip("v").split(".")
+    try:
+        return int(parts[0]), int(parts[1])
+    except (IndexError, ValueError):
+        return None
+
+
+def check_version(info, url=""):
+    """Raise ServerUnavailable unless the server's version is one the transport supports."""
+    version = server_version(info)
+    supported = ", ".join("%d.%d.x" % pair for pair in SUPPORTED_SERVER_VERSIONS)
+    if version is None:
+        raise ServerUnavailable("OpenCode server at %s reports no readable version in /api/info (supported: %s)"
+                                % (url, supported))
+    if version not in SUPPORTED_SERVER_VERSIONS:
+        raise ServerUnavailable("OpenCode server at %s is version %s, outside the supported %s"
+                                % (url, info.get("version"), supported))
+    return version
 
 
 def start(client, model, effort, directory, session, prompt, env, **options):

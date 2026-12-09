@@ -79,6 +79,11 @@ class FakeOpenCode:
         self.active = {}
         self.waits = []
         self.messages = {}
+        self.info = {"version": "2.4.0", "pid": 1}
+        # Fault injection: {(method, path prefix): [("status", 500) or ("sleep", seconds), remaining count]}.
+        self.faults = {}
+        self.refuse_streams = 0
+        self.subscriptions = 0
         self.permission_replied = threading.Event()
         self.interrupted = threading.Event()
         self.lock = threading.Lock()
@@ -166,6 +171,10 @@ class FakeOpenCode:
             handler.wfile.flush()
 
         with self.lock:
+            self.subscriptions += 1
+            if self.refuse_streams:
+                self.refuse_streams -= 1
+                inbox.put(None)  # this stream ends right after its greeting
             self.subscribers.append(inbox)
         try:
             chunk("data: %s\n\n" % json.dumps({"id": "evt_connected", "type": "server.connected", "data": {}}))
@@ -188,6 +197,16 @@ class FakeOpenCode:
                 if inbox in self.subscribers:
                     self.subscribers.remove(inbox)
 
+    def drop_streams(self):
+        """Close every open event stream (a network blip)."""
+        with self.lock:
+            subscribers = list(self.subscribers)
+        for subscriber in subscribers:
+            subscriber.put(None)
+
+    def fault(self, method, prefix, action, count=1):
+        self.faults[(method, prefix)] = [action, count]
+
     def handle(self, handler, method):
         parsed = urllib.parse.urlparse(handler.path)
         path = parsed.path
@@ -197,9 +216,17 @@ class FakeOpenCode:
             return handler.send_json(200, {})
         if not handler.authorized():
             return None
+        for (fault_method, prefix), item in list(self.faults.items()):
+            if fault_method == method and path.startswith(prefix) and item[1] > 0:
+                item[1] -= 1
+                kind, value = item[0]
+                if kind == "sleep":
+                    time.sleep(value)
+                else:
+                    return handler.send_json(value, {"_tag": "Injected", "message": "injected %s" % value})
         parts = path.strip("/").split("/")
         if path == "/api/info":
-            return handler.send_json(200, {"version": "2.4.0", "pid": 1})
+            return handler.send_json(200, self.info)
         if path == "/api/event":
             return self.stream(handler, set(query.get("types", [])))
         if path == "/api/session" and method == "POST":
@@ -600,40 +627,375 @@ class RuntimeTests(ServerCase):
         self.assertEqual(code, opencode_server.ABORTED)
         self.assertTrue(server.interrupted.is_set())
 
-    def test_unreachable_server_falls_back_to_the_per_task_client(self):
+    FAKE_CLIENT = ("import json,sys\nsys.stdin.read()\nprint(json.dumps({'type':'text','sessionID':'ses_cli',"
+                   "'part':{'id':'p1','type':'text','text':'FROM CLIENT'}}), flush=True)\n")
+
+    def client_turn(self, env):
         provider = get_provider("opencode")
         fake = self.folder / "fake_opencode.py"
-        fake.write_text("import json,sys\nsys.stdin.read()\nprint(json.dumps({'type':'text','sessionID':'ses_cli',"
-                        "'part':{'id':'p1','type':'text','text':'FROM CLIENT'}}), flush=True)\n", encoding="utf-8")
+        fake.write_text(self.FAKE_CLIENT, encoding="utf-8")
+        with mock.patch.dict(os.environ, dict(env, AGENT_OPENCODE_BIN=str(fake))):
+            for key in ("AGENT_OPENCODE_TRANSPORT", "AGENT_OPENCODE_SERVER_URL"):
+                if key not in env:
+                    os.environ.pop(key, None)
+            turn = Turn(self.store, "task", provider, "p/m", "", str(self.work), "", "hi")
+            return turn.run()
+
+    def test_unreachable_server_falls_back_to_the_per_task_client(self):
         with tempfile.TemporaryDirectory() as state:
-            env = {"AGENT_OPENCODE_TRANSPORT": "server", "XDG_STATE_HOME": state, "AGENT_OPENCODE_BIN": str(fake)}
-            with mock.patch.dict(os.environ, env):
-                os.environ.pop("AGENT_OPENCODE_SERVER_URL", None)
-                turn = Turn(self.store, "task", provider, "p/m", "", str(self.work), "", "hi")
-                code, output, action, reason, by = turn.run()
+            code, output, action, reason, by = self.client_turn({"XDG_STATE_HOME": state})
         self.assertEqual(code, 0)
         self.assertEqual(output.last_assistant, "FROM CLIENT")
         self.assertEqual(self.store.read("task").get("transport"), "")
         self.assertIn("server transport unavailable", self.store.path("task", ".log").read_text(encoding="utf-8"))
 
-    def test_switch_off_keeps_the_client_and_chat_only_never_uses_the_server(self):
+    def test_server_is_the_default_and_client_opts_out(self):
         provider = get_provider("opencode")
-        with mock.patch.dict(os.environ, {"AGENT_OPENCODE_TRANSPORT": ""}):
-            self.assertFalse(provider.server_wanted())
-            self.assertIsNone(provider.server_launch("p/m", "", str(self.work)))
-        with mock.patch.dict(os.environ, {"AGENT_OPENCODE_TRANSPORT": "server"}):
+        with mock.patch.dict(os.environ, {}):
+            os.environ.pop("AGENT_OPENCODE_TRANSPORT", None)
+            os.environ.pop("AGENT_OPENCODE_STANDALONE", None)
+            os.environ.pop("AGENT_CHAT_ONLY", None)
             self.assertTrue(provider.server_wanted())
             self.assertFalse(provider.server_wanted(chat_only=True))
+            for value in ("server", " Server "):
+                with mock.patch.dict(os.environ, {"AGENT_OPENCODE_TRANSPORT": value}):
+                    self.assertTrue(provider.server_wanted())
+            with mock.patch.dict(os.environ, {"AGENT_OPENCODE_TRANSPORT": "client"}):
+                self.assertFalse(provider.server_wanted())
+                self.assertIsNone(provider.server_launch("p/m", "", str(self.work)))
             with mock.patch.dict(os.environ, {"AGENT_OPENCODE_STANDALONE": "1"}):
                 self.assertFalse(provider.server_wanted())
+            with mock.patch.dict(os.environ, {"AGENT_CHAT_ONLY": "1"}):
+                self.assertFalse(provider.server_wanted())
 
-    def test_server_mode_command_skips_cli_probes(self):
+    def test_client_opt_out_never_contacts_the_server(self):
+        server = self.fake()
+        code, output, _, _, _ = self.client_turn({"AGENT_OPENCODE_TRANSPORT": "client",
+                                                  "AGENT_OPENCODE_SERVER_URL": server.url,
+                                                  "AGENT_OPENCODE_SERVER_PASSWORD": PASSWORD})
+        self.assertEqual((code, output.last_assistant), (0, "FROM CLIENT"))
+        self.assertEqual(server.requests, [])
+
+    def test_command_is_the_client_argv_on_both_transports(self):
+        provider = get_provider("opencode")
+        with mock.patch.dict(os.environ, {"AGENT_OPENCODE_BIN": sys.executable}):
+            os.environ.pop("AGENT_OPENCODE_TRANSPORT", None)
+            default = provider.command("openrouter/x", "max", str(self.work), session="ses_1")
+            with mock.patch.dict(os.environ, {"AGENT_OPENCODE_TRANSPORT": "client"}):
+                client = provider.command("openrouter/x", "max", str(self.work), session="ses_1")
+        self.assertEqual(default, client)
+        self.assertEqual(default[0][1:4], ["run", "--auto", "--format"])
+
+    def test_supported_version_is_accepted(self):
+        server = self.fake()
+        server.info = {"version": "2.4.7", "pid": 1}
+        client = opencode_server.connect({"AGENT_OPENCODE_SERVER_URL": server.url,
+                                          "AGENT_OPENCODE_SERVER_PASSWORD": PASSWORD})
+        self.assertEqual(client.url, server.url)
+        self.assertEqual(opencode_server.server_version({"version": "v2.4.0"}), (2, 4))
+
+    def test_unsupported_version_falls_back_to_the_client(self):
+        server = self.fake()
+        server.info = {"version": "2.5.0", "pid": 1}
+        with self.assertRaises(opencode_server.ServerUnavailable) as caught:
+            opencode_server.connect({"AGENT_OPENCODE_SERVER_URL": server.url,
+                                     "AGENT_OPENCODE_SERVER_PASSWORD": PASSWORD})
+        self.assertIn("2.5.0, outside the supported 2.4.x", str(caught.exception))
+        code, output, _, _, _ = self.client_turn({"AGENT_OPENCODE_SERVER_URL": server.url,
+                                                  "AGENT_OPENCODE_SERVER_PASSWORD": PASSWORD})
+        self.assertEqual((code, output.last_assistant), (0, "FROM CLIENT"))
+        log = self.store.path("task", ".log").read_text(encoding="utf-8")
+        self.assertEqual(log.count("[server-transport]"), 1)
+        self.assertIn("outside the supported 2.4.x", log)
+        self.assertNotIn(("POST", "/api/session"), server.requests)
+
+    def test_missing_version_falls_back_to_the_client(self):
+        server = self.fake()
+        server.info = {"pid": 1}
+        with self.assertRaises(opencode_server.ServerUnavailable) as caught:
+            opencode_server.connect({"AGENT_OPENCODE_SERVER_URL": server.url,
+                                     "AGENT_OPENCODE_SERVER_PASSWORD": PASSWORD})
+        self.assertIn("no readable version", str(caught.exception))
+        code, output, _, _, _ = self.client_turn({"AGENT_OPENCODE_SERVER_URL": server.url,
+                                                  "AGENT_OPENCODE_SERVER_PASSWORD": PASSWORD})
+        self.assertEqual((code, output.last_assistant), (0, "FROM CLIENT"))
+        self.assertIn("no readable version", self.store.path("task", ".log").read_text(encoding="utf-8"))
+
+
+class AuditTests(ServerCase):
+    """Reconnect gaps, error exits, prompt stop and failed lookups (audit round 1: F1, F2, F4, F5, F6, F13)."""
+
+    def start_turn(self, server, session="", prompt="do it", env=None):
+        client = opencode_server.Client(server.url, PASSWORD)
+        tree = opencode_server.start(client, "p/m", "", str(self.work), session, prompt, env or {})
+        tree.turn.poll = 0.05
+        tree.turn.PROBE_EVERY = 0.3
+        return tree
+
+    def finish(self, tree, timeout=15):
+        code = tree.process.wait(timeout)
+        lines = []
+        while True:
+            chunk = tree.process.stdout.read1()
+            if not chunk:
+                break
+            lines.extend(chunk.decode("utf-8").splitlines())
+        tree.close()
+        return code, [json.loads(line) for line in lines if line.startswith("{")]
+
+    @staticmethod
+    def stored(inbox, text="FROM STORE", outcome="succeeded", error=None):
+        idle = {"id": "msg_idle", "type": "idle", "outcome": outcome, "time": {"created": 9}}
+        if error:
+            idle["error"] = error
+        return [idle,
+                {"id": "msg_a1", "type": "assistant", "time": {"created": 5, "completed": 8},
+                 "content": [{"type": "text", "text": text}]},
+                {"id": inbox, "type": "user", "time": {"created": 1}}]
+
+    def test_outcome_lost_in_a_stream_gap_is_read_back(self):
+        def script(server, session, inbox):
+            server.push(event("session.inbox.delivered", session, inboxID=inbox))
+            time.sleep(0.2)
+            server.drop_streams()
+            server.messages[session] = self.stored(inbox)
+            server.push(event("session.execution.succeeded", session))  # nobody is subscribed right now
+
+        server = self.fake(script)
+        code, events = self.finish(self.start_turn(server))
+        self.assertEqual(code, 0)
+        self.assertEqual([item["part"]["text"] for item in events if item["type"] == "text"], ["FROM STORE"])
+        self.assertGreaterEqual(server.subscriptions, 2)
+
+    def test_lost_delivery_and_outcome_without_any_stream_event(self):
+        def script(server, session, inbox):
+            server.messages[session] = self.stored(inbox, text="ONLY STORED")
+
+        code, events = self.finish(self.start_turn(self.fake(script)))
+        self.assertEqual(code, 0)
+        self.assertEqual([item["part"]["text"] for item in events if item["type"] == "text"], ["ONLY STORED"])
+
+    def test_first_event_of_a_stream_is_kept_unless_it_is_the_greeting(self):
+        server = self.fake()
+        client = opencode_server.Client(server.url, PASSWORD)
+        turn = opencode_server.ServerTurn(client, "p/m", "", str(self.work), "", "x", {})
+
+        class Stream:
+            def __init__(self, items):
+                self.items = items
+
+            def __iter__(self):
+                return iter(self.items)
+
+            def close(self):
+                pass
+
+        real = {"type": "session.text.ended", "data": {"sessionID": "ses_x"}}
+        with mock.patch.object(client, "events", return_value=Stream([real])):
+            turn._subscribe()
+        self.assertEqual(turn.events.get(timeout=2)["type"], "session.text.ended")
+        greeting = {"type": "server.connected", "data": {}}
+        with mock.patch.object(client, "events", return_value=Stream([greeting, real])):
+            turn._subscribe()
+        kinds = [turn.events.get(timeout=2)["type"] for _ in range(3)]
+        self.assertEqual([kind for kind in kinds if kind != "_disconnected"], ["session.text.ended"])
+
+    def test_reconnect_limit_fails_the_turn_and_interrupts_the_session(self):
+        def script(server, session, inbox):
+            server.push(event("session.inbox.delivered", session, inboxID=inbox))
+            time.sleep(0.1)
+            server.refuse_streams = 100
+            server.drop_streams()
+
+        server = self.fake(script)
+        tree = self.start_turn(server)
+        code, events = self.finish(tree, timeout=30)
+        self.assertEqual(code, 1)
+        self.assertEqual(events[-1]["type"], "error")
+        self.assertIn("dropped", events[-1]["error"]["message"])
+        self.assertIn(tree.turn.session_id, server.interrupts)
+
+    def test_any_error_exit_after_the_prompt_interrupts_the_session(self):
+        def script(server, session, inbox):
+            server.push(event("session.inbox.delivered", session, inboxID=inbox))
+            time.sleep(0.3)
+            server.push(event("session.text.ended", session, assistantMessageID="m", ordinal=0, text="x"))
+
+        server = self.fake(script)
+        tree = self.start_turn(server)
+        with mock.patch.object(tree.turn, "_translate", side_effect=RuntimeError("boom")):
+            code, events = self.finish(tree)
+        self.assertEqual(code, 1)
+        self.assertIn("boom", events[-1]["error"]["message"])
+        self.assertEqual(server.interrupts, [tree.turn.session_id])
+
+    def test_stop_during_a_blocking_call_is_prompt(self):
+        def script(server, session, inbox):
+            server.push(event("session.inbox.delivered", session, inboxID=inbox))
+            server.push(event("session.execution.succeeded", session))
+
+        server = self.fake(script)
+        server.fault("GET", "/api/experimental/job", ("sleep", 30), count=5)
+        tree = self.start_turn(server)
+        deadline = time.monotonic() + 10
+        while not any(path == "/api/experimental/job" for _, path in server.requests) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        time.sleep(0.2)
+        started = time.monotonic()
+        tree.kill()
+        self.assertEqual(tree.process.wait(5), opencode_server.ABORTED)
+        self.assertLess(time.monotonic() - started, 4.5)
+        self.assertIn(tree.turn.session_id, server.interrupts)
+        tree.close()
+
+    def test_stop_before_the_prompt_sends_no_prompt(self):
+        server = self.fake()
+        server.fault("PUT", "/api/session/", ("sleep", 30))
+        tree = self.start_turn(server)
+        deadline = time.monotonic() + 10
+        while not any(method == "PUT" for method, _ in server.requests) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        tree.kill()
+        self.assertEqual(tree.process.wait(5), opencode_server.ABORTED)
+        tree.close()
+        self.assertEqual(server.prompts, [])
+
+    def test_failed_lookups_never_complete_the_turn_early(self):
+        def script(server, session, inbox):
+            server.push(event("session.inbox.delivered", session, inboxID=inbox))
+            server.push(event("session.execution.succeeded", session))
+
+        server = self.fake(script)
+        for prefix in ("/api/experimental/job", "/api/session/active"):
+            server.fault("GET", prefix, ("status", 500), count=2)
+        server.fault("POST", "/api/experimental/session/", ("status", 503), count=2)
+        tree = self.start_turn(server)
+        code, _ = self.finish(tree, timeout=20)
+        self.assertEqual(code, 0)
+        jobs = [path for _, path in server.requests if path == "/api/experimental/job"]
+        self.assertGreaterEqual(len(jobs), 3, "a 5xx was read as 'nothing running'")
+
+    def test_inbox_errors_and_running_children_keep_waiting(self):
+        def script(server, session, inbox):
+            server.active = {session: {"type": "running"}}  # the live server reports objects
+            server.push(event("session.inbox.delivered", session, inboxID=inbox))
+            server.push(event("session.execution.succeeded", session))
+            time.sleep(0.8)
+            server.active = {}
+            server.push(event("session.text.ended", session, assistantMessageID="m2", ordinal=0, text="late"))
+            server.push(event("session.execution.succeeded", session))
+
+        server = self.fake(script)
+        server.fault("GET", "/api/session/", ("status", 500), count=0)
+        code, events = self.finish(self.start_turn(server), timeout=20)
+        self.assertEqual(code, 0)
+        self.assertIn("late", [item["part"]["text"] for item in events if item["type"] == "text"])
+
+    def test_failed_child_lookup_is_retried_not_cached(self):
+        def script(server, session, inbox):
+            server.sessions["ses_child"] = {"id": "ses_child", "parentID": session}
+            server.push(event("session.inbox.delivered", session, inboxID=inbox))
+            server.fault("GET", "/api/session/ses_child", ("status", 503), count=1)
+            server.push({"id": "e1", "type": "permission.asked",
+                         "data": {"id": "per_1", "sessionID": "ses_child", "action": "bash", "resources": []}})
+            time.sleep(0.3)
+            server.push({"id": "e2", "type": "permission.asked",
+                         "data": {"id": "per_2", "sessionID": "ses_child", "action": "bash", "resources": []}})
+            deadline = time.monotonic() + 5
+            while not server.replies and time.monotonic() < deadline:
+                time.sleep(0.02)
+            server.push(event("session.execution.succeeded", session))
+
+        server = self.fake(script)
+        code, _ = self.finish(self.start_turn(server))
+        self.assertEqual(code, 0)
+        self.assertEqual([item[1] for item in server.replies], ["per_2"])
+
+    def test_two_concurrent_turns_on_one_server_stay_apart(self):
+        def script(server, session, inbox):
+            server.push(event("session.inbox.delivered", session, inboxID=inbox))
+            time.sleep(0.2)
+            server.push(event("session.text.ended", session, assistantMessageID="m_" + session, ordinal=0,
+                              text="answer for " + session))
+            server.push(event("session.execution.succeeded", session))
+
+        server = self.fake(script)
+        first, second = self.start_turn(server, prompt="one"), self.start_turn(server, prompt="two")
+        (code1, events1), (code2, events2) = self.finish(first), self.finish(second)
+        self.assertEqual((code1, code2), (0, 0))
+        texts1 = [item["part"]["text"] for item in events1 if item["type"] == "text"]
+        texts2 = [item["part"]["text"] for item in events2 if item["type"] == "text"]
+        self.assertEqual(texts1, ["answer for " + first.turn.session_id])
+        self.assertEqual(texts2, ["answer for " + second.turn.session_id])
+        self.assertNotEqual(first.turn.session_id, second.turn.session_id)
+
+    def test_late_outcome_of_an_earlier_execution_does_not_fail_the_new_prompt(self):
+        def script(server, session, inbox):
+            stale = event("session.execution.interrupted", session, reason="user")
+            stale["created"] = 500  # before this prompt's admission (1000)
+            server.push(stale)
+            server.push(event("session.inbox.delivered", session, inboxID=inbox))
+            server.push(event("session.text.ended", session, assistantMessageID="m", ordinal=0, text="fine"))
+            server.push(event("session.execution.succeeded", session))
+
+        server = self.fake(script)
+        server.sessions["ses_old"] = {"id": "ses_old", "parentID": None}
+        code, events = self.finish(self.start_turn(server, session="ses_old"))
+        self.assertEqual(code, 0)
+
+    def test_resumed_session_still_running_is_interrupted_before_the_prompt(self):
+        server = self.fake()
+        server.sessions["ses_old"] = {"id": "ses_old", "parentID": None}
+        server.active = {"ses_old": {"type": "running"}}
+        original = server.handle
+
+        def handle(handler, method):
+            if handler.path.startswith("/api/session/ses_old/interrupt"):
+                server.active = {}
+            return original(handler, method)
+
+        server.handle = handle
+        code, _ = self.finish(self.start_turn(server, session="ses_old"))
+        self.assertEqual(code, 0)
+        order = [(method, path) for method, path in server.requests if path.startswith("/api/session/ses_old/")]
+        self.assertLess(order.index(("POST", "/api/session/ses_old/interrupt")),
+                        order.index(("POST", "/api/session/ses_old/prompt")))
+
+    def test_cancel_reaches_known_descendants(self):
+        def script(server, session, inbox):
+            server.sessions["ses_kid"] = {"id": "ses_kid", "parentID": session}
+            server.push(event("session.inbox.delivered", session, inboxID=inbox))
+            server.push({"id": "e1", "type": "permission.asked",
+                         "data": {"id": "per_k", "sessionID": "ses_kid", "action": "bash", "resources": []}})
+
+        server = self.fake(script)
+        tree = self.start_turn(server)
+        deadline = time.monotonic() + 5
+        while not server.replies and time.monotonic() < deadline:
+            time.sleep(0.02)
+        tree.kill()
+        tree.process.wait(5)
+        tree.close()
+        self.assertEqual(sorted(server.interrupts), sorted([tree.turn.session_id, "ses_kid"]))
+
+    def test_secret_looking_variables_never_reach_the_session(self):
+        variables = opencode_server.session_environment({
+            "OPENAI_API_KEY": "s", "GITHUB_TOKEN": "s", "AWS_SECRET_ACCESS_KEY": "s", "DB_PASSWORD": "s",
+            "MY_COOKIE": "s", "GOOGLE_APPLICATION_CREDENTIALS": "s", "SSH_PRIVATE_KEY_PATH": "s",
+            "GIT_AUTHOR_NAME": "Neoxider", "PWD": "D:/w", "AGENT_TASK": "t1", "PATH": "C:/bin", "KEYBOARD_LAYOUT": "us"})
+        self.assertEqual(sorted(variables), ["AGENT_TASK", "GIT_AUTHOR_NAME", "KEYBOARD_LAYOUT", "PATH", "PWD"])
+
+    def test_plain_http_remote_server_is_refused(self):
+        with self.assertRaises(opencode_server.ServerUnavailable) as caught:
+            opencode_server.connect({"AGENT_OPENCODE_SERVER_URL": "http://10.1.2.3:4096",
+                                     "AGENT_OPENCODE_SERVER_PASSWORD": "x"})
+        self.assertIn("plain-http", str(caught.exception))
+
+    def test_server_mode_never_builds_a_stub_argv(self):
         provider = get_provider("opencode")
         with mock.patch.dict(os.environ, {"AGENT_OPENCODE_TRANSPORT": "server", "AGENT_OPENCODE_BIN": sys.executable}):
-            with mock.patch("neoxider_agents.providers.capture", side_effect=AssertionError("probe ran")):
-                argv, env = provider.command("openrouter/x", "max", str(self.work), session="ses_1")
-        self.assertEqual(argv[-6:], ["--format", "json", "-m", "openrouter/x#max", "-s", "ses_1"])
-        self.assertEqual(env["AGENT_OPENCODE_WRAPPED"], "1")
+            self.assertEqual(provider.command("openrouter/x", "max", str(self.work), session="ses_1"),
+                             provider.process_command("openrouter/x", "max", str(self.work), session="ses_1"))
 
 
 if __name__ == "__main__":

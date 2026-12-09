@@ -42,10 +42,11 @@ class Provider(BaseProvider):
         return ("opencode/" + aliases[model] if model in aliases else model), effort
 
     def server_wanted(self, chat_only=False):
-        """True when turns run on the shared OpenCode server (opt-in AGENT_OPENCODE_TRANSPORT=server).
+        """True when turns run on the shared OpenCode server: the default; AGENT_OPENCODE_TRANSPORT=client opts out.
 
-        Chat-only turns keep the per-task client: their agent profile is staged as <cwd>/opencode.json
-        for a fresh client to discover. AGENT_OPENCODE_STANDALONE=1 asks for a private server per run."""
+        Any value other than unset/`server` keeps the per-task `opencode run` client. Chat-only turns keep
+        the client too: their agent profile is staged as <cwd>/opencode.json for a fresh client to
+        discover. AGENT_OPENCODE_STANDALONE=1 asks for a private server per run, which only the client has."""
         if os.environ.get("AGENT_OPENCODE_TRANSPORT", "").strip().lower() != "server":
             return False
         if chat_only or os.environ.get("AGENT_CHAT_ONLY") == "1":
@@ -71,15 +72,8 @@ class Provider(BaseProvider):
         return env
 
     def command(self, model, effort, cwd, session="", chat_only=False):
-        if self.server_wanted(chat_only):
-            # WHY: on the server transport this argv only proves the CLI exists (preflight) and is never
-            # spawned; skipping the `run --help` probes saves one opencode.exe start per task owner.
-            args = executable(self.engine) + ["run", "--auto", "--format", "json"]
-            if model:
-                args += ["-m", model + ("#" + effort if effort and "#" not in model else "")]
-            if session:
-                args += ["-s", session]
-            return args, self.environment_overrides(model)
+        # The per-task argv on both transports: preflight validates it, and the turn runner spawns it when
+        # the shared server is off, unreachable or of an unsupported version.
         return self.process_command(model, effort, cwd, session=session, chat_only=chat_only)
 
     def process_command(self, model, effort, cwd, session="", chat_only=False):
