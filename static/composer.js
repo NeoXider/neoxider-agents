@@ -196,7 +196,8 @@ function updateComposer(task) {
   // placeholder and button label share the ONE capability rule (util.sendCapabilityBranch)
   const branch = !live ? null : !sendNow ? "after" : sendCapabilityBranch(caps);
   $("#answer").placeholder = t(live ? "composer.ph_" + branch : "composer.ph_resume");
-  const sendKey = !live ? "chat.send_message" : "composer.send_" + branch;
+  const sendKey = !live ? "chat.send_message"
+    : "composer.send_" + (branch === "after" ? "delivers_after" : branch);
   $("#btn-reply").textContent = t(sendKey);
   $("#btn-reply").title = t(sendKey);
 }

@@ -303,13 +303,21 @@ class FleetHTTPTests(unittest.TestCase):
         with patch.object(gui, "spawn") as spawn:
             response = self.request("POST", "/api/task/flush", {"task": "one", "sequence": 3})
             self.assertEqual(response[0], 200)
+            self.assertEqual(response[1].get("mode"), "settled")
             spawn.assert_called_once_with(["send", "one", "--flush", "--pending-only", "--sequence", "3"])
             self.assertEqual(self.request("POST", "/api/task/flush", {"task": "one", "sequence": True})[0], 400)
         with patch.object(gui, "task_state", return_value=("running", {})), \
                 patch.object(gui.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as run:
             response = self.request("POST", "/api/task/flush", {"task": "one"})
-            self.assertEqual(response[:2], (200, {"ok": True, "status": "resuming"}))
+            self.assertEqual(response[:2], (200, {"ok": True, "status": "resuming", "mode": "interrupt"}))
+            self.assertEqual(run.call_args.args[0][-6:],
+                             ["send", "one", "--flush", "--pending-only", "--interrupt", "--if-running"])
+        with patch.object(gui, "task_state", return_value=("running", {"engine": "junie"})), \
+                patch.object(gui.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as run:
+            response = self.request("POST", "/api/task/flush", {"task": "one"})
+            self.assertEqual(response[:2], (200, {"ok": True, "status": "resuming", "mode": "queue"}))
             self.assertEqual(run.call_args.args[0][-5:], ["send", "one", "--flush", "--pending-only", "--if-running"])
+            self.assertNotIn("--interrupt", run.call_args.args[0])
 
     def test_summary_and_event_json_are_byte_bounded_without_skipping_events(self):
         for index in range(6):
@@ -449,6 +457,7 @@ class FleetHTTPTests(unittest.TestCase):
             code, result, _, _ = self.request("GET", "/api/storage?older_than=30d")
             self.assertEqual((code, result), (200, payload))
             self.assertEqual(run.call_args.args[0][2:], ["clean", "--space", "--json", "--dry-run", "--older-than", "30d"])
+            self.assertEqual(run.call_args.kwargs["timeout"], gui.STORAGE_REPORT_TIMEOUT_SEC)
             run.reset_mock()
             code, _, _, _ = self.request("GET", "/api/storage?older_than=abc")
             self.assertEqual(code, 400)
@@ -471,6 +480,7 @@ class FleetHTTPTests(unittest.TestCase):
             self.assertEqual(run.call_args.args[0][2:],
                              ["clean", "--space", "--json", "--dry-run", "--kinds",
                               "baselines,journals", "--older-than", "7d"])
+            self.assertEqual(run.call_args.kwargs["timeout"], gui.STOP_TIMEOUT_SEC)
             run.reset_mock()
             code, _, _, _ = self.request("POST", "/api/storage/free", {})
             self.assertEqual(code, 200)
@@ -491,6 +501,28 @@ class FleetHTTPTests(unittest.TestCase):
                 with self.subTest(days=days):
                     self.assertEqual(self.request("POST", "/api/storage/autoclean", {"days": days})[0], 400)
             run.assert_not_called()
+
+    def test_handoff_tolerates_preamble_before_json(self):
+        payload = {"source": "one", "task": "one-h2", "handoff": "C:/x/h.md",
+                   "chars": 1, "messages": 1, "launched": True}
+        preamble = "========== [stopped] x ==========\nSTOPPED block\n"
+        with patch.object(gui.subprocess, "run",
+                          return_value=self._cli(code=0, stdout=preamble + json.dumps(payload) + "\n")):
+            code, result, _, _ = self.request("POST", "/api/task/handoff",
+                                              {"task": "one", "engine": "codex", "stop_source": True})
+        self.assertEqual(code, 200)
+        self.assertEqual(result["task"], "one-h2")
+
+    def test_fleet_conflict_paths_from_changes_json(self):
+        root = Path(self.scratch.name)
+        (root / "one.changes.json").write_text(json.dumps({"names": ["src/b.py", "src/c.py"]}),
+                                               encoding="utf-8")
+        rows = {row["name"]: row for row in gui.fleet_payload()["tasks"]}
+        self.assertEqual(rows["one"]["delta"]["paths"], ["src/b.py", "src/c.py"])
+        self.assertEqual(rows["two"]["delta"]["paths"], [])  # two has no meta changed_names in fixture? meta fallback
+        (root / "one.changes.json").write_text("{corrupt", encoding="utf-8")
+        rows = {row["name"]: row for row in gui.fleet_payload()["tasks"]}
+        self.assertEqual(rows["one"]["delta"]["paths"], ["src/a.py"])  # corrupt -> meta fallback
 
     def test_get_host_allowlist_in_tokenless_mode(self):
         port = self.server.server_port

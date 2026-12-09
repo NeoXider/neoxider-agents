@@ -217,6 +217,25 @@ const el = sel => elements[sel];
   documentStub.querySelectorAll = () => [];
   run("updateStorageFreeGate()");
 
+  // storage loading state: spinner + buttons disabled while in flight, error shown on failure
+  let resolveStorage;
+  context.__storageImpl = () => new Promise(r => { resolveStorage = r; });
+  run(`jget = async url => url.startsWith("/api/storage") ? __storageImpl() : {};`);
+  const loadingP = run("loadStorage()");
+  assert.ok(el("#storage-body").innerHTML.includes("storage.loading_report"), "loading text shown while report in flight");
+  assert.equal(el("#btn-storage-refresh").disabled, true, "refresh disabled while loading");
+  assert.equal(el("#btn-storage-free").disabled, true, "free disabled while loading");
+  resolveStorage(context.__storagePayload);
+  await loadingP;
+  assert.ok(el("#storage-body").innerHTML.includes("storage.kind_baselines"), "loaded state renders report");
+  assert.equal(el("#btn-storage-refresh").disabled, false, "refresh re-enabled after load");
+  assert.equal(el("#btn-storage-free").disabled, false, "free re-enabled after load (no checkbox DOM in stub)");
+  context.__storageImpl = async () => { throw new Error("report boom"); };
+  await run("loadStorage()");
+  assert.ok(el("#storage-body").innerHTML.includes("report boom"), "load failure shows error in panel");
+  assert.equal(el("#btn-storage-refresh").disabled, false, "buttons restored after failure");
+  assert.equal(el("#btn-storage-free").disabled, false, "free restored after failure");
+
   // autoclean save body
   el("#storage-days").value = "7";
   context.__postImpl = async () => ({older_than_days: 7});
