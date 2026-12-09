@@ -166,7 +166,7 @@ Defaults are 200 completed task fixtures plus 30 real task owners/providers. Com
 | Mechanism | Behaviour |
 |---|---|
 | Active-task registry (`store.active/`) | Launch preflight / ownership checks read only live tasks (`active_tasks()`); full `store.scan()` remains for listings. Measured on a 2,000-settled synthetic store: `guard_ownership` 4.81 ms (best) vs full-scan proxy 3744.9 ms |
-| Baselines | Git repos: `HEAD` + temp-index `git write-tree`, zero blob copies, no `.baseline.files/`. Non-git: shared content-addressed blob store (`blobstore/<2>/<sha>`, no fsync, stat-reuse deltas), mtime GC via `clean` |
+| Baselines | Default: shared content-addressed blob store for every directory (`blobstore/<2>/<sha>`, no fsync, stat-reuse deltas), mtime GC via `clean`. Git-tree baselines (`HEAD` + temp-index `git write-tree`, zero blob copies, no `.baseline.files/`) are opt-in with `AGENT_GIT_TREE_BASELINE=1` |
 | Hot write path | Heartbeat fields go to lock-free `NAME.live.json` (≥1 s cadence); `.meta` is rewritten only on state transitions — heartbeat meta writes measured 2/s → 0. Activity rows coalesce (kept-open fd), one JSON parse per provider line |
 | Dialog journal | Append-only `NAME.dialog.jsonl` (contract C1) survives the 2 MiB raw-log tail trimming; GUI chat and handoff read it |
 | `wait` | Native Toolhelp32 process snapshot (`windows.processes()`, 45 s cache in views), cmdline on demand; observe-only by default (`--own` to own) |

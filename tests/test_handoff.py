@@ -215,6 +215,74 @@ class HandoffTests(unittest.TestCase):
         self.assertEqual(code, 0, out)
         self.assertTrue(self.handoff_file("demo").exists())
 
+    def test_stop_source_json_stdout_is_json_only(self):
+        self.write_journal_task(count=2)
+        meta = read_meta(self.path(".meta"))
+        meta.update(state="running", pid=str(os.getpid()))
+        self.path(".meta").write_text("".join("%s=%s\n" % i for i in meta.items()), encoding="utf-8")
+        self.path(".log").touch()
+
+        def noisy_stop(store, name):
+            print("STOPPED-BLOCK from lifecycle.stop")  # real stop prints this on stdout
+            text = self.path(".meta").read_text(encoding="utf-8").replace("state=running", "state=stopped")
+            self.path(".meta").write_text(text, encoding="utf-8")
+            return 0
+
+        with mock.patch.object(handoff, "_stop_source", noisy_stop):
+            code, out, err = run_cli(["handoff", "demo", "--to", "claude", "-C", str(self.work),
+                                    "--stop-source", "--dry-run", "--json"])
+        self.assertEqual(code, 0, out)
+        data = json.loads(out)  # must parse: stdout is ONLY the JSON object (N4)
+        self.assertEqual(list(data), ["source", "task", "handoff", "chars", "messages", "launched"])
+        self.assertNotIn("STOPPED-BLOCK", out)
+        self.assertIn("STOPPED-BLOCK", err)
+
+    def test_orphaned_source_refused_then_stoppable(self):
+        self.write_journal_task(count=2)
+        meta = read_meta(self.path(".meta"))
+        # owner pid dead, provider pid (this process) alive -> effective() == "orphaned"
+        meta.update(state="running", pid="999999937", provider_pid=str(os.getpid()))
+        self.path(".meta").write_text("".join("%s=%s\n" % i for i in meta.items()), encoding="utf-8")
+        with mock.patch.object(handoff, "_launch_run") as launcher:
+            code, _, err = run_cli(["handoff", "demo", "--to", "claude", "-C", str(self.work), "--dry-run"])
+        self.assertEqual(code, 2)
+        launcher.assert_not_called()
+        self.assertFalse(self.handoff_file("demo").exists())
+
+        def fake_stop(store, name):
+            text = self.path(".meta").read_text(encoding="utf-8").replace("state=running", "state=stopped")
+            self.path(".meta").write_text(text, encoding="utf-8")
+            return 0
+
+        with mock.patch.object(handoff, "_stop_source", fake_stop):
+            code, out, _ = run_cli(["handoff", "demo", "--to", "claude", "-C", str(self.work),
+                                    "--stop-source", "--dry-run", "--json"])
+        self.assertEqual(code, 0, out)
+        self.assertTrue(json.loads(out)["handoff"])
+
+    def test_select_window_guarantees_latest_users(self):
+        items = [dict(role="user", text="ask-0")] + [dict(role="assistant", text="ans-%d" % i) for i in range(40)]
+        window = handoff.select_window(items, 5)
+        self.assertIn("ask-0", [item["text"] for item in window if item["role"] == "user"])
+        items = []
+        for i in range(40):
+            items.append(dict(role="user", text="ask-%d" % i))
+            items.append(dict(role="assistant", text="ans-%d" % i))
+        window = handoff.select_window(items, 5)
+        users = [item["text"] for item in window if item["role"] == "user"]
+        self.assertEqual(users, ["ask-37", "ask-38", "ask-39"])
+
+    def test_assistant_heavy_journal_keeps_request_at_small_n(self):
+        self.write_meta()
+        self.path(".original.prompt").write_text("Objective: heavy tail.", encoding="utf-8")
+        rows = [dict(seq=1, at=START, turn=0, kind="user", text="the one request ASK0")]
+        rows += [dict(seq=i + 2, at=START + i, turn=0, kind="assistant", text="block %d" % i) for i in range(40)]
+        self.path(".dialog.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+        code, out, _ = run_cli(["handoff", "demo", "--to", "claude", "-C", str(self.work),
+                                "-n", "5", "--dry-run", "--json"])
+        self.assertEqual(code, 0, out)
+        self.assertIn("the one request ASK0", Path(json.loads(out)["handoff"]).read_text(encoding="utf-8"))
+
     def test_same_engine_resumable_hint_but_launches(self):
         self.write_journal_task(count=2, engine="claude", session="sess-9")
         with mock.patch.object(handoff, "_launch_run", lambda *a: mock.Mock()), \

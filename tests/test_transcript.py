@@ -334,30 +334,50 @@ class SessionTranscriptTests(unittest.TestCase):
         self.assertIn("no session matches", err.getvalue())
 
 
-class StripSuffixTests(unittest.TestCase):
-    def test_old_progress_and_terse_forms(self):
-        from neoxider_agents.transcript import strip_neoxider_suffix
-        base = "Do the thing."
-        self.assertEqual(strip_neoxider_suffix(base + progress("demo") + TERSE), base)
-        self.assertEqual(strip_neoxider_suffix(base + progress("demo", True)), base)
+def _old_progress(name, resume=False):
+    """Pre-wave literal generator wording (PROGRESS.<name>.md forms), for strip tests."""
+    if resume:
+        return "\n\n[Progress] Keep PROGRESS.%s.md current as you continue (summary, checklist, log, conclusions)." % name
+    return ("\n\n[Progress protocol] Maintain a Markdown checkpoint file named EXACTLY PROGRESS.%s.md "
+            "in the working directory — one file PER TASK, never a shared PROGRESS.md. "
+            "If it already exists, READ IT FIRST and continue where it left off — do not redo finished steps. "
+            "Sections: 1. Summary (TL;DR) — goal, status, conclusion. 2. Checklist — [x]/[ ]/[~]. "
+            "3. Log — meaningful steps, outcomes, findings. 4. Conclusions / next steps. "
+            "Update BEFORE and AFTER each significant step. Keep it concise. Do NOT git commit.") % name
 
-    def test_new_workspace_suffix_forms(self):
+
+class StripSuffixTests(unittest.TestCase):
+    def test_generated_suffix_combinations_stripped(self):
+        from neoxider_agents.transcript import strip_neoxider_suffix
+        from neoxider_agents.lifecycle import scratch_note
+        base = "Do the thing."
+        # Every generated combination: new progress forms, old PROGRESS.* forms, TERSE, scratch note.
+        self.assertEqual(strip_neoxider_suffix(base + progress("demo") + TERSE + scratch_note("demo")), base)
+        self.assertEqual(strip_neoxider_suffix(base + progress("demo", True)), base)
+        self.assertEqual(strip_neoxider_suffix(base + TERSE + scratch_note("demo")), base)
+        self.assertEqual(strip_neoxider_suffix(base + _old_progress("demo")), base)
+        self.assertEqual(strip_neoxider_suffix(base + _old_progress("demo", True)), base)
+        self.assertEqual(strip_neoxider_suffix(base + _old_progress("demo") + TERSE + scratch_note("demo")), base)
+        self.assertEqual(strip_neoxider_suffix(base + scratch_note("other-task.1")), base)
+
+    def test_exact_generated_suffixes_and_kept_mentions(self):
         from neoxider_agents.transcript import strip_neoxider_suffix
         base = "Do the thing."
-        bracketed = ("\n\n[Progress] Keep .neoxider_agents/progress/demo.md current; "
-                     "put scratch under .neoxider_agents/scratch/demo/ and never write to the project root.")
-        self.assertEqual(strip_neoxider_suffix(base + bracketed), base)
-        multiline = ("\n\n[neoxider workspace] Files for this task live under .neoxider_agents/\n"
+        # AUDIT_R2 N11 root case: a bracketed path mention mid-text is the human's words.
+        root_case = "Read the brief [.neoxider_agents/briefs/t1.md] first. Then do X."
+        self.assertEqual(strip_neoxider_suffix(root_case), root_case)
+        # Custom bracketed text that merely resembles a suffix is NOT generated: kept verbatim.
+        custom = (base + "\n\n[Progress] Keep .neoxider_agents/progress/demo.md current; "
+                  "put scratch under .neoxider_agents/scratch/demo/ and never write to the project root.")
+        self.assertEqual(strip_neoxider_suffix(custom), custom)
+        multiline = (base + "\n\n[neoxider workspace] Files for this task live under .neoxider_agents/\n"
                      "Scratch goes in .neoxider_agents/scratch/demo/; do not create logs in the project root.")
-        self.assertEqual(strip_neoxider_suffix(base + multiline), base)
-        from neoxider_agents.lifecycle import TERSE, scratch_note
-        self.assertEqual(strip_neoxider_suffix(base + scratch_note("demo")), base)
-        self.assertEqual(strip_neoxider_suffix(base + TERSE + scratch_note("demo")), base)
+        self.assertEqual(strip_neoxider_suffix(multiline), multiline)
         # An unbracketed paragraph is the human's own text even when it names the folder.
         plain = base + "\n\nPut scratch notes under .neoxider_agents/scratch/demo/ for this task."
         self.assertEqual(strip_neoxider_suffix(plain), plain)
         # A user sentence merely mentioning the folder mid-text is not a suffix.
-        keeping = base + "\n\nMention .neoxider_agents only in passing here."
+        keeping = base + "\n\nMention .neoxider_agents only in passing here. Then continue."
         self.assertEqual(strip_neoxider_suffix(keeping), keeping)
 
 

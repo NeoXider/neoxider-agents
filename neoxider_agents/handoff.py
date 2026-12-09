@@ -6,6 +6,7 @@ helper of the same name when `workspace.py` is not present) plus a `.json` sidec
 Exit codes: 0 success, 2 refused live source without --stop-source, 1 other errors
 (ValueError raised to cli.main, which prints one line and returns 1).
 """
+import contextlib
 import json
 import os
 import re
@@ -18,7 +19,7 @@ from . import transcript as tx
 from .state import atomic_write, native_path, read_meta, valid_name
 
 ROOT = Path(__file__).resolve().parent.parent
-LIVE = ("running", "idle")
+LIVE = ("running", "idle", "orphaned")
 OBJECTIVE_CAP = 4000
 INBOX_CAP = 4000
 FILES_CAP = 100
@@ -256,9 +257,26 @@ def inbox_texts(store, name):
 
 
 def select_window(items, count):
-    if not count or count <= 0 or len(items) <= count:
-        return list(items)
-    return list(items[-count:])
+    """Last `count` items, guaranteed to include the latest user requests (AUDIT_R2 N18).
+
+    The window always covers at least the last 3 user items (or every user item when
+    fewer exist) plus all trailing items after the earliest of those, so an
+    assistant-heavy tail cannot push every request out of a small `-n`. The window may
+    therefore exceed `count` when needed for that guarantee; the char budget still caps
+    the rendered file. `count` <= 0 means all items.
+    """
+    items = list(items or [])
+    if not items or not count or count <= 0 or len(items) <= count:
+        return items
+    positions = [index for index, item in enumerate(items)
+                 if (item.get("role") if isinstance(item, dict) else item[0]) == "user"]
+    if len(positions) >= 3:
+        start = min(len(items) - count, positions[-3])
+    elif positions:
+        start = 0
+    else:
+        start = len(items) - count
+    return items[start:]
 
 
 def budget_conversation(items, allocation):
@@ -455,7 +473,13 @@ def command(store, opts, args):
                 print("handoff: task '%s' is %s; stop it first or pass --stop-source" % (name, state),
                       file=sys.stderr)
                 return 2
-            _stop_source(store, name)
+            if as_json:
+                # lifecycle.stop prints its STOPPED block on stdout; with --json stdout must
+                # stay JSON-only (AUDIT_R2 N4), so send the stop chatter to stderr.
+                with contextlib.redirect_stdout(sys.stderr):
+                    _stop_source(store, name)
+            else:
+                _stop_source(store, name)
             meta = read_meta(store.path(name, ".meta"))
             state = effective(store, name, meta) if meta else state
         journal = dialog_items(store, name)

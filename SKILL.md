@@ -1,6 +1,6 @@
 ---
 name: neoxider-agents
-description: Delegate and coordinate CLI coding workers through neoxider launchers (Codex, Claude Code, Kimi Code, OpenCode, Gemini, Devin, Junie or GLM via Z.ai), inspect their results, send durable follow-ups and recover settled tasks. Triggers: `/ultra <objective>` (ultra/swarm mode) and `/teams <objective>` (multi-team mode) in the user's own prompt. Use for CLI fleet work or an explicit CLI/model request; normally create workers only for tasks estimated at 15 minutes or more of useful work, keep smaller work local, and honor the requested native/CLI route.
+description: Delegate and coordinate CLI coding workers through neoxider launchers (Codex, Claude Code, Kimi Code, OpenCode, Gemini, Devin, Junie or GLM via Z.ai), inspect their results, send durable follow-ups and recover settled tasks. Triggers /ultra OBJECTIVE (ultra mode) and /teams OBJECTIVE (multi-team mode) when the user types them in their own prompt. Use for CLI fleet work or an explicit CLI/model request; normally create workers only for tasks estimated at 15 minutes or more of useful work, keep smaller work local, and honor the requested native/CLI route.
 ---
 
 # CLI Subagents (Codex Orchestration)
@@ -79,11 +79,11 @@ Compact rules:
         **Junie for bulk, frequent and simple work, including screenshot checks** (cost 0); neither for driving a
         game. Re-measure when either CLI or model changes.
     - Follow-up delivery on a live task never errors because of the engine (contract C3):
-      order is steer into the live turn (claude/glm, `steered (#N)`), else interrupt+resume
-      (codex/opencode/kimi/devin, `[agent.sh] resuming (#N)`), else queue for turn end
-      (junie/gemini/no session id, `queued (#N) task=NAME delivers when the current turn ends`).
-      `--interrupt`/`--now` forces interrupt (errors if impossible), `--queue` forces queueing,
-      `AGENT_NO_STEER=1` disables steering.
+      default order is interrupt+resume (codex/opencode/kimi/devin, and claude/glm by default,
+      `[agent.sh] resuming (#N)`), else queue for turn end (junie/gemini/no session id,
+      `queued (#N) task=NAME delivers when the current turn ends`). Steering is off by default —
+      `AGENT_STEER=1` opts in for claude/glm only (`steered (#N)`).
+      `--interrupt`/`--now` forces interrupt (errors if impossible), `--queue` forces queueing.
     - Failures land in `status`/`result` as the provider's own message (no model, quota, wrong `-m`); read it before
       a retry, and move the task to the other of the two instead of repeating the same refusal.
   - **Ordinary engineering goes to Codex** (gpt-6.2-sol high): features, fixes, merges and conflicts, releases,
@@ -443,7 +443,7 @@ Get-Content -Raw prompt.txt | & $SK -            # stdin; Unicode and long text
 & $SK test-api --base-url http://127.0.0.1:8080 --goal "check /health, then POST+GET /item" --out r.json
                                                      # thin wrapper on `run`: agent exercises a local
                                                      # HTTP API via its own curl/shell, returns strict JSON
-& $SK send NAME [--interrupt | --now | --queue | --if-running] [-C dir] (TEXT | --prompt-file F) # live: steer -> interrupt+resume -> queue
+& $SK send NAME [--interrupt | --now | --queue | --if-running] [-C dir] (TEXT | --prompt-file F) # live: interrupt+resume -> queue (steer only AGENT_STEER=1, claude/glm)
 & $SK send NAME --flush --now [--sequence N]            # send all pending messages or just #N
 & $SK reply NAME [--now] [-C dir] (TEXT | --prompt-file F) # identical alias; session/dir from meta
 & $SK send --flush NAME                          # deliver an undelivered inbox after wrapper failure
@@ -459,7 +459,7 @@ Get-Content -Raw prompt.txt | & $SK -            # stdin; Unicode and long text
 & $SK log  -f fix-readme                         # follow a live background agent (tail -f)
 & $SK log  -l fix-readme                         # only the last step
 & $SK last fix-readme                            # only the agent's last answer
-& $SK transcript fix-readme -n 40 --out handoff.md # hand a session to another agent: ordered prompts, follow-ups (delivery state) and answers; give that file to the new worker (--session ID reads a Claude Code/Codex session)
+& $SK transcript fix-readme -n 40 --out .neoxider_agents/handoff/transcript-fix-readme.md # ordered prompts, follow-ups (delivery state) and answers in a scratch file under .neoxider_agents/handoff/ (--session ID reads a Claude Code/Codex session); to MOVE the session to another engine use `handoff` (next line), which launches there
 & $SK handoff fix-readme --to opencode/openrouter/meta/muse-ember-1.1:free/max # move a session to another engine/model: budgeted continuation file in .neoxider_agents/handoff/ + tracked run there (MODEL may contain slashes; EFFORT is the last segment only when it is a known effort word); --dry-run writes only, --stop-source stops a live source (refused without it, exit 2)
 & $SK sessions "widget crash" [-e all] [--since 30d] # find the task/Claude/Codex session where it was discussed (user+assistant text only, newest first, stops at -n 20); no QUERY lists recent sessions; each row prints its transcript command
 & $SK result fix-readme [--json]                 # state, answer, files, duration, known usage/cost, control history
@@ -576,9 +576,10 @@ To restore old progress/live-output defaults, use `--progress -v`; use `--log` f
 dirty git tree or a non-git hash manifest. In a shared work directory, the delta describes edits
 during this task's lifetime. It cannot prove which concurrent agent authored an edit. The overlap
 warnings make shared-file edits visible; declare disjoint ownership or use isolated worktrees.
-Declared `--owns` scopes reported paths. Start status/hashes live in `.baseline.json`: git repos
-reference `HEAD` + a temp-index `write-tree` (zero blob copies, no `.baseline.files/`), non-git
-dirs use a shared content-addressed blob store with mtime GC; large/binary fingerprints remain
+Declared `--owns` scopes reported paths. Start status/hashes live in `.baseline.json`: by default
+every directory uses a shared content-addressed blob store with mtime GC. Git-tree baselines
+(`HEAD` + temp-index `write-tree`, zero blob copies) are opt-in with
+`AGENT_GIT_TREE_BASELINE=1`; large/binary fingerprints remain
 comparable without line counts. Final deltas are frozen in `.changes.json`. `.history.jsonl` contains
 allowlisted redacted control metadata, never prompt bodies. Common VCS/dependency/cache/build
 directories, progress artifacts, `.agent*` and the state subtree are ignored by manifests.
@@ -604,7 +605,7 @@ holder PID. See [performance limits](docs/PERFORMANCE.md).
 |---|---|
 | Ask for a quick answer | `ask TEXT`, answer-only output and task exit code |
 | Launch a tracked worker | `run TEXT` or implicit `neoxider TEXT`; retain harness tracking |
-| Send / interrupt | `send NAME TEXT` (steer → interrupt+resume → queue) / `send NAME --now TEXT` (force) |
+| Send / interrupt | `send NAME TEXT` (interrupt+resume → queue; steer only with `AGENT_STEER=1`) / `send NAME --now TEXT` (force) |
 | Observe progress | `peek NAME`, `watch NAME`, `top --once` |
 | Review edits / completion | `diff NAME`, `result NAME --json` |
 | Stop / resume saved context | `stop NAME`, `restart NAME`; process-tree termination preserves edits |
@@ -612,17 +613,18 @@ holder PID. See [performance limits](docs/PERFORMANCE.md).
 ## Control foreign workers like native subagents
 
 Apply the routing default and explicit overrides. For a selected CLI engine, `send`/`peek`/`stop`/`restart` give
-the wrapper a similar control surface: inspect work, steer a live task, interrupt it, and resume
+the wrapper a similar control surface: inspect work, steer a live task (`AGENT_STEER=1`, opt-in), interrupt it, and resume
 its saved context. Start resume commands and `wait` through your harness's tracked background
 mechanism when they can run for a long time; a running-task `send` returns immediately.
 
 `send NAME "message"` persists the message in `$AGENT_CLI_LOGS/NAME.inbox/`. On a live task the
 default order (capabilities from `providers/<engine>/provider.json`, exposed as `capabilities`):
-steer into the running turn (claude/glm, `steered (#N)`), else interrupt+resume
-(codex/opencode/kimi/devin, `[agent.sh] resuming (#N)`), else queue for turn end
+interrupt+resume (codex/opencode/kimi/devin, and claude/glm by default —
+`[agent.sh] resuming (#N)`), else queue for turn end
 (junie/gemini/no session id, `queued (#N) task=NAME delivers when the current turn ends`).
+Steering is **off by default**: `AGENT_STEER=1` opts in for claude/glm only (`steered (#N)`).
 A plain send never errors for engine reasons. `--interrupt`/`--now` forces interrupt+resume and
-errors if impossible; `--queue` forces turn-end delivery; `AGENT_NO_STEER=1` disables steering;
+errors if impossible; `--queue` forces turn-end delivery;
 `send --if-running` queues only into a live task and returns 3 for a settled task. Once enqueued
 and (for interrupt) requested, send reports success — the receipt is the source of truth.
 `send` to an orphaned task kills the orphan tree first; re-running a task name with undelivered

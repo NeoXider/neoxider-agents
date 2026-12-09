@@ -71,7 +71,7 @@ def usage(command=""):
             print("Only human-written user text and assistant text are kept: tool calls and results, thinking, system and")
             print("developer messages, injected <system-reminder>-style wrappers and image data are dropped ([image] marks one).")
             print("Defaults: the newest -n 30 messages after --role (0 = all), --role all, --md; --max-chars N truncates each; --out writes UTF-8.")
-            print("Handoff: neoxider transcript NAME -n 40 --out handoff.md, then give that file to the new worker.")
+            print("Handoff: neoxider handoff NAME --to ENGINE/MODEL launches a continuation in another engine.")
         if command == "sessions":
             print("Without QUERY: the newest sessions first, one row each: engine, last activity, message count, the id")
             print("transcript accepts (task NAME, or a Claude/Codex session id), title and working directory.")

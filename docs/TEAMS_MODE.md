@@ -87,10 +87,11 @@ in a loop; never silently substitute a model/effort when a route refuses.
 
 ## Lead mechanics (exactly this)
 
-Wrapper (absolute path, bash and PowerShell alike):
+Wrapper — resolve it once and reuse it everywhere below (bash and PowerShell alike):
 
 ```
-python D:/Git/neoxider-agents/agent.py <command> ...
+$SK = '<resolved agent.ps1 path>'        # PowerShell; bash: SK='<resolved agent.sh path>'
+& $SK <command> ...                      # e.g. python <resolved agent.py> when no launcher script fits
 ```
 
 Root launch sequence:
@@ -112,7 +113,7 @@ Root launch sequence:
 Lead launch of a member (detached — survives the lead's turn):
 
 ```
-python D:/Git/neoxider-agents/agent.py fan -e <engine> -m <model> -f <effort> -C <worktree> -t <member-base> "Read your brief <abs brief path> first and follow it exactly. Your mailbox is <abs mailbox path>."
+& $SK fan -e <engine> -m <model> -f <effort> -C <worktree> -t <member-base> "Read your brief <abs brief path> first and follow it exactly. Your mailbox is <abs mailbox path>."
 ```
 
 - `fan` names the task `<member-base>-01`. Never set/change `AGENT_PARENT`.
@@ -126,7 +127,7 @@ default now (it never stops watched tasks; `--own` is the opt-in that stops the
 tree when the wait is interrupted) — still safer to poll: loop instead:
 
 ```
-python D:/Git/neoxider-agents/agent.py status '<wave>-<team>-*'
+& $SK status '<wave>-<team>-*'
 ```
 then read changed mailbox files, sleep ≤100 s, repeat. Use `peek <task> -n 15`
 only when a member looks stuck. **Never end the lead's turn while a member is
@@ -208,11 +209,11 @@ and per-path diff review.
 ## Commands a lead uses
 
 ```powershell
-$NXA = 'python D:/Git/neoxider-agents/agent.py'
-& python D:/Git/neoxider-agents/agent.py status '<wave>-<team>-*'
-& python D:/Git/neoxider-agents/agent.py peek <member-task> -n 15
-& python D:/Git/neoxider-agents/agent.py diff <member-task> --stat
-& python D:/Git/neoxider-agents/agent.py send <member-task> --prompt-file "<abs brief>"
+$SK = '<resolved agent.ps1 path>'   # defined once near first use (see Lead mechanics)
+& $SK status '<wave>-<team>-*'
+& $SK peek <member-task> -n 15
+& $SK diff <member-task> --stat
+& $SK send <member-task> --prompt-file "<abs brief>"
 ```
 
 Leads never `run` new sessions outside their roster, never commit/push (unless
