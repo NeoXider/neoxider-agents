@@ -896,6 +896,9 @@ def _execute(store, name, opts, provider, model, effort, session, prompt, resume
             store.path(name, ".live.json").unlink()
         except OSError:
             pass
+        # A turn start is a state transition: stamp activity so a second or later turn of this owner
+        # (inbox drain, interrupt + resume) does not read idle until the provider prints.
+        store.update(name, activity_epoch=time.time())
         turn = Turn(store, name, provider, model, effort, opts["dir"], session, augmented,
                     opts.get("terminal", False), **_dialog_kwargs(resume, delivered))
         turn_started = time.monotonic()

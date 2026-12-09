@@ -1532,23 +1532,26 @@ def dialog_records_payload(name, after=None, before=None, limit=None):
                 else:
                     first_turn = records_all[0].get("turn") if type(records_all[0].get("turn")) is int else 0
                     pre = [r for r in fallback if type(r.get("turn")) is int and r["turn"] < first_turn]
-                # Seam dedupe: drop trailing pre records duplicating the journal boundary.
-                first_asst = next((r for r in records_all if r.get("kind") == "assistant"), None)
                 def _seam_text(record):
                     return str(record.get("text") or "").strip()
-                while pre:
-                    tail = pre[-1]
-                    if tail.get("kind") == "user" and first_user is not None and (
-                            (type(tail.get("sequence")) is int
-                             and type(first_user.get("sequence")) is int
-                             and tail["sequence"] == first_user["sequence"])
-                            or (_seam_text(tail) and _seam_text(tail) == _seam_text(first_user))):
-                        pre.pop()
-                    elif tail.get("kind") == "assistant" and first_asst is not None \
-                            and _seam_text(tail) and _seam_text(tail) == _seam_text(first_asst):
-                        pre.pop()
-                    else:
-                        break
+                # WHY: the raw log keeps receiving the journaled turns, so the fallback can hold the
+                # journal's first turn and later ones. Cut it at the last fallback user record that is
+                # the journal's first user message (by inbox sequence, else by text) and drop the rest.
+                if pre and first_user is not None:
+                    def _is_first_user(record):
+                        if record.get("kind") != "user":
+                            return False
+                        if type(record.get("sequence")) is int and type(first_user.get("sequence")) is int:
+                            return record["sequence"] == first_user["sequence"]
+                        return bool(_seam_text(record)) and _seam_text(record) == _seam_text(first_user)
+                    cut = None
+                    for index, record in enumerate(pre):
+                        if _is_first_user(record):
+                            cut = index
+                    if cut is not None:
+                        seam_turn = pre[cut].get("turn")
+                        # the cut user record opens its fallback step; drop that whole step too
+                        pre = [r for r in pre[:cut] if seam_turn is None or r.get("turn") != seam_turn]
             if pre:
                 if records_all:
                     first_seq = records_all[0]["seq"]

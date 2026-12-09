@@ -156,6 +156,35 @@ class HandoffTests(unittest.TestCase):
                                ("user", "third ask"), ("assistant", "third answer")])
         self.assertEqual([text for _role, text in got].count("third ask"), 1)
 
+    def test_dialog_items_no_duplicates_when_log_also_holds_journaled_turns(self):
+        # R4-1: the raw log keeps receiving turns after the journal starts; those turns must
+        # come from the journal only, never twice.
+        from neoxider_agents.dialog import DialogJournal
+        from neoxider_agents.state import Store
+        self.write_meta()
+        self.path(".original.prompt").write_text("first ask", encoding="utf-8")
+        log = ["", "========== [run] %s | task=demo engine=codex session=s-1 ==========" % stamp(START),
+               "> PROMPT:", "first ask", MARK, MARK, "first answer",
+               "========== [reply] %s | task=demo engine=codex session=s-1 ==========" % stamp(START + 300),
+               "> ANSWER:", "Message #3:", "second ask", MARK, MARK, "second answer",
+               "========== [reply] %s | task=demo engine=codex session=s-1 ==========" % stamp(START + 600),
+               "> ANSWER:", "Message #4:", "third ask", MARK, MARK, "third answer",
+               "========== [reply] %s | task=demo engine=codex session=s-1 ==========" % stamp(START + 900),
+               "> ANSWER:", "Message #5:", "fourth ask", MARK, MARK, "fourth answer"]
+        self.path(".log").write_text("\n".join(log) + "\n", encoding="utf-8")
+        store = Store(str(self.state))
+        journal = DialogJournal(store, "demo")
+        journal.begin_turn("third ask", source="send")
+        journal.feed(None, "third answer")
+        journal.turn_end("done", 0)
+        journal.begin_turn("fourth ask", source="send")
+        journal.feed(None, "fourth answer")
+        journal.turn_end("done", 0)
+        texts = [item["text"].strip() for item in handoff.dialog_items(store, "demo")]
+        for text in ("first ask", "second ask", "third ask", "fourth ask", "fourth answer"):
+            self.assertEqual(texts.count(text), 1, (text, texts))
+        self.assertLess(texts.index("second answer"), texts.index("third ask"))
+
     def test_fallback_transcript_without_journal(self):
         self.write_meta()
         original = "Build the fallback thing."

@@ -162,23 +162,23 @@ def dialog_items(store, name):
             continue
         text = item.get("text") or ""
         if str(text).strip():
-            pre.append(dict(role=item["role"], text=str(text)))
-    first_user_item = next((item for item in items if item["role"] == "user"), None)
-    first_asst_item = next((item for item in items if item["role"] == "assistant"), None)
-
-    def _same(left, right):
-        return bool(left and right and str(left.get("text") or "").strip()
-                    and str(left.get("text") or "").strip() == str(right.get("text") or "").strip())
-
-    while pre:
-        tail = pre[-1]
-        if tail["role"] == "user" and _same(tail, first_user_item):
-            pre.pop()
-        elif tail["role"] == "assistant" and _same(tail, first_asst_item):
-            pre.pop()
-        else:
-            break
-    return pre + items
+            pre.append(dict(role=item["role"], text=str(text), sequence=item.get("sequence")))
+    # WHY: the raw log keeps receiving the journaled turns, so the transcript also contains them.
+    # Cut it at the journal's first user message (by inbox sequence, else by text) and drop the rest.
+    first_sequence = first_user_row.get("sequence") if first_user_row is not None else None
+    first_text = str((first_user_row or {}).get("text") or "").strip()
+    cut = None
+    for index, item in enumerate(pre):
+        if item["role"] != "user":
+            continue
+        if type(first_sequence) is int and type(item.get("sequence")) is int:
+            if item["sequence"] == first_sequence:
+                cut = index
+        elif first_text and item["text"].strip() == first_text:
+            cut = index
+    if cut is not None:
+        pre = pre[:cut]
+    return [dict(role=item["role"], text=item["text"]) for item in pre] + items
 
 
 TODO_PATTERNS = (
