@@ -119,12 +119,31 @@ def _unescape(lines):
     return [MARK if line == MARK + " " else line for line in lines]
 
 
+WORKSPACE_SUFFIX = re.compile(
+    r"\n*\[[^\]\n]*(?:\.neoxider_agents|Progress)[^\]\n]*\][^\n]*(?:\n[^\n]*){0,20}\s*\Z")
+
+
 def strip_neoxider_suffix(text):
-    """Remove the style and progress paragraphs neoxider appends to a launch prompt."""
+    """Remove the style and progress paragraphs neoxider appends to a launch prompt.
+
+    Both suffix forms: the old `[Progress protocol] PROGRESS.<task>.md ...` paragraph and
+    the C4 workspace form (bracketed heading naming `.neoxider_agents`, possibly multiline,
+    e.g. a scratch-dir line under `.neoxider_agents/scratch/<task>/`). The trailing-paragraph
+    fallback covers an unbracketed final paragraph that clearly is the injected suffix.
+    """
     from .lifecycle import TERSE
     if text.endswith(TERSE):
         text = text[:-len(TERSE)]
-    return PROGRESS.sub("", text)
+    text = PROGRESS.sub("", text)
+    text = WORKSPACE_SUFFIX.sub("", text)
+    for _ in range(2):
+        head, sep, tail = text.rpartition("\n\n")
+        if not sep or not tail.strip() or len(tail) > 2000 or ".neoxider_agents" not in tail:
+            break
+        if not any(marker in tail for marker in ("scratch", "[Progress", "PROGRESS.", "progress/")):
+            break
+        text = head
+    return text
 
 
 def strip_injected(text):
@@ -425,6 +444,28 @@ def codex_home():
     return Path(os.environ.get("CODEX_HOME") or str(Path.home() / ".codex"))
 
 
+def glm_home():
+    """GLM's own Claude config dir (providers/glm/provider.py config_dir): Claude-format transcripts."""
+    if os.environ.get("AGENT_GLM_CLAUDE_CONFIG_DIR"):
+        return Path(os.environ["AGENT_GLM_CLAUDE_CONFIG_DIR"])
+    root = os.environ.get("AGENT_CLI_LOGS") or str(Path.home() / ".claude/agent-cli-logs")
+    return Path(root) / "glm-claude-config"
+
+
+def junie_home():
+    return Path(os.environ.get("JUNIE_HOME") or str(Path.home() / ".junie"))
+
+
+def opencode_db():
+    """OpenCode's SQLite store: $OPENCODE_DB, else XDG_DATA_HOME/opencode, else ~/.local/share/opencode."""
+    if os.environ.get("OPENCODE_DB"):
+        return Path(os.environ["OPENCODE_DB"])
+    data = os.environ.get("XDG_DATA_HOME")
+    if data:
+        return Path(data) / "opencode" / "opencode.db"
+    return Path.home() / ".local/share/opencode/opencode.db"
+
+
 # Byte-level line classes: most of a session file is tool output, images and request blobs.
 # HEAD markers are tested on a line's first bytes only, so those lines are never decoded or
 # scanned; a JSON key never matches message text, where its quotes are escaped. A layout
@@ -625,11 +666,17 @@ def sniff(path):
     except OSError:
         pass
     resolved = str(Path(path).resolve()).lower()
+    if Path(path).name == "opencode.db":
+        return "opencode"
     if resolved.startswith(str(codex_home().resolve()).lower()):
         return "codex"
     if resolved.startswith(str(claude_home().resolve()).lower()):
         return "claude"
-    raise ValueError("cannot tell which CLI wrote %s; add -e claude or -e codex" % path)
+    if resolved.startswith(str(glm_home().resolve()).lower()):
+        return "claude"
+    if resolved.startswith(str(junie_home().resolve()).lower()):
+        return "junie"
+    raise ValueError("cannot tell which CLI wrote %s; add -e claude, codex or opencode" % path)
 
 
 def _codex_files():
@@ -657,11 +704,14 @@ def find_session(ref, engine=""):
         return path, engine or sniff(path)
     if not REF.match(ref):
         raise ValueError("--session '%s' is neither a file nor a session id; pass the .jsonl path or its id" % ref)
+    if engine == "junie":
+        raise ValueError("junie sessions have no readable user/assistant conversation format "
+                         "(events.jsonl holds tool/status blocks only; state.json is a private serialized blob)")
     found = []
-    if engine in ("", "claude"):
-        projects = claude_home() / "projects"
-        if projects.is_dir():
-            found += [(match, "claude") for match in projects.glob("*/%s*.jsonl" % ref)]
+    if engine in ("", "claude", "glm"):
+        for projects in (claude_home() / "projects", glm_home() / "projects"):
+            if projects.is_dir():
+                found += [(match, "claude") for match in projects.glob("*/%s*.jsonl" % ref)]
     if engine in ("", "codex"):
         codex = [match for match in _codex_files() if ref in match.name]
         if not codex and engine == "codex" or not codex and not found:
@@ -671,16 +721,151 @@ def find_session(ref, engine=""):
     found = exact or found
     if len(found) == 1:
         return found[0]
+    if not found and engine in ("", "opencode"):
+        db = opencode_db()
+        if db.is_file() and _opencode_session_id(db, ref):
+            return db, "opencode"
     if not found:
-        where = {"claude": str(claude_home() / "projects"), "codex": str(codex_home() / "sessions")}
-        places = " or ".join(where[kind] for kind in ([engine] if engine else ["claude", "codex"]))
+        where = {"claude": str(claude_home() / "projects"), "codex": str(codex_home() / "sessions"),
+                 "glm": str(glm_home() / "projects"), "opencode": str(opencode_db())}
+        places = " or ".join(where[kind] for kind in ([engine] if engine else ["claude", "codex", "opencode"]))
         raise ValueError("no session matches '%s' under %s; pass the .jsonl path instead" % (ref, places))
     listing = ", ".join(str(match) for match, _ in found[:5])
     raise ValueError("--session '%s' matches %d files (%s); use a longer id or the path" % (ref, len(found), listing))
 
 
+def _opencode_connect(db):
+    import sqlite3
+    uri = "file:%s?mode=ro" % Path(db).resolve().as_posix()
+    return sqlite3.connect(uri, uri=True, timeout=5)
+
+
+def _opencode_session_id(db, ref):
+    """The full session id REF names in DB (exact, or a unique prefix), or "" when none/ambiguous."""
+    try:
+        connection = _opencode_connect(db)
+        try:
+            rows = connection.execute(
+                "select id from session where id = ? or id like ? limit 3", (ref, ref + "%")).fetchall()
+        except sqlite3.Error:
+            return ""
+    except Exception:
+        return ""
+    finally:
+        try:
+            connection.close()
+        except Exception:
+            pass
+    exact = [row[0] for row in rows if row[0] == ref]
+    if exact:
+        return exact[0]
+    return rows[0][0] if len(rows) == 1 else ""
+
+
+def opencode_items(ref, db=None):
+    """(items, info) of an OpenCode session read straight from its SQLite store, no server needed.
+
+    OPENCODE_DB (or $XDG_DATA_HOME/opencode/opencode.db) holds session/message/part rows;
+    text parts are the conversation, reasoning/tool parts are dropped and synthetic
+    (injected-context) parts are skipped.
+    """
+    import sqlite3
+    path = Path(db or opencode_db())
+    if not path.is_file():
+        raise ValueError("opencode: no database at %s; set OPENCODE_DB to opencode.db" % path)
+    if str(ref).endswith(".db"):
+        raise ValueError("opencode: pass a session id (ses_...), not the database path; "
+                         "set OPENCODE_DB=%s" % path)
+    try:
+        connection = _opencode_connect(path)
+    except sqlite3.Error as error:
+        raise ValueError("opencode: cannot open %s read-only: %s" % (path, error))
+    try:
+        rows = connection.execute("select id from session where id = ? or id like ? limit 3",
+                                  (ref, ref + "%")).fetchall()
+        exact = [row[0] for row in rows if row[0] == ref]
+        session_id = exact[0] if exact else (rows[0][0] if len(rows) == 1 else "")
+        if not session_id:
+            raise ValueError("opencode: no unique session matches '%s' in %s" % (ref, path))
+        row = connection.execute("select directory, title, model, agent from session where id = ?",
+                                 (session_id,)).fetchone()
+        directory, title, model_raw, agent = (row or ("", "", "", ""))[:4]
+        model = ""
+        try:
+            parsed = json.loads(model_raw or "{}")
+            model = parsed.get("id") or parsed.get("modelID") or "" if isinstance(parsed, dict) else str(parsed)
+        except (ValueError, TypeError):
+            model = str(model_raw or "")
+        items = []
+        messages = connection.execute(
+            "select id, data, time_created from message where session_id = ? order by time_created, id",
+            (session_id,)).fetchall()
+        for message_id, data_raw, created in messages:
+            try:
+                data = json.loads(data_raw or "{}")
+            except (ValueError, TypeError):
+                continue
+            role = data.get("role")
+            if role not in ("user", "assistant"):
+                continue
+            texts = []
+            for (part_raw,) in connection.execute(
+                    "select data from part where message_id = ? order by time_created, id",
+                    (message_id,)).fetchall():
+                try:
+                    part = json.loads(part_raw or "{}")
+                except (ValueError, TypeError):
+                    continue
+                if part.get("type") != "text" or part.get("synthetic"):
+                    continue
+                text = part.get("text") or ""
+                texts.append(strip_injected(text) if role == "user" else text.strip())
+            text = "\n\n".join(part for part in texts if part).strip()
+            if not text:
+                continue
+            at = created / 1000.0 if isinstance(created, (int, float)) and created else None
+            if role == "assistant":
+                _add_assistant(items, text, at)
+            else:
+                items.append(dict(role="user", at=at, text=text))
+        todos = []
+        try:
+            todos = [row[0] for row in connection.execute(
+                "select content from todo where session_id = ? and status not in ('completed', 'done', 'cancelled') "
+                "order by position, time_created", (session_id,)).fetchall()]
+        except sqlite3.Error:
+            todos = []
+    finally:
+        connection.close()
+    info = dict(engine="opencode", model=model, cwd=directory or "", session=session_id,
+                title_text=title or "", todos=todos, agent=agent or "")
+    return items, info
+
+
+def junie_transcript(path):
+    """Junie sessions: no readable conversation (see find_session); fail loudly instead of inventing text."""
+    raise ValueError("junie session %s has no readable user/assistant conversation: events.jsonl holds "
+                     "tool/status blocks only and state.json is a private serialized blob" % path)
+
+
 def session_transcript(ref, engine=""):
+    if engine == "opencode":
+        items, info = opencode_items(ref)
+        title = "opencode session %s" % (info.get("session") or ref)
+        if info.get("title_text"):
+            title += " (%s)" % info["title_text"]
+        info.update(title=title, source=str(opencode_db()), state="", notes=[])
+        return items, info
     path, engine = find_session(ref, engine)
+    if engine == "opencode":
+        items, info = opencode_items(ref)
+        title = "opencode session %s" % (info.get("session") or ref)
+        if info.get("title_text"):
+            title += " (%s)" % info["title_text"]
+        info.update(title=title, source=str(path), state="", notes=[])
+        return items, info
+    if engine == "junie":
+        items, info = junie_transcript(path), None
     try:
         items, info = (codex_transcript if engine == "codex" else claude_transcript)(path)
     except OSError as error:
@@ -741,8 +926,8 @@ def command(opts, args):
     if opts.get("--md") and opts.get("--json"):
         raise ValueError("transcript: choose --md or --json, not both")
     engine = opts.get("engine", "")
-    if engine not in ("", "claude", "codex"):
-        raise ValueError("transcript: -e must be claude or codex (a neoxider task reads its own engine)")
+    if engine not in ("", "claude", "codex", "glm", "opencode", "junie"):
+        raise ValueError("transcript: -e must be claude, codex, glm or opencode (a neoxider task reads its own engine)")
     session = opts.get("session")
     if session:
         if args:

@@ -28,7 +28,13 @@ class RuntimeProfileError(RuntimeError):
 _KEY = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
 _SYSTEM_KEYS = frozenset(("PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "COMSPEC",
                           "TEMP", "TMP", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE",
-                          "TZ", "HOME", "USERPROFILE"))
+                          "TZ", "HOME", "USERPROFILE",
+                          # Windows system locations: omitting these breaks child
+                          # launchers (`%SystemDrive%`-style paths, %APPDATA% config).
+                          "SYSTEMDRIVE", "PROGRAMDATA", "ALLUSERSPROFILE", "APPDATA",
+                          "LOCALAPPDATA", "PROGRAMFILES", "PROGRAMFILES(X86)",
+                          "PROGRAMW6432", "HOMEDRIVE", "HOMEPATH", "USERNAME", "OS",
+                          "PROCESSOR_ARCHITECTURE", "NUMBER_OF_PROCESSORS"))
 _PATHS = ("config", "cache", "data", "state")
 _SEEDS = {"opencode": {"config/opencode/opencode.json", "cache/opencode/models.json"},
           "codex": {"state/models.json"}}

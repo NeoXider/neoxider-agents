@@ -16,7 +16,10 @@ from .providers import get_provider
 from .state import Lock, atomic_write
 
 
-ROLES = ("planner", "implementer", "reviewer", "verifier", "skeptic")
+ROLES = ("implementer", "reviewer", "verifier", "skeptic")
+NOT_IMPLEMENTED = ("ultra run|plan|status SCRIPT is not implemented: the scripted workflow "
+                   "runner has not shipped. Use `swarm plan \"<objective>\"` plus tracked run/fan "
+                   "for manual ultra (swarm/ultra score, map and plan remain available).")
 SETTLED = {"done", "error", "stopped", "limited", "silent", "waiting"}
 TAG = re.compile(r"(good for|bad for|never use(?: for)?)(?:\s*:\s*|\s+)(.+)", re.I)
 IDENTIFIER = re.compile(r"[A-Za-z0-9_-]+")
@@ -215,6 +218,13 @@ class Memory:
         self.path = root / "swarm_memory.jsonl"
         self.markdown = root / "swarm_memory.md"
 
+    def rows(self):
+        if not self.path.exists():
+            return []
+        with Lock(self.path):
+            rows, _ = _scan(self.path)
+        return rows
+
     def score(self, threshold):
         if not self.path.exists():
             return _score([], threshold)
@@ -314,6 +324,27 @@ def _cli_route(override):
     return _resolve(opts["engine"], opts.get("model", ""), opts.get("effort", ""))
 
 
+# Measured fallbacks (AUDIT U4, 2026-11-18 runs): ~4M input tokens per ordinary
+# worker; 114-504M input tokens per whole ultra run. Used only when swarm_memory
+# has no rows with reported tokens.
+FALLBACK_TOKENS_PER_WORKER = 4_000_000
+FALLBACK_ULTRA_RUN_TOKENS = (114_000_000, 504_000_000)
+
+
+def _estimate_tokens(values):
+    """Median reported tokens per worker from swarm_memory rows, else fallback."""
+    known = [value for value in values if type(value) in (int, float) and math.isfinite(value) and value >= 0]
+    if known:
+        return dict(source="swarm_memory", samples=len(known),
+                    tokens_per_worker=int(median(known)), ultra_run_input_tokens=None,
+                    note="Median of reported tokens over %d swarm_memory row(s)." % len(known))
+    return dict(source="measured_fallback", samples=0,
+                tokens_per_worker=FALLBACK_TOKENS_PER_WORKER,
+                ultra_run_input_tokens=list(FALLBACK_ULTRA_RUN_TOKENS),
+                note=("No swarm_memory rows with reported tokens yet. Fallback is measured: "
+                      "~4M input tokens per ordinary worker; 114-504M input tokens per ultra run."))
+
+
 def _plan(objective, override, memory):
     overridden = override is not None
     routes = {} if overridden else _read_map(map_path())
@@ -328,11 +359,18 @@ def _plan(objective, override, memory):
         hints = index.get((role, route["engine"], route["model"], route["effort"])) if route else None
         roles.append(dict(role=role, count="N" if role == "implementer" else 1, source=source,
                           route=route, preferences=choices, memory=hints))
+    fixed = len(ROLES) - 1  # implementer is xN; the coordinator plans (no planner worker)
+    basis = _estimate_tokens([row.get("reported", {}).get("tokens") for row in memory.rows()])
+    per_worker = basis["tokens_per_worker"]
     return dict(advisory=True, objective=objective, roles=roles, effort_gate=GATE_REMINDER,
                 paid_permission=PAID_REMINDER, verification=VERIFY_REMINDER,
-                estimate=dict(kind="estimate", input_tokens_per_worker=16000, output_tokens_per_worker=4000,
-                              total_tokens="20,000 × (N + 4)", cost_usd=None,
-                              cost_note="Per worker at USD per million tokens: (16,000 × input rate + 4,000 × output rate) / 1,000,000. Cache and final scope may change the total."))
+                estimate=dict(kind="estimate", source=basis["source"], samples=basis["samples"],
+                              tokens_per_worker=per_worker,
+                              input_tokens_per_worker=per_worker,
+                              ultra_run_input_tokens=basis["ultra_run_input_tokens"],
+                              total_tokens="%s × (N + %d)" % (format(per_worker, ","), fixed),
+                              cost_usd=None,
+                              cost_note=basis["note"] + " Dollar cost stays unknown until route rates are known."))
 
 
 def _print_plan(plan):
@@ -353,7 +391,12 @@ def _print_plan(plan):
     for key in ("effort_gate", "paid_permission", "verification"):
         print(plan[key])
     estimate = plan["estimate"]
-    print("Token estimate: %s (16,000 input + 4,000 output per worker)." % estimate["total_tokens"])
+    print("Token estimate: %s tokens per worker (%s) [basis: %s, samples: %s]." % (
+        format(estimate["tokens_per_worker"], ","), estimate["total_tokens"],
+        estimate["source"], estimate["samples"]))
+    if estimate.get("ultra_run_input_tokens"):
+        print("Measured ultra-run input range: %s-%s tokens per run." % tuple(
+            format(value, ",") for value in estimate["ultra_run_input_tokens"]))
     print("Cost estimate: unknown. " + estimate["cost_note"])
 
 
@@ -361,6 +404,8 @@ def command(store, args, opts):
     action, *args = args or [""]
     allowed = {"record": {"role", "verdict", "gate", "note", "override"}, "map": set(),
                "score": {"--json"}, "plan": {"route", "--json"}}
+    if action in ("run", "status") or (action == "plan" and len(args) == 1 and args[0].strip().lower().endswith(".py")):
+        raise ValueError("ultra: " + NOT_IMPLEMENTED)
     if action not in allowed:
         raise ValueError("swarm: use record, score, map, or plan")
     if opts.keys() - allowed[action]:

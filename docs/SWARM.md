@@ -3,8 +3,9 @@
 Ultra is ultracode-class orchestration over neoxider workers. The workflow design includes scripted
 phases, parallel and pipeline fan-out of fresh-context workers, structured result
 schemas, independent verification and refutation, and coordinator-run checks.
-The scripted workflow runner arrives in P1 as `ultra run <script>`. Its separate
-spec is being drafted in `docs/ULTRA_WORKFLOW_SPEC.md`.
+The scripted workflow runner (`ultra run|plan|status SCRIPT.py`) is **not implemented**;
+its spec is design-only in `docs/ULTRA_WORKFLOW_SPEC.md`. Manual ultra = `swarm plan`
+plus tracked `run`/`fan` (see `docs/modes/ultra.md`).
 
 P0 adds local memory and an advisory plan to the existing tracked CLI. The
 [skill's ultra trigger](../SKILL.md#ultra--swarm-mode) applies to an explicit user
@@ -39,11 +40,13 @@ visible in JSON for coordinator decisions. Unmapped roles use the CLI default
 resolver, including config and environment precedence. `--route ENGINE/MODEL`
 previews an explicit route for all roles and follows normal CLI effort resolution.
 Provider alias resolution is local. Availability, quota and pricing require
-separate evidence. The template contains planner, implementer × N, reviewer,
-verifier and skeptic. The coordinator supplies N, the task split and any provider
-changes needed for independent gates. Estimate assumptions are printed with the
-token total formula. Dollar cost is unknown until route rates and scope are known.
-Plan and score launch no tasks or provider probes.
+separate evidence. The template contains implementer × N, reviewer, verifier and
+skeptic — no planner worker; the coordinator plans. The coordinator supplies N,
+the task split and any provider changes needed for independent gates. The token
+estimate uses the median reported tokens per worker from `swarm_memory` rows when
+present; with no such rows it falls back to measured values (~4M input tokens per
+ordinary worker; 114-504M input per ultra run). Dollar cost is unknown until route
+rates and scope are known. Plan and score launch no tasks or provider probes.
 
 ## Record and score
 

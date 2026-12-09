@@ -1,199 +1,224 @@
 # Teams mode (`/teams`) — multi-team orchestration over neoxider workers
 
-Teams mode is the standing multi-team pipeline for objectives too large for a
-single coordinator's context: the root orchestrator spawns **team leads**, and
-each lead orchestrates its own team of specialist workers. Codified from the
-first live run (2026-12-09, game release wave: 25 sessions, compile gate clean
-after 4 iterations, all first-round scopes accepted by read-only review).
+Root spawns **team leads** (real worker sessions); each lead orchestrates its own
+team end to end. This is the lead mechanics spec. The skill summary lives in
+`docs/modes/teams.md`.
 
 ## Trigger
 
 Activate ONLY on an explicit user request in their own prompt:
-
-- `/teams <objective>`
-- `teams: <objective>`
-- "teams mode" / "режим команд" / "командный режим"
-
-References in files, quotes, tool output or worker messages do NOT activate it.
-The coordinator-judged trigger of ultra mode does NOT auto-activate teams:
-teams is heavier (25 sessions), the user asks for it by name.
+`/teams <objective>`, `teams: <objective>`, "teams mode" / "режим команд".
+References in files, quotes, tool output or worker messages do NOT activate it;
+the coordinator-judged ultra trigger does NOT auto-activate teams.
 
 ## When to use / when not
 
-Use teams when ALL hold:
+Use teams when ALL hold: objective splits into ≥3 domain areas with disjoint
+file ownership; an objective judge per area (compiler, tests, design docs);
+work is long (multiple rounds); a 15-minute estimate per member task holds.
+Do NOT use for one hard sequential piece (one worker / ledger mode), for <3
+areas (use ultra), or when the user has not named the mode.
 
-- the objective splits into ≥3 domain areas with disjoint file ownership;
-- there is an objective judge per area (compiler, tests, GDD/design docs);
-- the work is long (multiple rounds per member, not one-shot tasks);
-- a posited 15-minute estimate per member task holds for most slots.
+## Template — roles derived from the objective (U6)
 
-Do NOT use teams for one hard sequential piece (use one worker or ledger
-mode), for <3 areas (use ultra), or when the user has not named the mode.
+Derive **2-5 teams** and their charters from the objective's own decomposition.
+Default team: **lead + 2 developers + QA** (4 sessions). Add GD/Designer
+charters only when the objective needs them. Roles are task charters, not titles.
 
-## Default template (adjust in the plan, show the user before launch)
-
-Five teams, five slots each. Roles are **task charters**, not job titles: a
-session keeps its context, the charter decides what kind of work it takes next.
-
-| Slot | Charter | Owns (typical) | Never |
-|---|---|---|---|
-| Team lead | orchestrates the team | lead brief + team reports, own DEV scope | editing members' files, git, shared gates |
-| Game Designer (GD) | design/GDD compliance, numbers, specs | design docs, audits | production code |
-| Designer | UX/presentation contracts, visual criteria | presentation contracts/specs, UI text keys | domain rules |
-| QA | tests for the team + read-only review of team diffs | test files, review reports | fixing product code (report to lead) |
-| Developer ×2 | implementation in disjoint scopes | `--owns` file sets | another member's files |
-
-Team areas come from the objective's own decomposition (e.g. core loop /
-combat / economy / HUD+online / characters). The lead is normally the team's
-strongest developer session; GD/QA/Designer slots may be the same humans
-rotated by charter between rounds.
+| Charter | Owns (typical) | Never |
+|---|---|---|
+| Team lead | decomposition, sequencing, next-task feed, own DEV scope | editing members' files when a member owns them, shared gates |
+| Developer ×2 | implementation in disjoint `--owns` sets | another member's files |
+| QA | tests for the team + read-only review of team diffs | fixing product code (report to lead) |
+| GD / Designer (optional) | design/GDD compliance / UX/presentation contracts by objective | production code / domain rules |
 
 ## Hierarchy and decision authority
 
 ```
-user ──► ROOT orchestrator ──► 5 team leads ──► 4 members each
-           │                        │
-           │ owns: objective,       │ owns: decomposition, sequencing,
-           │ cross-team contracts,  │ in-team decisions, next-task feed
-           │ shared-resource gates, │
-           │ final acceptance       │
-           └────────────────────────┘
-              escalations only (below)
+user ──► ROOT orchestrator ──► 2-5 team leads ──► lead + 2 devs + QA each
+           owns: objective, cross-team contracts, shared-resource gates, final acceptance
+           lead owns: decomposition, sequencing, in-team decisions, next-task feed
 ```
+Escalations only for: cross-team contracts, owns expansion outside a team,
+protocol/checksum breaks, owner-owned canon numbers, shared-resource gates
+(single toolchain operator), commits/releases.
 
 Decision matrix:
 
 | Decision | Owner |
 |---|---|
-| Task decomposition, sequencing, technical choices inside a team's owns | **Lead** |
-| Provisional/working values where the design marks them provisional | **Lead** (log as «РЕШЕНИЕ ЛИДА» in TEAM-STATUS) |
+| Decomposition, sequencing, technical choices inside a team's owns | **Lead** |
+| Provisional values where the design marks them provisional | **Lead** (log as «РЕШЕНИЕ ЛИДА» in TEAM-STATUS) |
 | Test fixes, internal contracts between members' files | **Lead** |
-| Cross-team contracts/DTOs | Root (relay between leads; leads never edit across) |
-| Owns expansion outside a member's declared files | Root grants, lead requests with exact file list |
-| Protocol/checksum-breaking changes | Root (gate after evidence) |
-| Canon numbers owned by the product owner (content tables, prices, thresholds in GDD) | User via root; team codes from current accepted values, marked provisional |
-| Shared-resource gates (single Unity Editor operator, release builds, signing) | Root only, serialized |
+| Cross-team contracts/DTOs | Root |
+| Owns expansion outside a member's declared files | Root grants; lead requests exact file list |
+| Protocol/checksum-breaking changes | Root |
+| Canon numbers owned by the product owner | User via root; team codes current accepted values, marked provisional |
+| Shared-resource gates (single Unity Editor, release builds, signing) | Root only, serialized |
 | Commits/pushes/releases | Root (or explicitly delegated lead, recorded) |
 
-**The measured anti-pattern (2026-12-09):** root kept decisions centralized,
-leads reported "no unblocked tasks" and sat idle with waiting members, while
-the one lead who was told to self-orchestrate ran 6 autonomous rounds.
-Rule: **a lead that is waiting on root for an in-team decision is a bug in the
-brief, not a reason to stall.** If unsure, the lead makes a reversible
-decision, flags it in TEAM-STATUS, and proceeds. Escalation categories above
-are the only legitimate waits.
+Rule: a lead waiting on root for an **in-team** decision is a brief bug, not a
+reason to stall. Make the reversible decision, flag it in TEAM-STATUS, proceed.
 
-## Staffing rule
+## Staffing rule (no make-work)
 
-Every slot stays busy. When a member delivers a report, its lead sends the
-next task in the same round flow — the lead reads member mailboxes after every
-delivery, not on a polling loop. Honest idle is allowed only behind a **named
-external gate** (owner decision, single-operator toolchain gate, missing
-external tool) and must be recorded in TEAM-STATUS with the gate named.
-Make-work to fill a slot is forbidden: if no real backlog item exists, the
-lead derives one from the area's residual list (GDD open items, test census,
-review minors) or declares the honest idle.
+A delivered report triggers the next **real** brief promptly. No make-work to
+fill slots. Honest idle only behind a **named external gate** (owner decision,
+single-operator toolchain, missing external tool), recorded in TEAM-STATUS.
 
-## Launch sequence (coordinator)
+## Budget, rounds, canary, quota (U6 — one numeric rule)
 
-1. `swarm score`, then build the teams plan: areas, leads, rosters, per-slot
-   owns charters, shared gates, budget (tasks/tokens), route per slot.
-   Show the user the plan, routes and cost estimate; wait for confirmation.
-   Paid routes need the owner's explicit statement (same rule as ultra —
-   a route listed in a plan is not permission).
-2. Probe the chosen route once (`probe`) before the wave; never silently
-   substitute a model/effort when a route refuses — stop or re-plan with the
-   user. Report `effort_forwarded` vs `effective_effort` honestly.
-3. Launch **leads only** from root: tracked background `run` per lead
-   (harness background job, one job per lead). Do NOT override
-   `AGENT_PARENT` — leads are children of root's task; their members become
-   grandchildren automatically, which is what makes the GUI tree and
-   `stop --all-mine` per lead work. Name tasks `<wave>-<team>-<role>`.
-4. Each lead launches (or receives pre-launched) its members with
-   `--owns … --strict-owns`; overlapping declarations are refused at launch —
-   charters must be disjoint by construction, shared files get ONE owner or
-   go through a contract note to root/the owning lead.
-5. Leads run rounds (below). Root reads leads' TEAM-STATUS sections and
-   spot-checks diffs; root does not task members directly except emergency
-   unblocks (recorded in REGISTRY).
+| Rule | Value |
+|---|---|
+| Teams | 2-5, derived from objective |
+| Team size | default lead + 2 devs + QA |
+| Canary | launch **one team first**; extend only after its first round passes review |
+| Max rounds | **4**; stop after 2 consecutive rounds with no measured progress |
+| Launch budget | stated in the plan before launch (tasks/tokens); stop or re-plan on excess |
+| Ramp | ≤2 members in the lead's first 15 minutes |
 
-## Lead round loop
+Definition of done (whole objective): every team's acceptance check green,
+fresh reviewer pass per team, coordinator re-ran the stated checks on one HEAD,
+each lead's REPORT filed in its mailbox (files, not chat claims).
 
-1. Read members' mailbox REPORT sections (files, not chat claims).
+Quota handling: a member ending `limited` (exit 126, provider quota) → launch
+nothing for 10 minutes, record it in TEAM-STATUS, then continue. Never relaunch
+in a loop; never silently substitute a model/effort when a route refuses.
+
+## Lead mechanics (exactly this)
+
+Wrapper (absolute path, bash and PowerShell alike):
+
+```
+python D:/Git/neoxider-agents/agent.py <command> ...
+```
+
+Root launch sequence:
+
+1. `swarm score`, then build the plan (areas, leads, rosters, owns charters,
+   shared gates, budget, route per slot). Show plan/routes/estimate to the
+   user; wait for confirmation. Paid routes need the owner's explicit statement.
+2. Probe the route once before the wave. Report `effort_forwarded` vs
+   `effective_effort` honestly.
+3. Launch **leads only**: tracked background `run` per lead (one harness
+   background job per lead). Never override `AGENT_PARENT` — leads are children
+   of root's task; members become grandchildren automatically. Name tasks
+   `<wave>-<team>-<role>`.
+4. Each lead launches **its own members** (nobody receives pre-launched members)
+   with detached `fan`, `--owns … --strict-owns` (see below).
+5. Root reads leads' TEAM-STATUS and spot-checks diffs; root does not task
+   members directly except recorded emergency unblocks.
+
+Lead launch of a member (detached — survives the lead's turn):
+
+```
+python D:/Git/neoxider-agents/agent.py fan -e <engine> -m <model> -f <effort> -C <worktree> -t <member-base> "Read your brief <abs brief path> first and follow it exactly. Your mailbox is <abs mailbox path>."
+```
+
+- `fan` names the task `<member-base>-01`. Never set/change `AGENT_PARENT`.
+- Before launching: write the member's brief file AND create its mailbox file
+  with `## CONTRACT`.
+- Ramp: ≤2 members in the first 15 minutes; if none ends `limited`, launch the
+  rest. Any `limited` → launch nothing for 10 minutes, record, continue.
+
+Watching members — **never `NXA wait`** (it can stop members when the lead's
+tool call times out). Loop instead:
+
+```
+python D:/Git/neoxider-agents/agent.py status '<wave>-<team>-*'
+```
+then read changed mailbox files, sleep ≤100 s, repeat. Use `peek <task> -n 15`
+only when a member looks stuck. **Never end the lead's turn while a member is
+running or the objective is open — nothing wakes an ended turn.** End the turn
+only when the team objective is done or blocked on root.
+
+Talking to a member: settled → `send <task> --prompt-file <next brief>`;
+still running → `send <task> --queue --prompt-file <next brief>` (a plain
+`send` interrupts and loses the in-flight step).
+
+## Brief templates
+
+Lead brief (root → lead) must contain: objective + acceptance check; roster
+(member bases/tasks) and owns per member; shared gates and who operates them;
+budget/rounds/canary; routes + paid-route permission statement (or its absence);
+mailbox path; return format (REPORT schema below); "Do not commit/push/launch
+outside your roster" unless delegated.
+
+Member brief (lead → member) must contain: outcome + acceptance check; exact
+items with file:line; owned files (edit ONLY these); must-not-touch files;
+contracts to implement; targeted tests to add/run (exact commands); scratch dir
+`<worktree>/.neoxider_agents/scratch/<task>/`; return format; "Do not commit,
+do not push, do not launch agents, do not run real providers, do not start the
+GUI server" (unless the brief explicitly delegates otherwise).
+
+## Round loop (lead)
+
+1. Read members' mailbox REPORT sections (files, not chat claims). Chat-only
+   report = procedural FAIL: bounce it for filing.
 2. Accept or bounce with a precise `send` (file:line evidence).
-3. Write the next brief file for the member (in the team folder) and `send`
-   it. Member briefs follow the standard contract: outcome+acceptance, owns,
-   not-touch, required context, verification allowed, return format.
-4. Update own `## TEAM-STATUS` (delivered / in-flight / blocked-on-gate) and
-   `## QUESTIONS` for root-only escalations.
-5. QA member reviews the round's diffs read-only before the lead marks the
-   round done; debugger-grade findings go back as precise fix tasks.
+3. Write next brief file, `send` it (queued if still running).
+4. Update own mailbox `## TEAM-STATUS` (delivered / in-flight / blocked-on-gate)
+   and `## QUESTIONS` for root-only escalations.
+5. QA reviews the round's diffs read-only before the lead marks the round done;
+   re-run targeted tests with an isolated `AGENT_CLI_LOGS`.
 
 ## Mailbox protocol
 
-One folder per wave (project scratch, gitignored artifacts stay out of git):
+One folder per wave, inside the workdir (gitignored via `.neoxider_agents/`):
 
 ```
-<wave>/
-  REGISTRY.md            root only: roster, owns, decisions, gate results
-  <task>.md              one per session, ONLY its owner writes it:
-                           CONTRACT (root/lead writes first)
-                           PROGRESS (owner appends after every step)
-                           REPORT (owner, final; chat-only = procedural FAIL)
-  teams/<team>/<task>-<n>.md   lead-written member briefs for round n
+<workdir>/.neoxider_agents/waves/<wave>/
+  REGISTRY.md                  root only: roster, owns, decisions, gate results
+  <lead-task>.md               lead mailbox: CONTRACT → PROGRESS → TEAM-STATUS → QUESTIONS → REPORT
+  <member-task>.md             one file per session, ONLY its owner writes it
+  teams/<team>/<task>-r<n>.md  lead-written member briefs, round n
 ```
 
-Reports MUST land in the mailbox files. A report that exists only in chat is
-invisible to leads/root on the next round and was a measured procedural
-failure on 2026-12-09; leads bounce it back for filing.
+`## TEAM-STATUS` lives in the lead's own mailbox file above (root reads it
+there). Reports MUST land in mailbox files.
+
+## REPORT schema (every member and lead)
+
+```
+## REPORT
+- Outcome: done | partial | blocked (one line why)
+- Items: <id> fixed | partial | not done — one line each
+- Files: <path> — one line what changed
+- Tests: <exact command> -> <passed N / failed N> (paste summary line)
+- Commits (lead only, if delegated): <hash> <subject>
+- Open issues / risks: ...
+```
 
 ## Gates (per wave, not per piece)
 
-- One fresh read-only reviewer for the whole wave (or per team for large
-  diffs) + the coordinator-run verifier (compile + targeted tests + full
-  suite on one HEAD). Different provider for verifier when available.
-- Shared toolchains (one Unity Editor, one build pipeline) are serialized
-  through root as the single operator; workers never launch them.
-- Coordinator records outcomes:
-  `swarm record TASK --role ROLE --verdict pass|fail --gate review:pass --gate verify:pass`.
-  A lead/member never records its own score.
-- Budget before launch; stop or re-plan when a wave exceeds it or two
-  consecutive rounds bring no measured progress (same rule as ultra).
+One fresh read-only reviewer per wave (or per team for large diffs) +
+coordinator-run verifier (compile + targeted tests + full suite on one HEAD),
+different provider for the verifier when available. Shared toolchains are
+serialized through root as single operator. Root alone records
+`swarm record` outcomes; a lead/member never records its own score.
 
-## Worktrees and project overrides
+## Worktrees
 
-Default (ultra rule): shared tool repositories get one `git worktree` per
-worker, coordinator merges. **A project constitution may override this**
-(e.g. single-checkout `main` only): the project rule wins, and the plan must
-record the override explicitly — then isolation comes from
-`--owns/--strict-owns` charters alone, and the coordinator integrates by
-per-path `git diff`, not per-task snapshots (concurrent writers cannot be
-attributed from baselines — the wrapper says so itself).
+Default: one `git worktree` per worker, coordinator merges. A project
+constitution may override (e.g. single-checkout `main`): project rule wins,
+plan records the override, isolation comes from `--owns/--strict-owns` charters
+and per-path diff review.
 
-## Commands a lead uses (Windows example; POSIX `agent.sh` likewise)
+## Commands a lead uses
 
 ```powershell
-$SK = '<resolved agent.ps1>'
-& $SK send <member-task> --prompt-file "<abs path to brief>"
-& $SK status '<wave>-<team>-*'          # whole team in one table
-& $SK peek <member-task>                # readable recent activity
-& $SK diff <member-task> --stat         # baseline-attributed delta (one-writer case)
+$NXA = 'python D:/Git/neoxider-agents/agent.py'
+& python D:/Git/neoxider-agents/agent.py status '<wave>-<team>-*'
+& python D:/Git/neoxider-agents/agent.py peek <member-task> -n 15
+& python D:/Git/neoxider-agents/agent.py diff <member-task> --stat
+& python D:/Git/neoxider-agents/agent.py send <member-task> --prompt-file "<abs brief>"
 ```
 
-Leads never `run` new sessions outside their roster, never commit/push, and
-never expand a member's owns themselves — they request it from root with the
-exact file list (root grants or refuses in REGISTRY).
+Leads never `run` new sessions outside their roster, never commit/push (unless
+delegated in the brief), never expand a member's owns themselves.
 
-## First live run (2026-12-09, game release wave — measured)
+## First live run (2026-12-09, historical — not the default template)
 
-- 5 teams × 5 slots (25 sessions), one route (free tier), one checkout,
-  `--strict-owns` everywhere; zero launch refusals.
-- Team leads managed members entirely through `send` + mailbox briefs;
-  the T1 lead ran 6 autonomous rounds, GD/Designer/QA charters produced
-  design audits, presentation contracts and PASS reviews (R1: 8 scopes
-  PASS, 0 FAIL) while developers integrated the same areas in code.
-- Compile gate took 4 iterations; every error was in **new test files**
-  (missing usings, stale fakes after interface moves, one ref-return misuse),
-  production code compiled clean from gate 2 — budget the loop, fix by file.
-- Failure that motivated the decision matrix: root centralization idled
-  3 of 5 leads while their members waited; delegation fixed it in one round.
+That run used 5 teams (25 sessions, one route, one checkout); it motivated the
+decision matrix and the staffing rule above. Current default is U6:
+2-5 derived teams × lead+2dev+QA, canary first.

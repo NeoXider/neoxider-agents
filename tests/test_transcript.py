@@ -334,5 +334,96 @@ class SessionTranscriptTests(unittest.TestCase):
         self.assertIn("no session matches", err.getvalue())
 
 
+class StripSuffixTests(unittest.TestCase):
+    def test_old_progress_and_terse_forms(self):
+        from neoxider_agents.transcript import strip_neoxider_suffix
+        base = "Do the thing."
+        self.assertEqual(strip_neoxider_suffix(base + progress("demo") + TERSE), base)
+        self.assertEqual(strip_neoxider_suffix(base + progress("demo", True)), base)
+
+    def test_new_workspace_suffix_forms(self):
+        from neoxider_agents.transcript import strip_neoxider_suffix
+        base = "Do the thing."
+        bracketed = ("\n\n[Progress] Keep .neoxider_agents/progress/demo.md current; "
+                     "put scratch under .neoxider_agents/scratch/demo/ and never write to the project root.")
+        self.assertEqual(strip_neoxider_suffix(base + bracketed), base)
+        multiline = ("\n\n[neoxider workspace] Files for this task live under .neoxider_agents/\n"
+                     "Scratch goes in .neoxider_agents/scratch/demo/; do not create logs in the project root.")
+        self.assertEqual(strip_neoxider_suffix(base + multiline), base)
+        plain = "\n\nPut scratch notes under .neoxider_agents/scratch/demo/ for this task."
+        self.assertEqual(strip_neoxider_suffix(base + plain), base)
+        # A user sentence merely mentioning the folder mid-text is not a suffix.
+        keeping = base + "\n\nMention .neoxider_agents only in passing here."
+        self.assertEqual(strip_neoxider_suffix(keeping), keeping)
+
+
+class NativeSessionSearchTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(prefix="neoxider-native-"))
+        self.addCleanup(shutil.rmtree, str(self.root), True)
+        patcher = mock.patch.dict(os.environ, {"AGENT_CLI_LOGS": str(self.root / "state")})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_find_session_searches_glm_config(self):
+        from neoxider_agents import transcript as tx
+        sid = "22222222-3333-4444-5555-666666666666"
+        folder = tx.glm_home() / "projects" / "D--proj"
+        folder.mkdir(parents=True)
+        path = folder / (sid + ".jsonl")
+        path.write_text(json.dumps(dict(type="user", sessionId=sid, message=dict(content="hi"))) + "\n",
+                        encoding="utf-8")
+        found, engine = tx.find_session(sid)
+        self.assertEqual((found, engine), (path, "claude"))
+        found, engine = tx.find_session(sid, "glm")
+        self.assertEqual((found, engine), (path, "claude"))
+
+    def test_junie_has_no_readable_conversation(self):
+        from neoxider_agents import transcript as tx
+        with self.assertRaisesRegex(ValueError, "no readable"):
+            tx.find_session("session-261201-225518-mbxz", "junie")
+        with self.assertRaisesRegex(ValueError, "no readable"):
+            tx.junie_transcript(self.root / "events.jsonl")
+
+    def test_opencode_sqlite_reader(self):
+        import sqlite3
+        from neoxider_agents import transcript as tx
+        db = self.root / "opencode.db"
+        connection = sqlite3.connect(str(db))
+        connection.executescript(
+            "create table session (id text, directory text, title text, model text, agent text);"
+            "create table message (id text, session_id text, data text, time_created integer);"
+            "create table part (id text, message_id text, data text, time_created integer);"
+            "create table todo (session_id text, content text, status text, position integer, time_created integer);"
+        )
+        connection.execute("insert into session values (?,?,?,?,?)",
+                           ("ses_test123", "D:/proj", "Fixture title", '{"id":"muse-x"}', "build"))
+        connection.executemany("insert into message values (?,?,?,?)", [
+            ("msg_1", "ses_test123", json.dumps(dict(role="user")), 1000),
+            ("msg_2", "ses_test123", json.dumps(dict(role="assistant")), 2000),
+        ])
+        connection.executemany("insert into part values (?,?,?,?)", [
+            ("p_1", "msg_1", json.dumps(dict(type="text", text="opencode question")), 1000),
+            ("p_2", "msg_1", json.dumps(dict(type="text", text="INJECTED SYNTH", synthetic=True)), 1001),
+            ("p_3", "msg_2", json.dumps(dict(type="reasoning", text="hidden")), 2000),
+            ("p_4", "msg_2", json.dumps(dict(type="text", text="opencode answer")), 2001),
+            ("p_5", "msg_2", json.dumps(dict(type="tool", tool="read", state=dict(output="TOOLOUT"))), 2002),
+        ])
+        connection.executemany("insert into todo values (?,?,?,?,?)", [
+            ("ses_test123", "open opencode todo", "pending", 0, 1000),
+            ("ses_test123", "done opencode todo", "completed", 1, 1000),
+        ])
+        connection.commit()
+        connection.close()
+        with mock.patch.dict(os.environ, {"OPENCODE_DB": str(db)}):
+            self.assertEqual(tx.find_session("ses_test123", "opencode"), (db, "opencode"))
+            items, info = tx.session_transcript("ses_test123", "opencode")
+        self.assertEqual([(i["role"], i["text"]) for i in items],
+                         [("user", "opencode question"), ("assistant", "opencode answer")])
+        self.assertEqual(info["cwd"], "D:/proj")
+        self.assertEqual(info["model"], "muse-x")
+        self.assertEqual(info["todos"], ["open opencode todo"])
+
+
 if __name__ == "__main__":
     unittest.main()

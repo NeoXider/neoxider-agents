@@ -98,7 +98,7 @@ class WindowsLauncherTests(unittest.TestCase):
             result = subprocess.run(
                 ["cmd", "/d", "/c", str(root / "gui-launcher.bat")],
                 cwd=root,
-                env={"NEOXIDER_GUI_VISIBLE": "1"},
+                env=dict(os.environ, NEOXIDER_GUI_VISIBLE="1"),
                 capture_output=True,
                 text=True,
                 timeout=30,

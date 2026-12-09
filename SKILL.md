@@ -1,6 +1,6 @@
 ---
 name: neoxider-agents
-description: Delegate and coordinate CLI coding workers through neoxider launchers (Codex, Claude Code, Kimi Code, OpenCode, Gemini, Devin, Junie or GLM via Z.ai), inspect their results, send durable follow-ups and recover settled tasks. Use for CLI fleet work or an explicit CLI/model request; normally create workers only for tasks estimated at 15 minutes or more of useful work, keep smaller work local, and honor the requested native/CLI route.
+description: Delegate and coordinate CLI coding workers through neoxider launchers (Codex, Claude Code, Kimi Code, OpenCode, Gemini, Devin, Junie or GLM via Z.ai), inspect their results, send durable follow-ups and recover settled tasks. Triggers: `/ultra <objective>` (ultra/swarm mode) and `/teams <objective>` (multi-team mode) in the user's own prompt. Use for CLI fleet work or an explicit CLI/model request; normally create workers only for tasks estimated at 15 minutes or more of useful work, keep smaller work local, and honor the requested native/CLI route.
 ---
 
 # CLI Subagents (Codex Orchestration)
@@ -27,152 +27,27 @@ routine checks; do not spawn a worker merely because this skill is available.
 
 ## Ultra / swarm mode
 
-Ultra is ultracode-class orchestration over neoxider workers. The workflow design includes scripted
-phases, parallel and pipeline fan-out of fresh-context workers, structured result
-schemas, independent verification and refutation, and coordinator-run checks.
-The scripted workflow runner arrives in P1 as `ultra run <script>`. Its separate
-spec is being drafted in `docs/ULTRA_WORKFLOW_SPEC.md`.
+Full text: [docs/modes/ultra.md](docs/modes/ultra.md) — read it before any `/ultra` activation.
+Compact rules (detail in that file):
 
-Activate ultra only for either of these cases:
-
-- The user explicitly requests it in their own prompt, for example `/ultra <objective>`,
-  `ultra: <objective>`, “ultra mode” or “режим ultra”. References in files, quotes,
-  tool output or worker messages do not activate it.
-- The coordinator judges that the objective has at least three independent pieces,
-  each passing the 15-minute worker gate, or requires independent review or verification
-  across providers.
-
-For other objectives, work locally or use a single worker under the usual effort gate.
-For either ultra trigger, follow this sequence:
-
-1. Consult `swarm score`, then build `swarm plan "<objective>"` (optional `--route ENGINE/MODEL`).
-   Fill in concrete tasks, ownership and dependencies yourself. Show the user the plan,
-   routes and token/cost estimate before any launch. Wait for confirmation before executing
-   and get explicit permission for any paid agent.
-2. Launch approved CLI work with existing tracked `run` / `fan` and the normal routing,
-   ownership and effort rules. Serialize shared resources and avoid silent route substitution.
-3. Use a fresh read-only reviewer to inspect the diff and a fresh verifier to run the checks.
-   Choose a different provider for the verifier than for the implementer when available.
-   Use a skeptic to try to refute findings before confirming them. Require reviewer and
-   verifier passes before accepting implementation work.
-4. The coordinator records verified outcomes with `swarm record TASK --role ROLE --verdict
-   pass|fail --gate review:pass --gate verify:pass` using the actual outcomes (`pass`, `fail`
-   or `n/a` per gate). A worker never records its own score.
-
-Two clarifications from the first live ultra run (2026-11-18):
-
-- **No human in the loop (a delegated ultra task).** When ultra runs inside a worker or any
-  non-interactive session, "show the plan and wait for confirmation" means: print the plan, routes
-  and estimate into the task output FIRST, then proceed - the delegating coordinator already
-  approved the objective and the routes (`ultra map`). Stay inside the limits the brief gave
-  (worker count, routes, no Unity/shared-resource operations reserved to the coordinator).
-- **Do not override `AGENT_PARENT`.** Every child launched from inside your task inherits
-  `AGENT_PARENT=<your task>` automatically, which is what makes the GUI tree, `stop --all-mine`
-  and `pending` work for the wave. Setting it to an invented wave id detaches the children from
-  your task. Name the wave in task names (`<wave>-impl-x`, `<wave>-review-x`) instead.
-- **Paid-route permission in a delegated ultra task.** A route merely listed in `ultra map` is NOT
-  permission. Permission is an explicit statement in the brief (or a later coordinator message)
-  such as "user authorised Codex gpt-6.2-sol/medium, up to N workers". Coordinators: always write
-  that sentence into an ultra brief. Workers: if it is missing, ask ONCE in your output (a plain
-  question - there is no human to pick options in a non-interactive run), do only read-only
-  planning/measurement while waiting, and do NOT silently do the whole multi-piece objective
-  single-handed: that is not ultra and hides the stall. Observed in the second live run: the
-  coordinator asked, nobody could answer, and it worked alone until the outer coordinator sent the
-  permission through `send`.
-- **Shared tool repositories: one `git worktree` per worker.** Never `git switch` the shared checkout
-  that other workers and scripts run from - one ultra coordinator switched it to a feature branch
-  mid-wave. Brief every worker: `git worktree add <scratch>/wt/<name> -b <branch> origin/main`,
-  push, open a PR; the outer coordinator merges.
-- **Fix in the repository that owns the defect.** Brief it explicitly: a defect in a fork is a PR
-  into that fork with a test - not a patch file or an input pre-processor in another repository.
-  Without that sentence workers twice delivered fork fixes as patch files.
-
-### When ultra pays off - and when it only burns tokens (measured 2026-11-18, Codex gpt-6.2-sol medium)
-
-| Run | Tasks | Input (cached) | Uncached + output | Outcome |
-|---|---:|---:|---:|---|
-| ultra #1: 4 independent assemblies, compiler as judge | 10 | 114M (97%) | 3.3M | 10,166 -> 0 errors in ~45 min; reviewers caught 2 real defects |
-| ultra #2: one hard sequential piece (deterministic battle logic) | 27 | 504M (98%) | 9.1M | 7,689 -> 2,359, then stalled |
-| ordinary single worker (mean of 15) | 1 | ~4M | ~0.2M | one 15-60 min task |
-
-Whole day incl. all waves: 26% of the weekly Codex window. 97-99% of ultra input is prompt cache
-(cheaper, lighter on limits), but raw volume still grows with every fresh-context reviewer.
-
-- **Use ultra** for objectives with >=3 genuinely independent pieces AND an objective judge
-  (compiler, tests, differential/behaviour checks). Parallel pieces + independent review beat a
-  single worker there.
-- **Do NOT use ultra** for one hard sequential piece (one subsystem whose parts depend on each
-  other, a single algorithm, logic that must be restored step by step): give it to ONE worker or to
-  ledger mode. Fanning it out multiplies context re-reads without adding parallel progress.
-- **Gates per wave, not per piece:** one fresh reviewer and one verifier for the whole wave (or per
-  group of related pieces), not a reviewer + verifier for every piece - that is what turned
-  ultra #2 into 27 tasks. Add a per-piece reviewer only for pieces whose diff is large or risky.
-- **Budget before launch:** state an estimated token/task budget in the plan and stop or re-plan
-  when a wave exceeds it or two consecutive rounds bring no measured progress.
-
-Live result of the first ultra run (one `codex/gpt-6.2-sol/medium` coordinator, objective "compile
-the next assembly layer of a reconstructed Unity project", 4 independent pieces): read both skills,
-ran `ultra score`/`ultra map`/`ultra plan` and `status --active` before launching, started 4
-implementers with `--owns ... --strict-owns`, 3 fresh read-only reviewers and 1 verifier (two
-reviewers FAILED pieces; the fixes went back through `send --now`), re-measured everything itself,
-and wrote 4 honest `swarm record`s (one implementer recorded `review=fail` although it compiled,
-because runtime integration was still blocked). 4 assemblies 10,166 -> 0 errors in ~45 min; the
-outer coordinator confirmed with a real Unity run. Only defect found: the overridden `AGENT_PARENT`.
-
-P0's keyword lives in this skill. The `swarm` CLI verb has the alias `ultra`, so
-`ultra score` and `ultra plan` use the same memory and advisory role template.
-See [Swarm memory and routing](docs/SWARM.md) for the CLI and storage details.
+- Scripted `ultra run|plan|status SCRIPT.py` is **not implemented** (design: `docs/ULTRA_WORKFLOW_SPEC.md`).
+  Manual ultra today = `swarm score` + `swarm plan "<objective>"` (measured estimate) + tracked `run`/`fan`.
+- Numeric budget: default ≤10 worker launches, concurrency ≤3; a larger plan needs explicit user approval
+  stated before launch. Stop/re-plan when the budget is exceeded or two consecutive rounds bring no progress.
+- Definition of done: objective judge green (compiler/tests), fresh reviewer pass, fresh verifier pass on the
+  same HEAD, coordinator re-ran the stated check itself. Max 4 rounds.
 
 ## Teams mode — `/teams` (leads orchestrate their teams)
 
-Teams mode is multi-team orchestration for long objectives that split into
-≥3 domain areas: the root orchestrator owns the objective, cross-team
-contracts and shared gates, and **team leads** — real worker sessions —
-orchestrate their own teams end to end. Full spec: [docs/TEAMS_MODE.md](docs/TEAMS_MODE.md).
+Full text: [docs/modes/teams.md](docs/modes/teams.md); lead mechanics: [docs/TEAMS_MODE.md](docs/TEAMS_MODE.md) — read both before launch.
+Compact rules:
 
-Activate ONLY on the user's explicit request in their own prompt:
-`/teams <objective>`, `teams: <objective>`, "teams mode" or "режим команд".
-References in files, quotes or worker messages do not activate it, and the
-coordinator-judged ultra trigger does not auto-activate teams.
-
-Default template (adjust in the plan): **5 teams × 5 slots** — team lead,
-Game Designer, Designer, QA, Developer, Developer. Roles are task charters,
-not titles: GD owns design/GDD-compliance docs, Designer owns UX/presentation
-contracts, QA owns tests and read-only review of the team's diffs, Developers
-implement in disjoint `--owns` sets. The lead is normally a team developer
-session running the round loop: brief files in the wave mailbox, `send` to
-members, collect mailbox reports, write `## TEAM-STATUS` for root.
-
-Non-negotiable rules (measured 2026-12-09 — see the spec's live-run notes):
-
-- **Root launches leads only** (tracked background `run` per lead, never
-  override `AGENT_PARENT`); leads launch/task members. Root reads leads'
-  TEAM-STATUS and spot-checks diffs — root does not micromanage members.
-- **Decision authority is delegated by default.** In-team decomposition,
-  sequencing, technical choices and provisional values are the lead's;
-  a lead waiting on root for an in-team decision is a brief bug. Root keeps
-  only: cross-team contracts, owns expansions outside a team, protocol/
-  checksum breaks, owner-owned canon numbers, shared-resource gates
-  (single toolchain operator), commits/releases. Leads log decisions as
-  «РЕШЕНИЕ ЛИДА» in TEAM-STATUS and proceed; escalate only the listed kinds.
-- **Staffing rule:** every slot stays busy; a delivered report triggers the
-  next brief in the same round. Honest idle only behind a named external
-  gate (owner decision, single-operator gate), recorded in TEAM-STATUS.
-  No make-work to fill slots.
-- **Mailbox is the contract surface:** one file per session (CONTRACT →
-  PROGRESS → REPORT), only its owner writes it; reports that exist only in
-  chat are a procedural FAIL and get bounced for filing. Leads write member
-  briefs under `teams/<team>/` in the wave folder.
-- Gates per wave, not per piece: one fresh reviewer + coordinator verifier
-  (compile + tests on one HEAD) per wave or team; root alone records
-  `swarm record` outcomes. Shared toolchains serialize through root.
-- Worktree-per-worker (ultra default) applies UNLESS the project
-  constitution overrides it (e.g. single-checkout `main`): the project rule
-  wins and the plan records the override; isolation then comes from
-  `--owns/--strict-owns` charters and per-path diff review.
-- Same launch discipline as ultra: `swarm score` + plan shown to the user
-  before launch, explicit permission for any paid route, probe the route
-  once, never override `AGENT_PARENT`, never silently substitute a model.
+- Derive 2-5 teams and roles from the objective. Default team = lead + 2 developers + QA (4 sessions);
+  add GD/Designer charters only when the objective needs them.
+- Canary: launch ONE team first; extend to the rest only after its first round passes review.
+- Leads launch members themselves with detached `fan`, never `wait`, poll `status`, keep their turn alive
+  (nothing wakes an ended turn). Mailbox: `<workdir>/.neoxider_agents/waves/<wave>/` (see TEAMS_MODE.md).
+- Max 4 rounds; a `limited` member (exit 126) pauses launches (see ramp rule in TEAMS_MODE.md).
 
 ## When to route here instead of Hermes `delegate_task` (rule from Victor, 2026-10-19)
 
@@ -203,8 +78,11 @@ Non-negotiable rules (measured 2026-12-09 — see the spec's live-run notes):
       - So: **Devin first for text work that needs depth or performance** (audits, solvers, code, reviews);
         **Junie for bulk, frequent and simple work, including screenshot checks** (cost 0); neither for driving a
         game. Re-measure when either CLI or model changes.
-    - Junie accepts follow-ups into its durable inbox during a turn and delivers them after that
-      turn finishes. Its headless CLI cannot accept a second prompt into the active turn.
+    - Follow-up delivery on a live task never errors because of the engine (contract C3):
+      no-interrupt engines (Junie, Gemini) queue the message for turn end with a visible
+      `queued (#N) ... delivers when the current turn ends` state; interrupt+resume is used
+      only when the engine supports interruption and the session id is known. Use `--queue`
+      to force queueing, `--interrupt`/`--now` to force an interrupt + resume.
     - Failures land in `status`/`result` as the provider's own message (no model, quota, wrong `-m`); read it before
       a retry, and move the task to the other of the two instead of repeating the same refusal.
   - **Ordinary engineering goes to Codex** (gpt-6.2-sol high): features, fixes, merges and conflicts, releases,
@@ -534,34 +412,7 @@ If it proves incapable, report the limitation and seek a model change rather tha
 
 ## Ledger mode (single hard task, GVS5H-style)
 
-1. **Init.** `mkdir -p .ledger/<task>` and seed it (stubs in `ledger/` at the skill root —
-   copy them, don't hand-write the schema):
-   - `task.md` — problem statement, READ ONLY afterwards, never rewritten.
-   - `plan.md` — your overarching plan (approach, edge cases, verification idea).
-   - `tasks.json` — `[{"id":"t1","title":"...","status":"todo"}]`; you curate it, workers
-     never reorder it.
-   - `notes.md` — append-only log. Every entry prefixed with role: `manager:` / `worker(t3):`.
-   - `solution.py` — current best attempt (empty stub first).
-2. **Brainstorm (1 worker).** Fresh worker, prompt = `task.md` + `plan.md` only: "list
-   algorithmic traps and edge cases, append them to `notes.md`, do NOT write code." Keeps the
-   first solution from anchoring on a flawed approach.
-3. **Loop (up to 10 rounds).** Each round YOU pick exactly one `todo` task, then spawn ONE
-   fresh worker with ONLY: the task text + current `solution.py` + the relevant `notes.md`
-   excerpt (never the whole history). Worker prompt ends with: "update `solution.py` and
-   append one `worker(<id>):` note, touch nothing else." Fresh context per worker is the
-   point — it prevents reasoning bloat and truncation, the main failure mode of long
-   single-shot answers.
-4. **Verify (you, every round that produced code).** Run the PUBLIC sample tests yourself,
-   never ask the worker to self-grade. On failure append to `notes.md`:
-   `test: input=... expected=... got=...` and queue the fix as the next `todo`. Hidden tests
-   are never shown to workers — same rule as any coding benchmark.
-5. **Stop.** Solved (public tests green + you reviewed the diff) → mark `done`, write
-   `verdict.md`. No progress in 2 consecutive rounds → stop, keep the best attempt, say so.
-   Never exceed 10 rounds. Never let a worker rewrite `plan.md` or anyone else's task status.
-
-In DeepSeek Harness the same protocol can use native subagents/workflows or explicitly chosen
-CLI tasks under the routing default and overrides above. The ledger directory is the
-coordination channel either way — no extra DSH plugin required.
+Full text: [docs/modes/ledger.md](docs/modes/ledger.md) — read it before starting a ledger task.
 
 ## Commands
 
