@@ -153,8 +153,10 @@ const el = sel => elements[sel];
   context.__chipTask = {name: "t2", engine: "codex", state: "done", dir: "/p", handoff_from: "src", handoff_to: "dst"};
   context.__dlg = {name: "t2", state: "done", steps: [], pending: []};
   const htmlFrom = run("chatHtml(__chipTask, __dlg)");
-  assert.ok(htmlFrom.includes("handoff.continued_from") && htmlFrom.includes('data-goto-handoff="src"'), "continued-from card renders with link");
+  assert.ok(!htmlFrom.includes("handoff-card"), "r9: continued-from card is NOT inside the reconciled chat");
   run("renderChatHeader(__chipTask)");
+  assert.equal(el("#handoff-pin").hidden, false, "r9: pinned continued-from card visible");
+  assert.ok(el("#handoff-pin").innerHTML.includes("handoff.continued_from") && el("#handoff-pin").innerHTML.includes('data-goto-handoff="src"'), "pinned card renders with link");
   assert.ok(el("#chead").innerHTML.includes("handoff.continued_in") && el("#chead").innerHTML.includes('data-goto-handoff="dst"'), "continued-in chip renders in header");
   assert.ok(el("#chead").innerHTML.includes("data-transfer"), "Transfer button in chat header");
   context.__chipTask2 = {name: "t3", engine: "codex", state: "done", dir: "/p"};
@@ -162,6 +164,7 @@ const el = sel => elements[sel];
   assert.ok(!htmlNone.includes("handoff-card") && !htmlNone.includes("continued_from"), "absent handoff_from renders nothing");
   run("renderChatHeader(__chipTask2)");
   assert.ok(!el("#chead").innerHTML.includes("continued_in"), "absent handoff_to renders no chip");
+  assert.equal(el("#handoff-pin").hidden, true, "absent handoff_from hides the pin");
 
   // storage: render, dry-run preview, confirm posts dry_run:false, refresh; confirm() never called
   await run("loadStorage()");

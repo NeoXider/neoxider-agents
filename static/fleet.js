@@ -214,8 +214,9 @@ class FleetController {
     this.el("fleet-controls").replaceChildren(...controls);
     const sendButton = this.el("fleet-send");
     const caps = (task && task.capabilities) || {};
-    sendButton.textContent = this.label(caps.supports_steer ? "send_plain"
-      : caps.supports_interrupt ? "send_interrupt" : "send_delivers_after");
+    const branch = typeof sendCapabilityBranch === "function" ? sendCapabilityBranch(caps)
+      : caps.supports_steer ? "steer" : caps.supports_interrupt ? "interrupt" : "after";
+    sendButton.textContent = this.label("send_" + branch);
     sendButton.disabled = !task || !this.current || this.controlling || !task.controls?.send;
     this.el("fleet-message").disabled = !task || !this.current;
     const receipt = task && task.receipts;

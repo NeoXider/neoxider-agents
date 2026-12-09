@@ -14,6 +14,13 @@ const stateLabel = (st, idleSec) =>
   st === "idle" ? t("chat.no_output").replace("{m}", Math.floor((idleSec || 0) / 60)) :
   st === "stopped" ? t("chat.stopped") : st;
 const spin = text => `<span class="spinner"></span>${text ? " " + esc(text) : ""}`;
+/* ONE capability→wording rule shared by composer button+placeholder and Fleet label:
+   steer → delivers into the running turn; interrupt → interrupts the turn and delivers
+   now; neither/absent → delivers after this turn. */
+function sendCapabilityBranch(caps) {
+  caps = caps || {};
+  return caps.supports_steer ? "steer" : caps.supports_interrupt ? "interrupt" : "after";
+}
 
 function taskPathRows(paths = {}) {
   return [[t("chat.workdir"), paths.workdir],
