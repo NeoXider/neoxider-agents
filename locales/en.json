@@ -248,6 +248,7 @@
   "storage.kind_activity": "activity",
   "storage.kind_journals": "dialog journals",
   "storage.kind_leftovers": "leftovers",
+  "storage.journals_kept": "kept conversation record",
   "storage.free": "Free space",
   "storage.confirm_free": "Free now",
   "storage.preview": "Would free {bytes} across {tasks} task(s).",

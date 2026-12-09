@@ -31,6 +31,7 @@ import tempfile
 import shutil
 import types
 import unittest
+from pathlib import Path
 from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -2761,6 +2762,87 @@ class CapabilitiesTests(unittest.TestCase):
                          {"supports_interrupt": True, "supports_steer": False, "supports_resume": True})
         self.assertEqual(gui.provider_capabilities("no-such"),
                          {"supports_interrupt": True, "supports_steer": False, "supports_resume": True})
+
+
+class _FakeLiveStore:
+    """Mirrors PERF Store.live(): NAME.live.json dict, {} when absent/malformed."""
+
+    def __init__(self, root):
+        self.root = root
+
+    def path(self, name, suffix):
+        return Path(self.root) / (name + suffix)
+
+    def read(self, name):
+        return {}
+
+    def live(self, name):
+        try:
+            data = json.loads(self.path(name, ".live.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        return data if isinstance(data, dict) else {}
+
+
+class LiveMetaTests(unittest.TestCase):
+    """C7 heartbeat sidecar reads (r7): this worktree's Store has no live(), so the
+    fake above supplies it via the cached _state_store() seam."""
+
+    def setUp(self):
+        self.scratch = tempfile.mkdtemp(prefix="gui-live-meta-")
+        self._orig_logdir, self._orig_state_store = gui.LOGDIR, gui._state_store
+        gui.LOGDIR = self.scratch
+        gui._DIALOG_CACHE.clear()
+        self.fake = _FakeLiveStore(self.scratch)
+        gui._state_store = lambda: self.fake
+
+    def tearDown(self):
+        gui.LOGDIR, gui._state_store = self._orig_logdir, self._orig_state_store
+        gui._DIALOG_CACHE.clear()
+        shutil.rmtree(self.scratch, ignore_errors=True)
+
+    def _write(self, name, suffix, text):
+        with open(os.path.join(self.scratch, name + suffix), "w", encoding="utf-8") as f:
+            f.write(text)
+
+    def test_live_values_feed_activity_mtime_and_activity(self):
+        self._write("ltask", ".meta", "state=done\nengine=codex\n")
+        self._write("ltask", ".live.json", json.dumps({
+            "activity_epoch": 12345.5, "last_activity": "command Reading sources",
+            "partial_result": "Working through the sources"}))
+        meta = gui.read_meta("ltask")
+        self.assertNotIn("activity_epoch", meta)
+        self.assertEqual(gui.activity_mtime("ltask", meta), 12345.5)
+        merged = gui.live_meta("ltask", meta)
+        self.assertEqual(merged["last_activity"], "command Reading sources")
+        now = gui.time.time()
+        self._write("ltask", ".live.json", json.dumps({
+            "activity_epoch": now, "last_activity": "command Reading sources"}))
+        activity = gui.recent_task_activity("ltask", gui.read_meta("ltask"))
+        self.assertEqual(activity[0]["detail"], "command Reading sources")
+
+    def test_live_overrides_stale_meta_and_malformed_falls_back(self):
+        self._write("ltask", ".meta", "state=done\nactivity_epoch=111.0\nlast_activity=command stale\n")
+        self._write("ltask", ".live.json", json.dumps({"activity_epoch": 222.0}))
+        meta = gui.read_meta("ltask")
+        self.assertEqual(gui.activity_mtime("ltask", meta), 222.0)
+        self._write("ltask", ".live.json", "{malformed")
+        self.assertEqual(gui.activity_mtime("ltask", meta), 111.0)
+        self.assertEqual(gui.live_meta("ltask", meta)["last_activity"], "command stale")
+        # a store without live() (pre-merge) leaves meta untouched, no I/O error
+        self.assertEqual(gui.live_meta("ltask", meta, store=object())["activity_epoch"], "111.0")
+
+    def test_dialog_consumers_see_live_partial_and_activity(self):
+        self._write("ltask", ".meta", "state=running\nengine=opencode\n")
+        self._write("ltask", ".live.json", json.dumps({
+            "activity_epoch": gui.time.time(), "last_activity": "command Reading sources",
+            "partial_result": "Working through the sources"}))
+        with mock.patch("neoxider_agents.lifecycle.owner_alive", return_value=True):
+            legacy = gui.dialog_payload("ltask")
+            records = gui.dialog_records_payload("ltask")
+        self.assertEqual(legacy["activity"][0]["detail"], "command Reading sources")
+        self.assertEqual(legacy["partial_reply"], "Working through the sources")
+        self.assertEqual(records["activity"][0]["detail"], "command Reading sources")
 
 
 if __name__ == "__main__":

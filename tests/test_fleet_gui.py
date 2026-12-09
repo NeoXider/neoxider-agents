@@ -453,6 +453,10 @@ class FleetHTTPTests(unittest.TestCase):
             code, _, _, _ = self.request("GET", "/api/storage?older_than=abc")
             self.assertEqual(code, 400)
             run.assert_not_called()
+            run.reset_mock()
+            code, result, _, _ = self.request("GET", "/api/storage")
+            self.assertEqual((code, result), (200, payload))
+            self.assertEqual(run.call_args.args[0][2:], ["clean", "--space", "--json", "--older-than", "0d"])
             with patch.object(gui.subprocess, "run", return_value=self._cli(code=1, stdout="", stderr="boom")):
                 code, result, _, _ = self.request("GET", "/api/storage")
                 self.assertEqual(code, 502)
@@ -467,6 +471,10 @@ class FleetHTTPTests(unittest.TestCase):
             self.assertEqual(run.call_args.args[0][2:],
                              ["clean", "--space", "--json", "--dry-run", "--kinds",
                               "baselines,journals", "--older-than", "7d"])
+            run.reset_mock()
+            code, _, _, _ = self.request("POST", "/api/storage/free", {})
+            self.assertEqual(code, 200)
+            self.assertEqual(run.call_args.args[0][2:], ["clean", "--space", "--json", "--older-than", "0d"])
             run.reset_mock()
             for body in ({"kinds": ["bogus"]}, {"kinds": "baselines"}, {"dry_run": "yes"},
                          {"older_than": "soon"}):

@@ -249,6 +249,7 @@
   "storage.kind_activity": "активность",
   "storage.kind_journals": "журналы диалогов",
   "storage.kind_leftovers": "остатки",
+  "storage.journals_kept": "сохраняемая запись диалога",
   "storage.free": "Освободить место",
   "storage.confirm_free": "Освободить сейчас",
   "storage.preview": "Будет освобождено {bytes} (задач: {tasks}).",

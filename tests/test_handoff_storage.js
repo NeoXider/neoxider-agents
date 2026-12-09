@@ -168,11 +168,16 @@ const el = sel => elements[sel];
   const expectedTotal = run("fmtBytes(2003000)");
   assert.ok(el("#storage-body").innerHTML.includes("storage.kind_baselines"), "kind rows rendered");
   assert.ok(el("#storage-body").innerHTML.includes(expectedTotal), "human total bytes rendered: " + expectedTotal);
+  assert.ok(el("#storage-body").innerHTML.includes('value="baselines" checked'), "non-journal kinds checked by default");
+  assert.ok(el("#storage-body").innerHTML.includes('value="journals">'), "journals checkbox UNCHECKED by default");
+  assert.ok(!el("#storage-body").innerHTML.includes('value="journals" checked'), "journals not pre-checked");
+  assert.ok(el("#storage-body").innerHTML.includes("storage.journals_kept"), "kept-record hint shown on journals row");
   context.__postImpl = async () => ({tasks: 3, total_bytes: 2000000});
   await run("previewStorageFree()");
   let last = context.__posts.at(-1);
   assert.equal(last[0], "/api/storage/free");
   assert.equal(last[1].dry_run, true, "preview is a dry run");
+  assert.equal((last[1].kinds || []).join(","), "baselines,raw_logs,activity,leftovers", "default free body excludes journals");
   assert.equal(el("#storage-preview").hidden, false, "preview shown inline");
   assert.ok(el("#storage-preview").textContent.includes("storage.preview"), "preview text rendered (real locale carries {bytes}/{tasks})");
   assert.equal(el("#btn-storage-confirm").hidden, false, "in-page confirm button appears");
@@ -184,6 +189,30 @@ const el = sel => elements[sel];
   assert.ok(context.__storageGets > getsBefore, "sizes refreshed after freeing");
   assert.equal(el("#btn-storage-confirm").hidden, true, "confirm hidden after freeing");
   assert.equal(confirmCalls, 0, "window confirm() never used");
+
+  // explicit journals check IS honored
+  documentStub.querySelectorAll = sel => sel.includes("storage-kind")
+    ? [{checked: true, value: "baselines"}, {checked: true, value: "journals"}] : [];
+  context.__postImpl = async () => ({tasks: 3, total_bytes: 2001000});
+  await run("previewStorageFree()");
+  last = context.__posts.at(-1);
+  assert.equal((last[1].kinds || []).join(","), "baselines,journals", "explicit journals check includes journals");
+  documentStub.querySelectorAll = () => [];
+
+  // r8 QA LOW: unchecking ALL kinds disables Free-space and sends nothing; one check re-enables
+  documentStub.querySelectorAll = sel => sel.includes("storage-kind")
+    ? [{checked: false, value: "baselines"}, {checked: false, value: "journals"}] : [];
+  run("updateStorageFreeGate()");
+  assert.equal(el("#btn-storage-free").disabled, true, "zero kinds checked disables Free-space");
+  const postsBeforeGate = context.__posts.length;
+  await run("previewStorageFree()");
+  assert.equal(context.__posts.length, postsBeforeGate, "attempted free with zero kinds sends no POST");
+  documentStub.querySelectorAll = sel => sel.includes("storage-kind")
+    ? [{checked: true, value: "baselines"}, {checked: false, value: "journals"}] : [];
+  run("updateStorageFreeGate()");
+  assert.equal(el("#btn-storage-free").disabled, false, "checking one kind re-enables Free-space");
+  documentStub.querySelectorAll = () => [];
+  run("updateStorageFreeGate()");
 
   // autoclean save body
   el("#storage-days").value = "7";

@@ -224,8 +224,30 @@ def task_state(name):
     return eff_state(name, meta), meta
 
 
+def live_meta(name, meta, store=None):
+    """Meta overlaid with the heartbeat sidecar (C7): Store.live() wins per-key
+    when the Store class provides it; absent/malformed/exceptions -> meta unchanged.
+    Pre-merge Stores without live() cost no I/O. The default store is the cached
+    _state_store() singleton, so loops never construct a Store per row."""
+    if not isinstance(meta, dict):
+        return {}
+    try:
+        live_fn = getattr(store or _state_store(), "live", None)
+        if not callable(live_fn):
+            return dict(meta)
+        live = live_fn(name)
+    except Exception:
+        return dict(meta)
+    if not isinstance(live, dict) or not live:
+        return dict(meta)
+    merged = dict(meta)
+    merged.update(live)
+    return merged
+
+
 def activity_mtime(name, meta):
     """Use retained activity when a bounded raw log has expired or rotated."""
+    meta = live_meta(name, meta)
     stamps = [0]
     try:
         epoch = float(meta.get("activity_epoch") or 0)
@@ -470,6 +492,7 @@ def task_paths(name, meta, files=None):
 
 def recent_task_activity(name, meta, count=1):
     """Use retained events, wrapper activity metadata and the live log tail as evidence."""
+    meta = live_meta(name, meta)
     log = Path(safe_task_path(name, ".log"))
     digest, digest_mtime, digest_size = _activity.read_tail_snapshot(log.with_suffix(".activity.jsonl"), 8192)
     records = []
@@ -1202,7 +1225,8 @@ def dialog_payload(name, full=False, offset=None, limit=None, since=None):
     parent = meta.get("parent", "")
     paths = task_paths(name, meta)
     activity_key = _dialog_file_stamp(safe_task_path(name, ".activity.jsonl"))
-    activity_meta = tuple(meta.get(field, "") for field in ("last_activity", "activity_epoch", "partial_result"))
+    merged_meta = live_meta(name, meta)
+    activity_meta = tuple(merged_meta.get(field, "") for field in ("last_activity", "activity_epoch", "partial_result"))
     pending = pending_messages(name)
     outcome = None if state in LIVE_STATES else {"state": state, "exit": meta.get("exit", ""),
                 "reason": _activity.redact(meta.get("reason", ""))[:500]}
@@ -1245,7 +1269,7 @@ def dialog_payload(name, full=False, offset=None, limit=None, since=None):
                 while (len(_DIALOG_CACHE) > _DIALOG_CACHE_ENTRIES or
                        sum(entry[1] for entry in _DIALOG_CACHE.values()) > _DIALOG_CACHE_BYTES):
                     _DIALOG_CACHE.popitem(last=False)
-    activity = recent_task_activity(name, meta, count=8) if activity_key[1] or activity_meta[0] or state in LIVE_STATES else []
+    activity = recent_task_activity(name, merged_meta, count=8) if activity_key[1] or activity_meta[0] or state in LIVE_STATES else []
     preview = ""
     if meta.get("state") in LIVE_STATES and activity_meta[2]:
         candidate = _activity.redact(activity_meta[2])
@@ -1437,7 +1461,8 @@ def dialog_records_payload(name, after=None, before=None, limit=None):
     outcome = None if state in LIVE_STATES else {"state": state, "exit": meta.get("exit", ""),
                 "reason": _activity.redact(meta.get("reason", ""))[:500]}
     activity_key = _dialog_file_stamp(safe_task_path(name, ".activity.jsonl"))
-    activity = recent_task_activity(name, meta, count=8) if activity_key[1] or meta.get("last_activity") or state in LIVE_STATES else []
+    merged_meta = live_meta(name, meta)
+    activity = recent_task_activity(name, merged_meta, count=8) if activity_key[1] or merged_meta.get("last_activity") or state in LIVE_STATES else []
     records_all, stamp = _dialog_journal_records(name)
     if records_all is None:
         steps = dialog_payload(name, full=True)["steps"]
@@ -1715,9 +1740,7 @@ def _older_than_arg(value):
 
 def storage_space(older_arg=None):
     """GET /api/storage: PERF `clean --space --json` report, returned as-is."""
-    args = ["clean", "--space", "--json"]
-    if older_arg:
-        args += ["--older-than", older_arg]
+    args = ["clean", "--space", "--json", "--older-than", older_arg or "0d"]
     code, parsed, tail = _run_cli_json(args)
     if code == 0:
         return 200, parsed
@@ -1745,8 +1768,7 @@ def storage_free(data):
         args.append("--dry-run")
     if kinds_csv:
         args += ["--kinds", kinds_csv]
-    if older_arg:
-        args += ["--older-than", older_arg]
+    args += ["--older-than", older_arg or "0d"]  # panel default: all settled, not PERF's 30d
     code, parsed, tail = _run_cli_json(args)
     if code == 0:
         return 200, parsed

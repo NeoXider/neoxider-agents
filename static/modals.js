@@ -281,7 +281,11 @@ function renderStorage(d) {
   if (!body || !d || typeof d !== "object") return;
   const rows = storageKindKeys(d).map(kind => {
     const {files, bytes} = storageKindOf(d, kind);
-    return `<tr><td><label class="chk"><input type="checkbox" class="storage-kind" value="${esc(kind)}" checked> ${esc(t("storage.kind_" + kind))}</label></td><td>${files}</td><td>${esc(fmtBytes(bytes))}</td></tr>`;
+    // PERF keeps dialog journals by default (the kept record of a task): journals start
+    // UNCHECKED with a hint; the user may still choose them explicitly.
+    const checked = kind === "journals" ? "" : " checked";
+    const hint = kind === "journals" ? ` <span class="subtitle">${esc(t("storage.journals_kept"))}</span>` : "";
+    return `<tr><td><label class="chk"><input type="checkbox" class="storage-kind" value="${esc(kind)}"${checked}> ${esc(t("storage.kind_" + kind))}</label>${hint}</td><td>${files}</td><td>${esc(fmtBytes(bytes))}</td></tr>`;
   }).join("");
   const total = d.total_bytes != null ? Number(d.total_bytes) || 0
     : storageKindKeys(d).reduce((n, k) => n + storageKindOf(d, k).bytes, 0);
@@ -294,6 +298,7 @@ function renderStorage(d) {
   const state = $("#storage-autoclean-state");
   if (state) state.textContent = days > 0
     ? t("storage.autoclean_on").replace("{days}", days) : t("storage.autoclean_off");
+  updateStorageFreeGate();
 }
 async function loadStorage() {
   try {
@@ -305,11 +310,29 @@ async function loadStorage() {
     if (body) body.innerHTML = `<span class="empty">${esc(apiErrorMessage(err))}</span>`;
   }
 }
+function storageCheckedKinds() {
+  try {
+    const all = [...document.querySelectorAll(".storage-kind")];
+    return {sawBoxes: all.length > 0, boxes: all.filter(c => c.checked).map(c => c.value)};
+  } catch (_) { return {sawBoxes: false, boxes: []}; }
+}
+/* QA LOW r8: zero kinds checked must NOT fall through to the server/PERF default set --
+   disable Free-space (and re-enable on any check); previewStorageFree also refuses. */
+function updateStorageFreeGate() {
+  const btn = $("#btn-storage-free");
+  if (!btn) return;
+  const {sawBoxes, boxes} = storageCheckedKinds();
+  btn.disabled = sawBoxes && boxes.length === 0;
+}
 function storageFreeBody(dryRun) {
   const body = {dry_run: !!dryRun};
-  let boxes = [];
-  try { boxes = [...document.querySelectorAll(".storage-kind")].filter(c => c.checked).map(c => c.value); } catch (_) { boxes = []; }
-  if (boxes.length && boxes.length < STORAGE_KINDS.length) body.kinds = boxes;
+  const {sawBoxes, boxes} = storageCheckedKinds();
+  // Default (no checkbox state) EXCLUDES journals; an explicit journals check is
+  // honored because its checked value lands in boxes. Zero-checked never reaches
+  // here from the UI (button gated); if it does, kinds stays omitted only in the
+  // no-checkbox-DOM fallback.
+  if (sawBoxes) { if (boxes.length) body.kinds = boxes; }
+  else body.kinds = STORAGE_KINDS.filter(k => k !== "journals");
   const days = parseInt($("#storage-days")?.value || "0", 10);
   if (Number.isFinite(days) && days > 0) body.older_than = days;
   return body;
@@ -320,6 +343,8 @@ function storagePreviewText(d) {
   return t("storage.preview").replace("{bytes}", fmtBytes(bytes)).replace("{tasks}", storageTasksCount(d));
 }
 async function previewStorageFree() {
+  const {sawBoxes, boxes} = storageCheckedKinds();
+  if (sawBoxes && boxes.length === 0) return; // gated: no kinds selected, send nothing
   storagePreviewBody = storageFreeBody(true);
   const preview = $("#storage-preview"), confirmBtn = $("#btn-storage-confirm");
   try {
@@ -369,6 +394,7 @@ onEl("ho-engine", "change", () => { populateHandoffModels($("#ho-engine")?.value
 onEl("ho-model", "change", () => {
   setSelectOptions($("#ho-effort"), handoffEffortPairs($("#ho-engine")?.value || "", $("#ho-model")?.value || ""));
 });
+onEl("storage-body", "change", updateStorageFreeGate);
 onEl("btn-storage-refresh", "click", () => { loadStorage(); });
 onEl("btn-storage-free", "click", () => { previewStorageFree(); });
 onEl("btn-storage-confirm", "click", () => { confirmStorageFree(); });
