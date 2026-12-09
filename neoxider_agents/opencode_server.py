@@ -351,6 +351,7 @@ class ServerTurn:
         self.cancel_lock = threading.Lock()
         self.cancelled = False
         self.cancel_thread = None
+        self.prompt_thread = None
         self.label = "opencode-server"
         self.thread = threading.Thread(target=self._main, daemon=True, name="opencode-server-turn")
         self._steps = {}
@@ -379,13 +380,19 @@ class ServerTurn:
         self.cancel_thread.start()
 
     def alive(self):
-        return self.thread.is_alive() or bool(self.cancel_thread and self.cancel_thread.is_alive())
+        return (self.thread.is_alive() or bool(self.cancel_thread and self.cancel_thread.is_alive())
+                or bool(self.prompt_thread and self.prompt_thread.is_alive()))
 
     def join(self, timeout=None):
         deadline = None if timeout is None else time.monotonic() + timeout
         self.thread.join(timeout)
         if self.cancel_thread is not None:
             self.cancel_thread.join(None if deadline is None else max(0.0, deadline - time.monotonic()))
+        if self.prompt_thread is not None:
+            # WHY: a stop during the prompt POST leaves admission to this thread; its cleanup (delete the
+            # queued item, interrupt the session) must finish before the turn counts as done, or a fast
+            # owner exit kills the daemon thread mid-cleanup and the admitted prompt runs unattended.
+            self.prompt_thread.join(None if deadline is None else max(0.0, deadline - time.monotonic()))
 
     # -- output --------------------------------------------------------------
     def emit(self, kind, timestamp, **fields):
@@ -661,7 +668,8 @@ class ServerTurn:
                             pass
                 done.set()
 
-        threading.Thread(target=work, daemon=True, name="opencode-server-prompt").start()
+        self.prompt_thread = threading.Thread(target=work, daemon=True, name="opencode-server-prompt")
+        self.prompt_thread.start()
         while not done.wait(0.1):
             if self.aborting.is_set():
                 raise ServerUnavailable("stopped")

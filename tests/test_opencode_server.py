@@ -1074,8 +1074,14 @@ class RoundThreeTests(TurnHelpers):
             time.sleep(0.02)
         self.assertEqual(len(server.prompts), 1)
         self.assertEqual(server.deleted_inbox, [(tree.turn.session_id, "msg_inbox1")])
-        last_interrupt = max(i for i, item in enumerate(server.requests) if item[1].endswith("/interrupt"))
         prompt_at = server.requests.index(("POST", "/api/session/%s/prompt" % tree.turn.session_id))
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            interrupts = [i for i, item in enumerate(server.requests) if item[1].endswith("/interrupt")]
+            if interrupts and max(interrupts) > prompt_at:
+                break
+            time.sleep(0.02)
+        last_interrupt = max(i for i, item in enumerate(server.requests) if item[1].endswith("/interrupt"))
         self.assertGreater(last_interrupt, prompt_at, "nothing interrupted the session after the late admission")
 
     def test_unknown_outcome_waits_the_quiet_window_and_interrupts(self):
