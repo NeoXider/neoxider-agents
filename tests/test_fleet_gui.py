@@ -502,6 +502,30 @@ class FleetHTTPTests(unittest.TestCase):
                     self.assertEqual(self.request("POST", "/api/storage/autoclean", {"days": days})[0], 400)
             run.assert_not_called()
 
+    def test_project_free_deletes_folder_sessions(self):
+        payload = {"dir": "D:/Git/X", "dry_run": False, "files": 3,
+                   "deleted": ["a"], "blocked": ["b"], "failures": []}
+        with patch.object(gui.subprocess, "run", return_value=self._cli(payload)) as run:
+            code, result, _, _ = self.request("POST", "/api/project/free",
+                                              {"dir": "D:/Git/X", "confirm": True})
+            self.assertEqual((code, result), (200, payload))
+            self.assertEqual(run.call_args.args[0][2:],
+                             ["clean", "--dir", "D:/Git/X", "--purge", "--all", "--json"])
+            self.assertEqual(run.call_args.kwargs["timeout"], gui.STORAGE_REPORT_TIMEOUT_SEC)
+            run.reset_mock()
+            for body in ({}, {"dir": ""}, {"dir": "D:/Git/X"},
+                         {"dir": "D:/Git/X", "confirm": False},
+                         {"dir": 7, "confirm": True}):
+                with self.subTest(body=body):
+                    self.assertEqual(self.request("POST", "/api/project/free", body)[0], 400)
+            run.assert_not_called()
+        with patch.object(gui.subprocess, "run",
+                          return_value=self._cli(code=1, stdout="", stderr="boom")):
+            code, result, _, _ = self.request("POST", "/api/project/free",
+                                              {"dir": "D:/Git/X", "confirm": True})
+            self.assertEqual(code, 502)
+            self.assertIn("boom", result["error"])
+
     def test_handoff_tolerates_preamble_before_json(self):
         payload = {"source": "one", "task": "one-h2", "handoff": "C:/x/h.md",
                    "chars": 1, "messages": 1, "launched": True}

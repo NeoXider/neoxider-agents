@@ -25,7 +25,7 @@ COMMANDS = {
     "top": "[NAME|GLOB...] [--active] [--state S,S] [--since 2h] [--here] [--once] [--json] [--interval SECONDS]", "dashboard": "(alias for top)",
     "diff": "NAME [--stat|--names] (changes since the task baseline)",
     "pending": "[--strict]", "wait": "[NAME|GLOB...] [--timeout SECONDS] [--poll SECONDS] [--strict] [--own]",
-    "clean": "[--all] [--purge] [-n|--dry-run] [--space [--free] [--json] [--older-than 30d] [--kinds K,...]]  (--space reports sizes; only --free deletes)", "prune": "[--all] [--purge] [-n|--dry-run]",
+    "clean": "[--all] [--purge] [--dir DIR] [-n|--dry-run] [--json] [--space [--free] [--json] [--older-than 30d] [--kinds K,...]]  (--space reports sizes; only --free deletes; --dir needs --purge and deletes every settled session in DIR; live sessions are blocked, never deleted)", "prune": "[--all] [--purge] [--dir DIR] [-n|--dry-run] [--json]",
     "doctor": "[--deep|--json]", "provider-info": "ENGINE",
     "limits": "[-e ENGINE] [--probe [--force]] [--json]  (usage left on a provider without spending it: codex from its session logs, claude from the rate_limit_event in its task logs, other engines only their last recorded refusal; no -e lists codex, claude and opencode; --probe (codex only) spends one call after the recorded reset or once the refusal is older than AGENT_LIMITS_RECHECK_MIN, --force probes now)",
     "install": "ENGINE... [--method npm|script] [--force] [-n|--dry-run]  (install an agent CLI by its vendor's route)",
@@ -177,7 +177,7 @@ def parse(command, argv):
         switches.add("--strict")
     if command in ("clean", "prune"):
         switches.update(("--all", "--purge", "-n", "--dry-run", "--space", "--free", "--json"))
-        operands.update({"--older-than": "older_than", "--kinds": "kinds"})
+        operands.update({"--older-than": "older_than", "--kinds": "kinds", "--dir": "dir", "-C": "dir"})
     if command == "doctor":
         switches.update(("--deep", "--json"))
     if command == "limits":

@@ -6,6 +6,16 @@ All notable changes to this project are documented here. Format follows
 
 ## [Unreleased]
 
+### Added
+
+- **Folder-wide session delete in the GUI.** The 🗑 button on a project
+  folder header (task tree) deletes every settled session recorded in that
+  folder at once, after an in-page confirmation naming the folder and the
+  session counts. Backed by the new `clean --dir DIR --purge --all [--json]`
+  core filter (`POST /api/project/free`): live sessions are blocked and
+  reported, never deleted; other folders and orphan leftovers are untouched.
+  Plan: `PLAN_FOLDER_DELETE_SESSIONS.md`.
+
 ## [0.5.0] - 2026-12-09
 
 ### Wave nxa1 (2026-12-09): stable at hundreds of agents, clean workdirs, handoff between harnesses

@@ -5,7 +5,7 @@ function closeModal(id) {
   $("#" + id).classList.remove("on");
 }
 document.addEventListener("keydown", e => {
-  if (e.key === "Escape") { closeModal("m-doc"); closeModal("m-hist"); closeModal("m-browse"); closeModal("m-handoff"); }
+  if (e.key === "Escape") { closeConfirm(false); closeModal("m-doc"); closeModal("m-hist"); closeModal("m-browse"); closeModal("m-handoff"); }
 });
 
 /* ---------- doctor (cache-first; structured data, background refresh) ---------- */
@@ -407,6 +407,27 @@ onEl("btn-storage-refresh", "click", () => { loadStorage(); });
 onEl("btn-storage-free", "click", () => { previewStorageFree(); });
 onEl("btn-storage-confirm", "click", () => { confirmStorageFree(); });
 onEl("btn-storage-autoclean", "click", () => { saveStorageAutoclean(); });
+
+/* Generic in-page confirmation for destructive actions: resolves true/false. */
+let _confirmResolve = null;
+function openConfirm({title, text, okLabel = null, cancelLabel = null} = {}) {
+  return new Promise(resolve => {
+    _confirmResolve = resolve;
+    $("#confirm-title").textContent = title || "";
+    $("#confirm-text").textContent = text || "";
+    $("#btn-confirm-ok").textContent = okLabel || t("confirm.ok");
+    $("#btn-confirm-cancel").textContent = cancelLabel || t("confirm.cancel");
+    $("#m-confirm").classList.add("on");
+    $("#btn-confirm-cancel").focus({preventScroll: true});
+  });
+}
+function closeConfirm(value) {
+  closeModal("m-confirm");
+  if (_confirmResolve) { const resolve = _confirmResolve; _confirmResolve = null; resolve(value); }
+}
+onEl("btn-confirm-ok", "click", () => closeConfirm(true));
+onEl("btn-confirm-cancel", "click", () => closeConfirm(false));
+onEl("btn-confirm-close", "click", () => closeConfirm(false));
 
 async function chooseBrowsed() {
   const path = $("#br-path").value;

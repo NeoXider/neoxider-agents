@@ -968,6 +968,16 @@ def _clean_space(store, opts):
     return 1 if failures else 0
 
 
+def _norm_dir(value):
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    try:
+        return os.path.normcase(str(Path(text).expanduser().resolve()))
+    except (OSError, RuntimeError, ValueError):
+        return os.path.normcase(os.path.abspath(os.path.expanduser(text)))
+
+
 def clean(store, opts):
     _maybe_auto_clean(store)
     if opts.get("--space"):
@@ -975,9 +985,19 @@ def clean(store, opts):
     count = 0
     failures = []
     dry = bool(opts.get("-n") or opts.get("--dry-run"))
+    json_mode = bool(opts.get("--json"))
+    # Folder wipe (GUI project header): only tasks recorded in DIR, and only
+    # as an explicit purge -- without it the task meta would survive and the
+    # task would reappear in the list. Live tasks stay blocked below.
+    folder = _norm_dir(opts.get("dir") or opts.get("--dir") or "") or None
+    if folder is not None and not opts.get("--purge"):
+        raise ValueError("clean --dir needs --purge (a folder wipe removes task meta too); preview with --dry-run")
+    deleted_tasks = []
     leftover_by_task, orphans = _leftover_entries(store)
     blocked, handled = set(), set()
     for name, meta, _ in store.scan():
+        if folder is not None and _norm_dir(meta.get("dir")) != folder:
+            continue
         state = effective(store, name, meta)
         # N14: queued (admission) is live — plain clean must never touch it.
         if state in ("running", "idle", "orphaned", "queued") or (state == "waiting" and not opts.get("--all")):
@@ -993,7 +1013,8 @@ def clean(store, opts):
         from .logs import prune_task
         before = len(failures)
         if prune_task(store, name, meta, force=True, dry=dry, errors=failures):
-            print("[agent.sh] %s %s" % ("would remove" if dry else "remove", store.path(name, ".log")))
+            if not json_mode:
+                print("[agent.sh] %s %s" % ("would remove" if dry else "remove", store.path(name, ".log")))
             count += 1
         if len(failures) > before and opts.get("--purge"):
             # Preserve the task and its only answer when migration/removal failed.
@@ -1033,9 +1054,11 @@ def clean(store, opts):
                     (path.name == "PROGRESS.%s.md" % name and resolved.parent == project) or
                     (path.name == "%s.md" % name and resolved.parent == project / ".neoxider_agents" / "progress"))
                 if resolved != allowed and allowed not in resolved.parents and not project_progress:
-                    print("[neoxider] skip cleanup path outside task state: " + str(path))
+                    if not json_mode:
+                        print("[neoxider] skip cleanup path outside task state: " + str(path))
                     continue
-                print("[agent.sh] %s %s" % ("would remove" if dry else "remove", path))
+                if not json_mode:
+                    print("[agent.sh] %s %s" % ("would remove" if dry else "remove", path))
                 handled.add(resolved)
                 if not dry:
                     _remove_path(path)
@@ -1044,9 +1067,12 @@ def clean(store, opts):
                 continue
             except OSError as error:
                 failures.append((path, error))
+        if len(failures) == before:
+            deleted_tasks.append(name)
     # B16 orphan leftovers: prefix task has no meta (settled-by-absence), but
     # never anything belonging to a live/blocked task (prefix guard).
-    for _prefix, path in orphans:
+    # Under --dir the sweep is skipped: orphans carry no dir to attribute.
+    for _prefix, path in ([] if folder is not None else orphans):
         if any(path.name.startswith(blocked_name + ".") for blocked_name in blocked):
             continue
         if _young_leftover(path):
@@ -1058,9 +1084,11 @@ def clean(store, opts):
             if resolved in handled:
                 continue
             if resolved != allowed and allowed not in resolved.parents:
-                print("[neoxider] skip cleanup path outside task state: " + str(path))
+                if not json_mode:
+                    print("[neoxider] skip cleanup path outside task state: " + str(path))
                 continue
-            print("[agent.sh] %s %s" % ("would remove" if dry else "remove", path))
+            if not json_mode:
+                print("[agent.sh] %s %s" % ("would remove" if dry else "remove", path))
             handled.add(resolved)
             if not dry:
                 _remove_path(path)
@@ -1069,7 +1097,19 @@ def clean(store, opts):
             continue
         except OSError as error:
             failures.append((path, error))
-    print("[agent.sh] clean: %s file(s)" % count)
+    if not dry and deleted_tasks:
+        _invalidate_space_cache(store)
+    if json_mode:
+        print(json.dumps({"dir": opts.get("dir") or opts.get("--dir") or "", "dry_run": dry,
+                          "files": count, "deleted": deleted_tasks,
+                          "blocked": sorted(blocked),
+                          "failures": [str(path) for path, _error in failures]},
+                         ensure_ascii=False))
+    else:
+        print("[agent.sh] clean: %s file(s)" % count)
+        if folder is not None:
+            print("[agent.sh] clean --dir: %s session(s) %s, %s blocked (still working)" % (
+                len(deleted_tasks), "would be removed" if dry else "removed", len(blocked)))
     for path, error in failures:
         print("[neoxider] could not remove %s: %s; retry clean" % (path, error), file=sys.stderr)
     if failures:

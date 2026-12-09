@@ -1,5 +1,7 @@
 """S2 baselines, B4 meta size, C4 ignored dirs, space reporting (offline)."""
+import contextlib
 import hashlib
+import io
 import json
 import os
 import shutil
@@ -13,7 +15,7 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from neoxider_agents import reporting
+from neoxider_agents import reporting, views
 from neoxider_agents.state import Store
 
 
@@ -270,6 +272,50 @@ class CleanupTests(unittest.TestCase):
         meta = self.store.read("task")
         self.assertNotIn("changed_names", meta)
         self.assertEqual(meta.get("changed_count"), "1")
+
+    def _clean_json(self, opts):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            code = views.clean(self.store, opts)
+        return code, json.loads(out.getvalue().strip())
+
+    def test_clean_dir_purge_deletes_only_that_folder(self):
+        self.put("a.txt", b"a\n")
+        other = self.base / "other-work"
+        other.mkdir()
+        self.seed("folder-done", state="done", finished_epoch=time.time() - 60)
+        self.seed("folder-live", state="running")
+        # A live owner (this test process) keeps effective() at running/idle;
+        # a bare state=running with a dead owner reconciles to stalled/stopped.
+        self.store.update("folder-live", pid=str(os.getpid()))
+        self.seed("other-done", state="done", finished_epoch=time.time() - 60)
+        self.store.update("other-done", dir=other.as_posix())
+        for name in ("folder-done", "folder-live", "other-done"):
+            self.store.path(name, ".log").write_bytes(b"x" * 100)
+        code, payload = self._clean_json(
+            {"dir": self.work.as_posix(), "--purge": True, "--all": True, "--json": True})
+        self.assertEqual(code, 0)
+        self.assertEqual(payload["deleted"], ["folder-done"])
+        self.assertEqual(payload["blocked"], ["folder-live"])
+        self.assertFalse(self.store.path("folder-done", ".meta").exists())
+        self.assertTrue(self.store.path("folder-live", ".meta").is_file())
+        self.assertTrue(self.store.path("other-done", ".meta").is_file())
+
+    def test_clean_dir_dry_run_and_purge_requirement(self):
+        self.put("a.txt", b"a\n")
+        self.seed("folder-done", state="done", finished_epoch=time.time() - 60)
+        self.store.path("folder-done", ".log").write_bytes(b"x" * 100)
+        with self.assertRaises(ValueError):
+            views.clean(self.store, {"dir": self.work.as_posix(), "--json": True})
+        self.assertTrue(self.store.path("folder-done", ".meta").is_file())
+        code, payload = self._clean_json(
+            {"dir": self.work.as_posix(), "--purge": True, "--all": True,
+             "--json": True, "--dry-run": True})
+        self.assertEqual(code, 0)
+        self.assertTrue(payload["dry_run"])
+        self.assertEqual(payload["deleted"], ["folder-done"])
+        self.assertTrue(self.store.path("folder-done", ".meta").is_file())
+        self.assertTrue(self.store.path("folder-done", ".log").is_file())
 
 
 if __name__ == "__main__":

@@ -84,6 +84,7 @@ $SK = './agent.ps1'
 & $SK send <name> --now "<message>"           # force interrupt+resume (--interrupt alias); errors if impossible
 & $SK send --flush <name> --now [--sequence N] # deliver pending messages or one by number
 & $SK clean --space [--free] [--older-than 30d] [--kinds K,...] [--json] # report sizes; --free deletes
+& $SK clean --dir DIR --purge --all [--dry-run] [--json] # delete every settled session recorded in DIR (folder wipe; needs --purge; live sessions are blocked and reported, never deleted)
 & $SK workspace tidy DIR [--dry-run]          # move legacy PROGRESS.*.md into .neoxider_agents/progress/
 & $SK stop <name>...                          # stop by name; --all-mine uses current ownership
 & $SK restart <name> ["<message>"]            # resume saved session; --fresh replays original prompt

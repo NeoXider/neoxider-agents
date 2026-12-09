@@ -241,6 +241,17 @@
   <div id="hist-list" style="overflow:auto"></div>
 </div></div>
 
+<!-- generic confirm modal (destructive actions) -->
+<div class="modal" id="m-confirm"><div class="card" style="width:440px">
+  <h2><span id="confirm-title">Confirm</span><span class="sp"></span>
+    <button class="mini" id="btn-confirm-close">✕</button></h2>
+  <p class="subtitle" id="confirm-text" role="alert"></p>
+  <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:10px">
+    <button class="mini" id="btn-confirm-cancel">Cancel</button>
+    <button class="mini danger" id="btn-confirm-ok">OK</button>
+  </div>
+</div></div>
+
 <!-- folder browser modal -->
 <div class="modal" id="m-browse"><div class="card" style="width:520px">
   <h2>📂 <span data-i18n="browse.title">choose a folder</span><span class="sp"></span>

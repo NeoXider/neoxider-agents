@@ -211,6 +211,9 @@ main{flex:1;display:flex;min-height:0;width:100%}
 .proj>.ph .cnt{color:var(--dim);font-size:11px;font-weight:400;font-variant-numeric:tabular-nums}
 .proj>.ph [data-new-task]{opacity:0;transition:opacity var(--dur-fast) var(--ease-apple)}
 .proj>.ph:hover [data-new-task],.proj>.ph:focus-within [data-new-task],.proj.active>.ph [data-new-task]{opacity:1}
+.proj>.ph [data-delete-folder]{opacity:0;transition:opacity var(--dur-fast) var(--ease-apple)}
+.proj>.ph:hover [data-delete-folder],.proj>.ph:focus-within [data-delete-folder],.proj.active>.ph [data-delete-folder]{opacity:1}
+.proj>.ph [data-delete-folder]:hover{color:var(--err)}
 .proj.col .tasks{display:none}
 /* each project scrolls on its own, so one big project (many tasks) can't push the rest
    of the tree out of view */

@@ -1965,6 +1965,28 @@ def storage_autoclean(data):
     return 200, {"ok": True, "days": days}
 
 
+def project_free(data):
+    """POST /api/project/free: folder wipe via core `clean --dir --purge --all --json`.
+
+    The dir arrives exactly as the tree renders it (task meta dir); the core
+    resolves both sides identically and still blocks every live session.
+    """
+    folder = data.get("dir")
+    if not isinstance(folder, str) or not folder.strip() or "\0" in folder or len(folder) > 4096:
+        return 400, {"error": "dir must be a non-empty string"}
+    if data.get("confirm") is not True:
+        return 400, {"error": "folder delete requires confirm: true"}
+    args = ["clean", "--dir", folder.strip(), "--purge", "--all", "--json"]
+    _CLI_TIMEOUT_OVERRIDE.value = STORAGE_REPORT_TIMEOUT_SEC
+    try:
+        code, parsed, tail = _run_cli_json(args)
+    finally:
+        _CLI_TIMEOUT_OVERRIDE.value = None
+    if code == 0:
+        return 200, parsed
+    return 502, {"error": tail or "folder clean failed"}
+
+
 def control_task(data, action):
     """Validate the HTTP boundary; agent.sh remains the sole owner of sessions/process trees."""
     task = safe_task_name(data.get("task"))
@@ -3786,6 +3808,9 @@ class H(BaseHTTPRequestHandler):
                 return self._send(400, json.dumps({"error": "dir required"}))
             pr = register_project(d)
             self._send(200, json.dumps({"ok": True, "projects": pr}))
+        elif u.path == "/api/project/free":
+            code, result = project_free(data)
+            self._send(code, json.dumps(result))
         elif u.path == "/api/bridge/start":
             self._send(200, json.dumps(start_bridge(data)))
         elif u.path == "/api/bridge/stop":

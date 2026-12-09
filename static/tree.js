@@ -249,6 +249,10 @@ function renderTree(d) {
     if (b === activeDir) return 1; // active project always on top
     return projectTimes.get(b) - projectTimes.get(a) || base(a).localeCompare(base(b)) || a.localeCompare(b);
   });
+  // dir-own task counts (what the folder wipe actually deletes); the header
+  // counter below is the subtree total and can include nested foreign dirs.
+  const ownCounts = new Map();
+  for (const task of d.tasks || []) ownCounts.set(task.dir, (ownCounts.get(task.dir) || 0) + 1);
   let html = "", shown = 0;
   for (const dir of dirs) {
     const open = visible ? true : !collapsed.has(dir);
@@ -264,6 +268,7 @@ function renderTree(d) {
         <span class="pname" title="${esc(dir || "")}">${esc(base(dir))}</span>
         <span class="cnt" title="${esc(t("tree.counts_title").replace("{total}", total).replace("{running}", running).replace("{errors}", errors))}">${total}${running ? ` <i class="c-run">● ${running}</i>` : ""}${errors ? ` <i class="c-err">! ${errors}</i>` : ""}</span>
         <button class="mini ghost" data-new-task title="${esc(t("tree.new_task_here"))}" aria-label="${esc(t("tree.new_task_here"))}">＋</button>
+        ${ownCounts.get(dir) ? `<button class="mini ghost" data-delete-folder title="${esc(t("tree.delete_folder"))}" aria-label="${esc(t("tree.delete_folder"))}">🗑</button>` : ""}
       </div>
       <div class="tasks" role="group">${open ? (rows.map(node => renderNodeRow(node, node.depth + 2)).join("")
         || `<div class="task empty-row">${t("tree.no_tasks")}</div>`) : ""}</div></div>`;
@@ -321,6 +326,7 @@ $("#tree").addEventListener("click", event => {
   const row = event.target.closest("[role=treeitem]");
   if (!row) return;
   if (row.dataset.project !== undefined) {
+    if (event.target.closest("[data-delete-folder]")) return deleteFolderSessions(row.dataset.project, event);
     if (event.target.closest("[data-new-task]")) return newHere(row.dataset.project, event);
     if (event.target.closest("[data-collapse]")) return toggleCollapse(row.dataset.project, event);
     return selectProj(row.dataset.project, event);
@@ -419,6 +425,42 @@ function newHere(dir, e) {
   collapsed.delete(dir);
   saveNameSet(PROJ_KEY, collapsed);
   $("#f-prompt").focus();
+}
+// Folder wipe: every session recorded in this project dir at once. Counts are
+// dir-own (the backend deletes by meta dir too) -- the header counter is the
+// subtree total and can include nested children from other dirs. Live
+// sessions are blocked by the core and reported back, never force-deleted.
+async function deleteFolderSessions(dir, e) {
+  e && e.stopPropagation();
+  const button = e?.target?.closest?.("[data-delete-folder]");
+  if (button?.disabled) return;
+  const mine = [...CURRENT_TASKS.values()].filter(task => task.dir === dir);
+  const total = mine.length;
+  if (!total) return;
+  const running = mine.filter(task => isLive(task.state)).length;
+  const label = base(dir) || dir;
+  const text = t("tree.delete_folder_text")
+    .replace("{name}", label).replace("{path}", dir)
+    .replace("{total}", total).replace("{running}", running);
+  const ok = await openConfirm({
+    title: t("tree.delete_folder_title").replace("{name}", label),
+    text,
+    okLabel: t("confirm.delete"),
+  });
+  if (!ok) return;
+  if (button) button.disabled = true;
+  try {
+    const r = await jpost("/api/project/free", {dir, confirm: true});
+    const deleted = (r.deleted || []).length, blocked = (r.blocked || []).length;
+    if (blocked) toast("warning", t("tree.folder_deleted_blocked")
+      .replace("{n}", deleted).replace("{name}", label).replace("{blocked}", blocked), dir);
+    else toast("success", t("tree.folder_deleted")
+      .replace("{n}", deleted).replace("{name}", label), dir);
+    await refresh();
+  } catch (_) {
+    if (button) button.disabled = false;
+    await refresh();
+  }
 }
 function select(n, e) {
   e && e.stopPropagation();

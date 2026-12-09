@@ -485,6 +485,7 @@ Get-Content -Raw prompt.txt | & $SK -            # stdin; Unicode and long text
                                                      # --all incl. waiting, --purge also .log/.meta, -n dry-run
 & $SK clean --space [--older-than 30d] [--kinds baselines,raw_logs,activity,leftovers,journals] [--json] # REPORT sizes by kind only
 & $SK clean --space --free [--kinds ...]         # delete reported bulk (never live/undelivered; journals only when chosen)
+& $SK clean --dir DIR --purge --all [--dry-run] [--json] # folder wipe: delete every SETTLED session recorded in DIR at once (needs --purge; meta/inbox/baseline go too); live sessions are blocked and listed under "blocked"; orphan leftovers are not attributed to a folder. The GUI project-folder 🗑 button runs exactly this via POST /api/project/free
 & $SK workspace tidy DIR [--dry-run]             # move legacy PROGRESS.*.md into DIR/.neoxider_agents/progress/
 & $SK prune --dry-run                            # clean alias; --dry-run and -n are identical
 & $SK doctor                                     # pre-flight: foreign CLI availability + codex limits when needed
