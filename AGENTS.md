@@ -78,7 +78,7 @@ $SK = './agent.ps1'
 & $SK run  -e kimi -t <name> -C <dir> "..."  # Kimi Code, Kimi K3 by default
 & $SK run  -e claude -t <name> -C <dir> "..." # -e: codex|claude|kimi|opencode|gemini|devin|junie|glm
 & $SK fan  -t <base> -C <dir> "p1" "p2" ...   # N parallel background tasks (<base>-01, -02, ...)
-& $SK send <name> "<message>"                 # live task: steer -> interrupt+resume -> queue (reply is an alias)
+& $SK send <name> "<message>"                 # live task: interrupt+resume -> queue (steer only AGENT_STEER=1, claude/glm; reply is an alias)
 & $SK send <name> --queue "<message>"         # force deliver after the current turn
 & $SK send <name> --prompt-file F             # options also work after the task name
 & $SK send <name> --now "<message>"           # force interrupt+resume (--interrupt alias); errors if impossible
@@ -152,12 +152,12 @@ workspace; explicit stop/result/diff caches deltas. Dead-owner task/global locks
 lock errors name the holder PID. See [performance limits](docs/PERFORMANCE.md).
 
 **Control running workers.** Prefer `send`/`peek`/`stop`/`restart` over blind waiting.
-A running `send` saves the message atomically, then in order: steer into the live turn
-(claude/glm, `steered (#N)`), interrupt+resume (codex/opencode/kimi/devin,
-`[agent.sh] resuming (#N)`), else queue for turn end (junie/gemini/no session id,
-`queued (#N) task=NAME delivers when the current turn ends`). A plain send never errors for
-engine reasons; `--interrupt`/`--now` forces interrupt (errors if impossible), `--queue` forces
-queue. `AGENT_NO_STEER=1` disables steering. Once enqueued + interrupt requested, send succeeds
+A running `send` saves the message atomically, then in order: interrupt+resume
+(codex/opencode/kimi/devin, and claude/glm by default, `[agent.sh] resuming (#N)`), else queue
+for turn end (junie/gemini/no session id, `queued (#N) task=NAME delivers when the current
+turn ends`). Steering is off by default: `AGENT_STEER=1` opts in for claude/glm only
+(`steered (#N)`). A plain send never errors for engine reasons; `--interrupt`/`--now` forces
+interrupt (errors if impossible), `--queue` forces queue. Once enqueued + interrupt requested, send succeeds
 — the receipt is the truth. `send` to an orphaned task kills the orphan tree first; re-running
 a task name with undelivered inbox messages is refused.
 `wait NAME` is observe-only by default (never stops watched tasks; `--own` opts into ownership)

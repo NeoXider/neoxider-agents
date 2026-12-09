@@ -186,7 +186,7 @@ The provider's own native sessions remain in its normal provider directories.
 | State artifact (prefix = task name) | Purpose / retention |
 |---|---|
 | `.meta`, `.answer`, `.activity.jsonl` | Task state/session ID, clean final or partial answer, compact redacted activity; kept while listed |
-| `.baseline.json`, `.baseline.files/` | Start status/hashes; git repos reference `HEAD` + temp-index `write-tree` (zero blob copies), non-git dirs use a shared content-addressed blob store GC'd by mtime |
+| `.baseline.json`, `.baseline.files/` | Start status/hashes; by default a shared content-addressed blob store GC'd by mtime for every directory. Git-tree baselines (`HEAD` + temp-index `write-tree`, zero blob copies) are opt-in with `AGENT_GIT_TREE_BASELINE=1` |
 | `.dialog.jsonl`, `.live.json` | Append-only dialog journal (survives raw-log trimming; the GUI chat reads it) and lock-free heartbeat sidecar (`last_activity`/partial tokens; `.meta` changes only on state transitions) |
 | `.changes.json`, `.history.jsonl` | Frozen final deltas and allowlisted redacted send/stop/restart metadata; history excludes prompts |
 | `.original.prompt`, `.prompt`, `.fan.prompt` | Original/resume/provider input, kept in state rather than provider argv |
@@ -560,18 +560,19 @@ agent.sh clean --space [--older-than 30d] [--kinds K,...] [--json] [--free]
 ```
 
 `send` writes messages atomically to `AGENT_CLI_LOGS/NAME.inbox/`. For a live task the default
-order is: **steer** into the running turn (claude, glm — prints `steered (#N)`), else
-**interrupt + resume** (codex, opencode, kimi, devin — prints `[agent.sh] resuming (#N)`),
-else **queue** for turn end (junie, gemini, or no session id yet — prints
-`queued (#N) task=NAME delivers when the current turn ends`). A plain send never errors because
-of the engine. Flags: `--interrupt` forces interrupt + resume (errors if impossible), `--now`
-is its alias, `--queue` forces turn-end delivery, `--if-running` queues only into a
-running/idle task (returns 3, sending nothing, when settled). `AGENT_NO_STEER=1` disables
-steering. `reply` is an alias and accepts `--prompt-file F`.
+order is: **interrupt + resume** (codex, opencode, kimi, devin, and claude/glm by default —
+prints `[agent.sh] resuming (#N)`), else **queue** for turn end (junie, gemini, or no session
+id yet — prints `queued (#N) task=NAME delivers when the current turn ends`). Steering is
+**off by default**: `AGENT_STEER=1` opts in for claude/glm only (prints `steered (#N)`).
+A plain send never errors because of the engine. Flags: `--interrupt` forces interrupt + resume
+(errors if impossible), `--now` is its alias, `--queue` forces turn-end delivery, `--if-running`
+queues only into a running/idle task (returns 3, sending nothing, when settled).
+`reply` is an alias and accepts `--prompt-file F`.
 
 Provider capabilities live in `providers/<engine>/provider.json` and are exposed by the GUI as
-`capabilities` (`gui.py: provider_capabilities()`): `supports_steer` (true: claude, glm),
-`supports_interrupt` (false: junie, gemini; default true), `supports_resume` (default true).
+`capabilities` (`gui.py: provider_capabilities()`): `supports_steer` (true: claude, glm — but
+steering still needs the `AGENT_STEER=1` opt-in above), `supports_interrupt` (false: junie,
+gemini; default true), `supports_resume` (default true).
 
 Delivery is durable and at least once: a crash after provider execution but before inbox
 acknowledgement can replay the batch. Inspect partial edits before recovery. The drain is bounded

@@ -124,7 +124,8 @@ by default and forwards `--progress`, requesting `.neoxider_agents/progress/<tas
   text. Stop accepts `{task}` and returns `{ok: true}` only after a successful CLI stop.
   Both reject malformed requests with 400 and missing tasks with 404; stop errors return 409
   and launch/timeout errors 500. The send button label follows the task's `capabilities`
-  (from `provider_capabilities()`): plain send for steer engines, "interrupt" for interrupt
+  (from `provider_capabilities()`): plain send only counts as steering with `AGENT_STEER=1` opted in
+  (claude/glm; steering is off by default), "interrupt" for interrupt
   engines, "delivers after this turn" otherwise; capabilities ship in `/api/tasks` rows,
   `/api/models`, and the dialog payload.
 - **Wave-2 endpoints**:

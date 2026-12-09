@@ -28,6 +28,7 @@ if errorlevel 1 goto :py_failed
 set /p NEOXIDER_PYTHON=<"%NEOXIDER_PYOUT%"
 del /q "%NEOXIDER_PYOUT%" >nul 2>&1
 if not defined NEOXIDER_PYTHON goto :py_failed
+if not exist "%NEOXIDER_PYTHON%" goto :py_failed
 "%NEOXIDER_PYTHON%" "%~dp0..\agent.py" %*
 exit /b %ERRORLEVEL%
 :py_failed

@@ -102,14 +102,17 @@ uses `-p` for its port (`-p 0` = a free port, printed); `openai-server start --d
 `openai-server list` and `openai-server stop PORT|NAME|all` manage background bridges, and
 repeated `-m ENGINE/MODEL` serves several models with parallel conversations from one process. `config get|set|list` manages engine/model/effort defaults in
 `%APPDATA%/neoxider-agents/config.json` or `~/.config/neoxider-agents/config.json`
-(`XDG_CONFIG_HOME` respected, `AGENT_CONFIG` overrides the file). Keys are engine, model and effort.
+(`XDG_CONFIG_HOME` respected, `AGENT_CONFIG` overrides the file). Keys are engine, model, effort,
+`auto_clean_days` and `max_running`.
 
 Directory defaults to cwd; names default to a prompt slug and collision-checked four-character ID.
 Explicit flags override `AGENT_ENGINE` / `AGENT_MODEL` / `AGENT_EFFORT`, then config.
 Choosing a different engine skips configured model/effort. Local detection prefers installed
 Claude, otherwise the first installed provider.
 `run` prints one start line and one result block, so track the invocation in your harness.
-The wrapper creates no project files by default. State lives under `AGENT_CLI_LOGS`
+The wrapper writes only the self-ignoring `.neoxider_agents/` folder in the working directory
+(created for terse runs: `progress/`, `scratch/`, `handoff/`, `waves/`, `ledger/`; its
+`.gitignore` contains `*`). State lives under `AGENT_CLI_LOGS`
 (default `~/.claude/agent-cli-logs`): metadata/session, final `.answer`, redacted compact digest,
 baseline/history, original prompt and durable inbox. Raw `.log` is a 2 MiB tail with a 24-hour
 TTL (`AGENT_LOG_MAX_BYTES`, `AGENT_LOG_TTL_HOURS`); cleanup is lazy on the next CLI/GUI state
@@ -265,12 +268,12 @@ completion is observe-only (it never stops the watched tasks) and includes those
 messages and last activity; `pending` also flags stopped tasks and undelivered inboxes.
 If the wrapper died, `send --flush NAME` or `restart NAME` recovers queued messages.
 
-`send NAME "…"` on a live task steers into the turn where supported (claude/glm:
-`steered (#N)`), else interrupts + resumes the same session (codex/opencode/kimi/devin:
-`[agent.sh] resuming (#N)`), else queues for turn end (junie/gemini:
-`queued (#N) task=NAME delivers when the current turn ends`). A plain send never errors for
-engine reasons; `--interrupt`/`--now` forces interrupt (errors if impossible), `--queue` forces
-queue. `wait` is observe-only by default — never stops watched tasks (`--own` to own). An
+`send NAME "…"` on a live task interrupts + resumes the same session by default (codex/
+opencode/kimi/devin, and claude/glm by default: `[agent.sh] resuming (#N)`), else queues for
+turn end (junie/gemini: `queued (#N) task=NAME delivers when the current turn ends`).
+Steering into the turn is off by default: `AGENT_STEER=1` opts in for claude/glm only
+(`steered (#N)`). A plain send never errors for engine reasons; `--interrupt`/`--now` forces
+interrupt (errors if impossible), `--queue` forces queue. `wait` is observe-only by default — never stops watched tasks (`--own` to own). An
 interrupted tool can leave partial edits.
 `stop NAME...` is idempotent, retaining session/log/inbox/progress; process-tree termination
 cannot guarantee graceful native cancellation. `stop --all-mine` uses `AGENT_PARENT`, falling

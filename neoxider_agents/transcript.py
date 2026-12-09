@@ -32,7 +32,6 @@ HEADER = re.compile(r"^========== \[([A-Za-z0-9_.-]+)\] (\d{4}-\d\d-\d\d \d\d:\d
 MESSAGE = re.compile(r"(?:^|\n\n+)Message #(\d+):\n")
 # Lines a provider stream writes between the prompt and the answer markers.
 STREAM = re.compile(r"^(?:\[[a-z][a-z0-9-]*\] |session id: |AGENT_PROVIDER_ERROR: |!! |\{\")")
-PROGRESS = re.compile(r"\n*\[Progress(?: protocol)?\] [^\n]*\Z")
 REF = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{3,127}$")
 # Wrappers harnesses inject into user turns; their content is never the human's words.
 INJECTED = ("system-reminder", "local-command-caveat", "local-command-stdout", "local-command-stderr",
@@ -119,39 +118,58 @@ def _unescape(lines):
     return [MARK if line == MARK + " " else line for line in lines]
 
 
-WORKSPACE_NOTE = re.compile(r"\n*\[Workspace\] [^\n]*\Z")
-WORKSPACE_SUFFIX = re.compile(
-    r"\n*\[[^\]\n]*(?:\.neoxider_agents|Progress)[^\]\n]*\][^\n]*(?:\n[^\n]*){0,20}\s*\Z")
+_NAME_SENTINEL = "NEOXIDERNAMETOKEN"
+_suffix_patterns_cache = None
+
+
+def _suffix_patterns():
+    """Exact generated-suffix patterns (anchored at end), built from the literal generators.
+
+    Current forms come from calling lifecycle.progress/scratch_note with a sentinel task
+    name, replaced by a name token; old forms are the pre-wave literal wording with the
+    same token. Nothing else is ever stripped (AUDIT_R2 N11: a broad bracket regex once
+    ate human text like "Read the brief [.neoxider_agents/briefs/t1.md] first.").
+    """
+    global _suffix_patterns_cache
+    if _suffix_patterns_cache is not None:
+        return _suffix_patterns_cache
+    from .lifecycle import progress, scratch_note
+    name = _NAME_SENTINEL
+    old_resume = ("\n\n[Progress] Keep PROGRESS.%s.md current as you continue "
+                  "(summary, checklist, log, conclusions)." % name)
+    old_protocol = ("\n\n[Progress protocol] Maintain a Markdown checkpoint file named EXACTLY PROGRESS.%s.md "
+                    "in the working directory — one file PER TASK, never a shared PROGRESS.md. "
+                    "If it already exists, READ IT FIRST and continue where it left off — do not redo finished steps. "
+                    "Sections: 1. Summary (TL;DR) — goal, status, conclusion. 2. Checklist — [x]/[ ]/[~]. "
+                    "3. Log — meaningful steps, outcomes, findings. 4. Conclusions / next steps. "
+                    "Update BEFORE and AFTER each significant step. Keep it concise. Do NOT git commit." % name)
+    templates = [progress(name), progress(name, True), scratch_note(name), old_protocol, old_resume]
+    patterns = []
+    for template in templates:
+        body = template.lstrip("\n")
+        pattern = re.escape(body).replace(re.escape(name), r"[A-Za-z0-9._-]+")
+        patterns.append(re.compile(r"\n*" + pattern + r"\Z"))
+    _suffix_patterns_cache = patterns
+    return patterns
 
 
 def strip_neoxider_suffix(text):
-    """Remove the style and progress paragraphs neoxider appends to a launch prompt.
+    """Remove ONLY the exact suffixes neoxider appends to a launch prompt, anchored at the end.
 
-    Both suffix forms: the old `[Progress protocol] PROGRESS.<task>.md ...` paragraph and
-    the C4 workspace form (bracketed heading naming `.neoxider_agents`, possibly multiline,
-    e.g. a scratch-dir line under `.neoxider_agents/scratch/<task>/`). The trailing-paragraph
-    fallback covers an unbracketed final paragraph that clearly is the injected suffix.
+    Loop until stable because they are appended in a fixed order (progress, style,
+    workspace note) but any subset may be present. Mid-text mentions of PROGRESS files,
+    .neoxider_agents paths or bracketed tokens are the human's words and stay.
     """
     from .lifecycle import TERSE
-    # WHY: the suffixes are appended in a fixed order (progress, style, workspace note), so strip until stable.
+    patterns = _suffix_patterns()
     while True:
         before = text
-        text = WORKSPACE_NOTE.sub("", text)
         if text.endswith(TERSE):
             text = text[:-len(TERSE)]
-        text = PROGRESS.sub("", text)
-        text = WORKSPACE_SUFFIX.sub("", text)
+        for pattern in patterns:
+            text = pattern.sub("", text)
         if text == before:
             break
-    for _ in range(2):
-        head, sep, tail = text.rpartition("\n\n")
-        if not sep or not tail.strip() or len(tail) > 2000 or ".neoxider_agents" not in tail:
-            break
-        if not tail.lstrip().startswith("["):  # only an injected bracketed paragraph, never the human's own text
-            break
-        if not any(marker in tail for marker in ("scratch", "[Progress", "PROGRESS.", "progress/")):
-            break
-        text = head
     return text
 
 
