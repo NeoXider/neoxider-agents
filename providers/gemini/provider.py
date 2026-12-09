@@ -7,6 +7,7 @@ from neoxider_agents.providers import BaseProvider, executable
 class Provider(BaseProvider):
     engine = "gemini"
     supports_interrupt = False
+    supports_steer = False
 
     def resolve(self, model="", effort=""):
         return model, ""

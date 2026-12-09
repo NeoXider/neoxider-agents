@@ -59,6 +59,7 @@ def junie_argv():
 class Provider(BaseProvider):
     engine = "junie"
     supports_interrupt = False
+    supports_steer = False
 
     def resolve(self, model="", effort=""):
         # Junie takes the effort as its own `--effort` flag (valid values depend on the model,

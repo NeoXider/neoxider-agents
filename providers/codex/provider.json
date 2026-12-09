@@ -16,5 +16,6 @@
     "terra": "GPT-5.6 Terra",
     "spark": "GPT-5.3 Codex Spark"
   },
-  "supports_resume": true
+  "supports_resume": true,
+  "supports_steer": false
 }

@@ -12,8 +12,8 @@ COMMANDS = {
     "run": "[-e ENGINE] [-m MODEL] [-f EFFORT] [-C DIR] [-t NAME] [--progress] [-v] [--log] [--owns GLOBS] [--strict-owns] [--notify] (TEXT | -p FILE | -)",
     "ask": "[-e ENGINE] [-m MODEL] [-f EFFORT] [-C DIR] [-t NAME] (TEXT | -p FILE | -); prints only the final answer",
     "fan": "[-e ENGINE] [-m MODEL] [-f EFFORT] [-C DIR] [-t BASE] TEXT...",
-    "reply": "NAME [--now | --queue | --if-running] [-e ENGINE] [-m MODEL] [-f EFFORT] [-C DIR] (TEXT | --prompt-file F) | --flush NAME [--now [--sequence N]]",
-    "send": "NAME [--now | --queue | --if-running] [-e ENGINE] [-m MODEL] [-f EFFORT] [-C DIR] (TEXT | --prompt-file F) | --flush NAME [--now [--sequence N]]",
+    "reply": "NAME [--now | --interrupt | --queue | --if-running] [-e ENGINE] [-m MODEL] [-f EFFORT] [-C DIR] (TEXT | --prompt-file F) | --flush NAME [--now [--sequence N]]",
+    "send": "NAME [--now | --interrupt | --queue | --if-running] [-e ENGINE] [-m MODEL] [-f EFFORT] [-C DIR] (TEXT | --prompt-file F) | --flush NAME [--now [--sequence N]]",
     "stop": "NAME|GLOB... | --all-mine", "restart": "NAME [TEXT | --prompt-file F] [--fresh] [-C DIR]",
     "peek": "NAME [-n N] [-f] [--raw]", "watch": "NAME [-n N] [--raw] (follow activity with status)", "log": "[NAME] [-f] [-n N] [-l]",
     "last": "[NAME]", "result": "[NAME] [--json]",
@@ -38,6 +38,7 @@ COMMANDS = {
     "openai-server": "[start [--detach]] [-e ENGINE] [-m MODEL | -m ENGINE/MODEL ...] [-f EFFORT] [-p PORT|0] [--api-key SECRET] [--check] | list | stop PORT|NAME|all | check -m ... (see openai_server.py --help)",
     "config": "get KEY | set KEY VALUE | list (keys: engine, model, effort)",
     "brief": "--outcome TEXT [--owns GLOBS] [--not-touch GLOBS] [--return TEXT] [--context-file FILE]",
+    "workspace": "tidy DIR [--dry-run]  (move legacy PROGRESS.*.md files from DIR root into DIR/.neoxider_agents/progress/)",
     "completion": "[powershell|bash|zsh] [--install] [--profile FILE]", "help": "[COMMAND]"}
 COMMANDS.update({"receipt": "NAME [UUID] [--list] [--ack --evidence TEXT --source assistant] [--json]",
                  "recovery": "NAME [--json] (capture actual evidence for reviewed resume)",
@@ -102,7 +103,7 @@ def parse(command, argv):
         operands.update(COMMON)
         switches.update(SWITCHES)
     if command in ("reply", "send"):
-        switches.update(("--now", "--queue", "--flush", "--pending-only", "--if-running"))
+        switches.update(("--now", "--interrupt", "--queue", "--flush", "--pending-only", "--if-running"))
         operands["--message-id"] = "message_id"
         operands["--sequence"] = "sequence"
     if command in ("reply", "send", "restart"):
@@ -158,6 +159,8 @@ def parse(command, argv):
     if command == "completion":
         switches.add("--install")
         operands["--profile"] = "profile"
+    if command == "workspace":
+        switches.add("--dry-run")
     if command == "stop":
         switches.add("--all-mine")
     if command == "wait":
@@ -316,6 +319,14 @@ def dispatch(command, opts, args, store):
         report = inspect_recovery(store, store.resolve(args[0]))
         print(json.dumps(report, ensure_ascii=False))
         return 0
+    if command == "workspace":
+        if len(args) != 2 or args[0] != "tidy":
+            raise ValueError("workspace: needs 'tidy DIR [--dry-run]'")
+        from .workspace import tidy
+        dry = bool(opts.get("--dry-run"))
+        for source, target in tidy(args[1], dry_run=dry):
+            print(("would move " if dry else "moved ") + "%s -> %s" % (source, target))
+        return 0
     if command == "revive":
         from .revive import command as revive
         return revive(store, args, opts)
@@ -406,9 +417,11 @@ def dispatch(command, opts, args, store):
                 raise ValueError("--flush needs only NAME")
         elif not text:
             raise ValueError("needs a message text")
+        if opts.get("--interrupt"):
+            opts["--now"] = True  # --now is the alias of --interrupt (C3)
         if (opts.get("--now") and opts.get("--if-running") and not opts.get("--flush")) or (
                 opts.get("--queue") and (opts.get("--now") or opts.get("--if-running"))):
-            raise ValueError("--now, --queue and --if-running are mutually exclusive")
+            raise ValueError("--now/--interrupt, --queue and --if-running are mutually exclusive")
         if "sequence" in opts:
             value = opts["sequence"]
             if not opts.get("--flush") or not opts.get("--now") or not re.fullmatch(r"[1-9][0-9]{0,15}", value):
@@ -560,8 +573,10 @@ def main(argv=None):
                 name = store.resolve(ref)
                 if store.read(name):
                     from activity import redact
-                    store.update(name, last_send_error=redact(" ".join(str(error).split()))[:500],
-                                 last_send_error_id=opts.get("message_id", ""))
+                    fields = dict(last_send_error=redact(" ".join(str(error).split()))[:500])
+                    if opts.get("message_id"):
+                        fields["last_send_error_id"] = opts["message_id"]
+                    store.update(name, **fields)
             except (ValueError, OSError):
                 pass
         if debug:

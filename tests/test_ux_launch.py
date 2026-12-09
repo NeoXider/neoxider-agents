@@ -334,7 +334,7 @@ class FakeLaunchIntegrationTests(IsolatedLaunchTests):
         self.provider_dir.mkdir(parents=True)
         (self.provider_dir / "provider.py").write_text("import os,sys\nfrom neoxider_agents.providers import BaseProvider\nclass Provider(BaseProvider):\n def command(self,model,effort,cwd,session='',chat_only=False):\n  return [sys.executable,os.environ['UX_FAKE_SCRIPT']],{}\n", encoding="utf-8")
         self.script = self.base / "fake.py"
-        self.script.write_text("import json,os,re,sys\nfrom pathlib import Path\nprompt=sys.stdin.buffer.read().decode('utf-8')\nPath(os.environ['UX_CAPTURE']).write_text(json.dumps({'prompt':prompt,'argv':sys.argv[1:]},ensure_ascii=False),encoding='utf-8')\nif '[Progress protocol]' in prompt:\n match=re.search(r'named EXACTLY (PROGRESS\\.[^ ]+\\.md)',prompt)\n Path(match.group(1)).write_text('progress',encoding='utf-8')\nprint('session id: ses_ux_fake')\nprint(os.environ.get('UX_ANSWER','ANSWER'))\nsys.exit(int(os.environ.get('UX_EXIT','0')))\n", encoding="utf-8")
+        self.script.write_text("import json,os,re,sys\nfrom pathlib import Path\nprompt=sys.stdin.buffer.read().decode('utf-8')\nPath(os.environ['UX_CAPTURE']).write_text(json.dumps({'prompt':prompt,'argv':sys.argv[1:]},ensure_ascii=False),encoding='utf-8')\nif '[Progress protocol]' in prompt:\n match=re.search(r'named EXACTLY (\\S+\\.md)',prompt)\n p=Path(match.group(1)); p.parent.mkdir(parents=True,exist_ok=True); p.write_text('progress',encoding='utf-8')\nprint('session id: ses_ux_fake')\nprint(os.environ.get('UX_ANSWER','ANSWER'))\nsys.exit(int(os.environ.get('UX_EXIT','0')))\n", encoding="utf-8")
         self.env = dict(os.environ, AGENT_PROVIDER_DIR=self.provider_dir.parent.as_posix(), UX_FAKE_SCRIPT=self.script.as_posix(), UX_CAPTURE=(self.base / "capture.json").as_posix(), AGENT_TIMEOUT_SEC="15", AGENT_SILENCE_SEC="0", AGENT_RETRIES="0", PYTHONUTF8="1", PYTHONIOENCODING="utf-8")
 
     def invoke(self, *args, stdin=None, env=None):
@@ -352,7 +352,8 @@ class FakeLaunchIntegrationTests(IsolatedLaunchTests):
         self.assertEqual(set(self.work.iterdir()), before)
         result = self.invoke("run", "-e", "fixture", "-t", "with-progress", "--progress", "--no-terse", "question")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(set(p.name for p in self.work.iterdir()), {"PROGRESS.with-progress.md"})
+        self.assertEqual(set(p.name for p in self.work.iterdir()), {".neoxider_agents"})
+        self.assertTrue((self.work / ".neoxider_agents/progress/with-progress.md").is_file())
 
     def test_fake_provider_long_cyrillic_prompt_uses_only_stdin(self):
         text = 'Привет "мир"\n' + "я" * 40000

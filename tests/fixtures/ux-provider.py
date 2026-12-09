@@ -19,8 +19,10 @@ delay = float(os.environ.get("UX_DELAY", "0")) if turn == 1 else 0
 if delay:
     print("[agent-activity] tool read", flush=True)
     time.sleep(delay)
-match = re.search(r"Maintain a Markdown checkpoint file named EXACTLY (PROGRESS\.[A-Za-z0-9._-]+\.md)", prompt)
+match = re.search(r"Maintain a Markdown checkpoint file named EXACTLY (\S+\.md)", prompt)
 if match:
-    Path(match.group(1)).write_text("# Progress\nFake provider checkpoint\n", encoding="utf-8")
+    target = Path(match.group(1))
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text("# Progress\nFake provider checkpoint\n", encoding="utf-8")
 print(os.environ.get("UX_ANSWER", "FINAL ANSWER"), flush=True)
 sys.exit(int(os.environ.get("UX_EXIT", "0")))
