@@ -121,8 +121,9 @@ python D:/Git/neoxider-agents/agent.py fan -e <engine> -m <model> -f <effort> -C
 - Ramp: ≤2 members in the first 15 minutes; if none ends `limited`, launch the
   rest. Any `limited` → launch nothing for 10 minutes, record, continue.
 
-Watching members — **never `NXA wait`** (it can stop members when the lead's
-tool call times out). Loop instead:
+Watching members — **do not rely on `NXA wait`**. `wait` is observe-only by
+default now (it never stops watched tasks; `--own` is the opt-in that stops the
+tree when the wait is interrupted) — still safer to poll: loop instead:
 
 ```
 python D:/Git/neoxider-agents/agent.py status '<wave>-<team>-*'

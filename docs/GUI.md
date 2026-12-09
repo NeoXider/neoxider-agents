@@ -47,7 +47,7 @@ The default raw log is a 2 MiB tail with a 24-hour TTL; start a task with `--log
 transcript. TTL deletion is lazy on the next CLI/GUI state read, without a background sweep.
 Default `fan` discards launcher stdout; only `--log` creates `.launcher.log`.
 All these artifacts stay under `AGENT_CLI_LOGS`. The progress checkbox is unchecked
-by default and forwards `--progress`, requesting `PROGRESS.<task>.md` only when selected.
+by default and forwards `--progress`, requesting `.neoxider_agents/progress/<task>.md` only when selected.
 
 - **Worker lifetime**: tasks launched through the GUI run independently of the panel by default.
   Closing or restarting the GUI leaves the same running workers and sessions available on reconnect.
@@ -61,7 +61,9 @@ by default and forwards `--progress`, requesting `PROGRESS.<task>.md` only when 
   bridge: `POST /api/run` launches a real subagent in full-auto mode in any directory the caller
   names, so binding the network without authentication is remote code execution — `parse_argv`
   raises `SystemExit` with an explanation rather than starting. Auth itself is `gui_authorized()`:
-  no token configured → tokenless loopback mode with JSON/same-origin POST guards; token configured
+  no token configured → tokenless loopback mode with JSON/same-origin POST guards plus a Host
+  allow-list on **every** request (GETs included: the `Host` header must name localhost/a loopback
+  IP, else 403 — DNS-rebinding defence); token configured
   → every client, including loopback and reverse-proxy traffic, must pass a constant-time compare
   against `?token=` / `X-Agent-Token` / the `agent_gui_token` cookie. A successful query-token
   bootstrap sets an HttpOnly, `SameSite=Strict` cookie and immediately redirects to a query-free
@@ -121,7 +123,27 @@ by default and forwards `--progress`, requesting `PROGRESS.<task>.md` only when 
   failures. The GUI limits messages to 20 000 UTF-8 bytes; use CLI `--prompt-file` for longer
   text. Stop accepts `{task}` and returns `{ok: true}` only after a successful CLI stop.
   Both reject malformed requests with 400 and missing tasks with 404; stop errors return 409
-  and launch/timeout errors 500.
+  and launch/timeout errors 500. The send button label follows the task's `capabilities`
+  (from `provider_capabilities()`): plain send for steer engines, "interrupt" for interrupt
+  engines, "delivers after this turn" otherwise; capabilities ship in `/api/tasks` rows,
+  `/api/models`, and the dialog payload.
+- **Wave-2 endpoints**:
+
+  | Endpoint | Purpose |
+  |---|---|
+  | `GET /api/dialog?task=N[&after=SEQ][&before=SEQ][&limit=N]` | incremental records from `NAME.dialog.jsonl` (C1); `after` omitted → newest `limit` (default 200), `before=SEQ` pages older. `full=1`/`since`/`offset` keep the legacy step payload |
+  | `POST /api/task/handoff` | Transfer… dialog: build + run `handoff --json` (live source needs `stop_source`, else 409) |
+  | `GET /api/storage` | `clean --space --json` report as-is (sizes by kind) |
+  | `POST /api/storage/free` | `clean --space` with kind/dry-run filters; preview first (dry-run), then confirm |
+  | `POST /api/storage/autoclean` | persist `auto_clean_days` (0 = off) via core config |
+
+  Chat rendering is incremental over the dialog journal: records merge by `seq` into keyed
+  blocks (no full re-render, no flicker on heartbeat updates), tool/thinking/activity blocks
+  start collapsed, and the composer shows an optimistic pending bubble that settles to the
+  queued/delivered receipt state. `/api/tasks`: live tasks are always included on the first
+  page (merged page sorted by `updated` desc), settled rows paged by `offset`/`older_than`
+  cursor with `ETag`/`If-None-Match` → real HTTP 304, so the Fleet strip never waits behind
+  thousands of settled rows.
 - **Dialog chat view** (`GET /api/dialog?task=<name>[&full=1|&limit=N]`, parsed by `parse_dialog()` /
   `parse_output_blocks()` in `gui.py`, rendered by `static/chat.js`): the chat tab shows the available
   conversation tail, Claude-Code-style — `run`/`reply` steps in order with a separator

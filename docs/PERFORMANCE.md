@@ -161,6 +161,18 @@ The legacy root must be a separate `git archive main` snapshot. The baseline was
 
 Defaults are 200 completed task fixtures plus 30 real task owners/providers. Completed entries use the compatible `.meta`/`.log` layout. Each running fake provider blocks in its own directory, producing a session and partial output. The benchmark measures CLI process startup separately from warm in-process command dispatch. It records medians over five core command samples and preserves output, timings, source fingerprint and process inventory in JSON.
 
+## Wave nxa1 scale work (2026-12-09)
+
+| Mechanism | Behaviour |
+|---|---|
+| Active-task registry (`store.active/`) | Launch preflight / ownership checks read only live tasks (`active_tasks()`); full `store.scan()` remains for listings. Measured on a 2,000-settled synthetic store: `guard_ownership` 4.81 ms (best) vs full-scan proxy 3744.9 ms |
+| Baselines | Git repos: `HEAD` + temp-index `git write-tree`, zero blob copies, no `.baseline.files/`. Non-git: shared content-addressed blob store (`blobstore/<2>/<sha>`, no fsync, stat-reuse deltas), mtime GC via `clean` |
+| Hot write path | Heartbeat fields go to lock-free `NAME.live.json` (≥1 s cadence); `.meta` is rewritten only on state transitions — heartbeat meta writes measured 2/s → 0. Activity rows coalesce (kept-open fd), one JSON parse per provider line |
+| Dialog journal | Append-only `NAME.dialog.jsonl` (contract C1) survives the 2 MiB raw-log tail trimming; GUI chat and handoff read it |
+| `wait` | Native Toolhelp32 process snapshot (`windows.processes()`, 45 s cache in views), cmdline on demand; observe-only by default (`--own` to own) |
+| Admission | `AGENT_MAX_RUNNING` env or config `max_running` caps concurrent runners; excess tasks sit at `state=queued` |
+| Disk | `clean --space` reports settled bulk by kind; `--free` deletes (never live tasks/undelivered inboxes). Auto-clean off by default (`AGENT_AUTO_CLEAN_DAYS`/`auto_clean_days`, hourly-throttled) |
+
 ## Measurements
 
 Windows, Python 3.14.5, 2026-10-07. These are observations on the development machine, not portable latency guarantees. Bash cold timings use 200 completed tasks; the final core snapshot adds 30 running tasks. Cold includes process startup; warm is direct dispatch with imports loaded. Core medians use five samples, except mutating `stop`, which uses one per path.

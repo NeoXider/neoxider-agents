@@ -2,7 +2,7 @@
 
 ## Ledger mode (single hard task, GVS5H-style)
 
-1. **Init.** `mkdir -p .ledger/<task>` and seed it (stubs in `ledger/` at the skill root —
+1. **Init.** `mkdir -p .neoxider_agents/ledger/<task>` and seed it (stubs in `ledger/` at the skill root —
    copy them, don't hand-write the schema):
    - `task.md` — problem statement, READ ONLY afterwards, never rewritten.
    - `plan.md` — your overarching plan (approach, edge cases, verification idea).
