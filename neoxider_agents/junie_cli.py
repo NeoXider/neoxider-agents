@@ -121,9 +121,10 @@ def max_effort(base, model, env=None, timeout=60):
     return ""
 
 
-# Lean JVM for one-shot Junie turns: serial GC, C1 only, bounded heap/metaspace/code cache/stacks.
-LEAN_JVM_OPTIONS = ("-XX:+UseSerialGC -XX:TieredStopAtLevel=1 -XX:ReservedCodeCacheSize=64m -Xss512k "
-                    "-XX:MaxMetaspaceSize=256m -Xmx512m")
+# Lean JVM for one-shot Junie turns: serial GC with a bounded heap and metaspace.
+# WHY not C1-only (-XX:TieredStopAtLevel=1) or a small code cache/stack: measured 15 MB less but the shell step
+# of a turn took ~45 s instead of ~16 s.
+LEAN_JVM_OPTIONS = "-XX:+UseSerialGC -Xmx512m -XX:MaxMetaspaceSize=256m"
 
 
 def junie_env(base=None):

@@ -665,6 +665,22 @@ only the last refusal recorded in `limits.json`. A bare `limits` lists codex, cl
 
 ---
 
+## Memory per agent: shared servers and lean workers
+
+By default every task owns a whole provider process tree (an `opencode run` client, a `codex exec`, a Kimi or Devin
+ACP adapter plus server, a Claude Code process, a Junie JVM). The switches below cut that per-task cost; all are
+opt-in, the default path is unchanged, and measured numbers are in [docs/PERFORMANCE.md](docs/PERFORMANCE.md).
+
+| Switch | Engine | What changes |
+|---|---|---|
+| `AGENT_OPENCODE_TRANSPORT=server` | OpenCode | The task owner talks to the OpenCode background service over HTTP (session, environment, events, prompt, permission replies, interrupt) instead of spawning an `opencode run` client per task. Same agent loop, tools, permissions, skills and MCP servers (they already ran in that service). An unreachable service falls back to the client for that turn. Chat-only and `AGENT_OPENCODE_STANDALONE=1` turns keep the client. `AGENT_OPENCODE_SERVER_URL` / `AGENT_OPENCODE_SERVER_PASSWORD` point at another `opencode serve`; `AGENT_OPENCODE_SERVER_CONNECT_SEC` (15) bounds the health check. |
+| `AGENT_CODEX_TRANSPORT=server` | Codex | Turns run as threads of one shared `codex app-server` (loopback WebSocket, capability token) that the first owner starts and records in `~/.claude/neoxider-codex-app-server/*.json`; `python -m neoxider_agents.codex_server status\|start\|stop` manages it. Each thread disables the MCP servers, plugins and notify hook of `config.toml` like `--ignore-user-config` (`AGENT_CODEX_USER_CONFIG=1` keeps them) and gets `AGENT_CODEX_MCP` servers and the task variables. `AGENT_CODEX_SERVER_URL` / `AGENT_CODEX_SERVER_TOKEN` use an existing server, `AGENT_CODEX_SERVER_AUTOSTART=0` disables the start. |
+| `AGENT_KIMI_TRANSPORT`, `AGENT_DEVIN_TRANSPORT` = `server` or `inprocess` | Kimi, Devin | `server` shares one `<engine> acp` per (engine, model, flags) through a local host (`neoxider_agents/acp_host.py`, discovery in `<logs>/acp-hosts`, idle exit `AGENT_ACP_HOST_IDLE_SEC`=300, finished sessions closed unless `AGENT_ACP_HOST_KEEP_SESSIONS=1`). `inprocess` keeps one ACP server per task but drops the per-task Python adapter. Tools of a shared server do not see the per-task `AGENT_TASK` / `AGENT_PARENT`; stop sends `session/cancel` instead of killing a tree. |
+| `AGENT_CLAUDE_LEAN=1` or `max` | Claude Code | No MCP servers (`--strict-mcp-config` with an empty `--mcp-config`, or `AGENT_CLAUDE_MCP_CONFIG`), project/local settings only (no user-level plugins, hooks or env; `AGENT_CLAUDE_SETTING_SOURCES`), no hooks (`AGENT_CLAUDE_KEEP_HOOKS=1`), `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`; `max` also disables skills and slash commands. `--bare` is not used because it refuses subscription logins. |
+| `AGENT_JUNIE_LEAN=1` | Junie | Caps the JVM (`-XX:+UseSerialGC -Xmx512m -XX:MaxMetaspaceSize=256m`; `AGENT_JUNIE_JVM_OPTS` replaces the preset), starts no MCP servers from the default locations (`AGENT_JUNIE_KEEP_MCP=1` keeps them) and reuses `junie list-models` for a day (`AGENT_JUNIE_MODELS_TTL_SEC`) instead of a second JVM before every turn. |
+
+---
+
 ## OpenAI-compatible bridge (`openai-server`)
 
 ```bash

@@ -6,6 +6,41 @@ All notable changes to this project are documented here. Format follows
 
 ## [Unreleased]
 
+### Memory per agent: shared provider servers and lean workers (opt-in, measured)
+
+Owner (2026-12-09): "each OpenCode agent takes 200-600 MB; hundreds of agents on one PC are in question." Measured on
+5 identical agents with a tiny tool-using task; numbers and method in `docs/PERFORMANCE.md`. Every switch is off by
+default; the per-task path is unchanged.
+
+- **OpenCode, `AGENT_OPENCODE_TRANSPORT=server`.** The task owner talks to the OpenCode background service over its
+  HTTP API (session + environment, `/api/event` SSE, prompt with delivery `steer`, permission replies, form cancel,
+  interrupt, stored-message reconcile) instead of spawning an `opencode run` client per task; server events are
+  re-emitted as `opencode run --format json` lines, so the output filter, dialog journal, usage and watchdogs are
+  unchanged. Per agent 233-244 MB peak -> 22-23 MB (the Python owner only), same tokens and turn times. An unreachable
+  service falls back to the client for that turn (`[server-transport]` line in the log); chat-only and
+  `AGENT_OPENCODE_STANDALONE=1` keep the client; `stop` interrupts the session on the service. New
+  `neoxider_agents/opencode_server.py`, shared facade `neoxider_agents/inprocess.py`, runtime hook
+  `provider.server_launch`. Tests: `tests/test_opencode_server.py` (fake OpenCode server).
+- **Codex, `AGENT_CODEX_TRANSPORT=server`.** Turns run as threads of one shared `codex app-server` (loopback
+  WebSocket, capability token, started once and recorded in a state file; `python -m neoxider_agents.codex_server
+  status|start|stop`) instead of a `codex exec` per task. Per-thread config replaces `--ignore-user-config`. Idle server
+  63 MB, about 3.5 MB per loaded thread. Live turns are not measured yet (Codex limits reset 2026-12-10 15:08). Tests:
+  `tests/test_codex_server.py`.
+- **Kimi and Devin, `AGENT_<ENGINE>_TRANSPORT=server|inprocess`.** `server` shares one `<engine> acp` per (engine,
+  model, flags) through a local host (`neoxider_agents/acp_host.py`); `inprocess` drops the per-task Python adapter.
+  Devin, 5 agents: per agent 159-207 MB -> 19-26 MB plus one host of about 200 MB (total 797 -> 279 MB). Tools of a
+  shared server do not see per-task `AGENT_TASK`/`AGENT_PARENT`; stop cancels the session. Kimi needs `kimi login` on
+  this machine before it can be measured. Tests: `tests/test_acp_shared.py`.
+- **Claude Code, `AGENT_CLAUDE_LEAN=1|max`.** Workers start no MCP servers, read only project/local settings, run no
+  hooks and send no nonessential traffic; `max` also disables skills and slash commands. Idle worker 490-500 MB ->
+  361-403 MB (`1`) / 326-340 MB (`max`), measured as idle workers because the Claude CLI here is logged out.
+- **Junie, `AGENT_JUNIE_LEAN=1`.** Capped JVM (`-XX:+UseSerialGC -Xmx512m -XX:MaxMetaspaceSize=256m`), no MCP servers
+  from the default locations, `junie list-models` reused for a day instead of a second JVM before every turn. Per agent
+  644-829 MB -> 505-526 MB peak (5 agents 3445 -> 2458 MB), turns not slower in a same-window pair. Tests:
+  `tests/test_lean_workers.py` (Claude and Junie).
+- **OpenCode stop now really stops.** Measured: with the per-task client, `stop` killed the client but the session
+  kept running on the shared service (still `running` 20 s later); the server transport interrupts it (idle within 2 s).
+
 ## [0.5.0] - 2026-12-09
 
 ### Wave nxa1 (2026-12-09): stable at hundreds of agents, clean workdirs, handoff between harnesses

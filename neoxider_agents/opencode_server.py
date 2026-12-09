@@ -213,10 +213,12 @@ class EventStream:
                 sock.shutdown(socket.SHUT_RDWR)
             except OSError:
                 pass
-        try:
-            self.connection.close()
-        except OSError:
-            pass
+        for item in (getattr(self, "response", None), self.connection):
+            try:
+                if item is not None:
+                    item.close()
+            except (OSError, ValueError, http.client.HTTPException):
+                pass
 
 
 def _prt(event_id):
