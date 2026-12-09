@@ -127,18 +127,24 @@ class WorkspaceTests(unittest.TestCase):
                 patch.object(module, "executable", return_value=["opencode"]), \
                 patch.object(module, "run_supports_flag", return_value=False):
             args, out_env = provider.command("anthropic/claude-sonnet-4-5", "", str(self.work), "", True)
+        # The pinned OpenCode reads agents only from <cwd>/opencode.json, so the command asks the
+        # turn runner to stage a copy for the turn (runtime.stage_files/unstage_files) instead of
+        # writing it here; nothing outlives the turn.
+        from neoxider_agents.runtime import STAGE_KEY
         self.assertFalse((self.work / "opencode.json").exists())
         self.assertIn("neoxider-chat-only", args)
-        config = json.loads(out_env["OPENCODE_CONFIG_CONTENT"])
+        stage = json.loads(out_env[STAGE_KEY])
+        self.assertEqual(list(stage), [str(self.work / "opencode.json")])
+        config = json.loads(Path(next(iter(stage.values()))).read_text(encoding="utf-8"))
         self.assertEqual(config["agent"]["neoxider-chat-only"]["tools"], {"*": False})
-        self.assertEqual(config["small_model"], "anthropic/claude-sonnet-4-5")
+        self.assertEqual(json.loads(out_env["OPENCODE_CONFIG_CONTENT"])["small_model"], "anthropic/claude-sonnet-4-5")
         with patch.dict(os.environ, env, clear=True), \
                 patch.object(module, "executable", return_value=["opencode"]), \
                 patch.object(module, "run_supports_flag", return_value=False):
             args, out_env = provider.command("opencode/deepseek-v4.1-flash-free", "", str(self.work), "", True)
         self.assertFalse((self.work / "opencode.json").exists())
         self.assertIn("neoxider-freetier", args)
-        config = json.loads(out_env["OPENCODE_CONFIG_CONTENT"])
+        config = json.loads(Path(next(iter(json.loads(out_env[STAGE_KEY]).values()))).read_text(encoding="utf-8"))
         self.assertIn("neoxider-freetier", config["agent"])
 
 

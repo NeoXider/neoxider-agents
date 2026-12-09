@@ -119,6 +119,7 @@ def _unescape(lines):
     return [MARK if line == MARK + " " else line for line in lines]
 
 
+WORKSPACE_NOTE = re.compile(r"\n*\[Workspace\] [^\n]*\Z")
 WORKSPACE_SUFFIX = re.compile(
     r"\n*\[[^\]\n]*(?:\.neoxider_agents|Progress)[^\]\n]*\][^\n]*(?:\n[^\n]*){0,20}\s*\Z")
 
@@ -132,13 +133,21 @@ def strip_neoxider_suffix(text):
     fallback covers an unbracketed final paragraph that clearly is the injected suffix.
     """
     from .lifecycle import TERSE
-    if text.endswith(TERSE):
-        text = text[:-len(TERSE)]
-    text = PROGRESS.sub("", text)
-    text = WORKSPACE_SUFFIX.sub("", text)
+    # WHY: the suffixes are appended in a fixed order (progress, style, workspace note), so strip until stable.
+    while True:
+        before = text
+        text = WORKSPACE_NOTE.sub("", text)
+        if text.endswith(TERSE):
+            text = text[:-len(TERSE)]
+        text = PROGRESS.sub("", text)
+        text = WORKSPACE_SUFFIX.sub("", text)
+        if text == before:
+            break
     for _ in range(2):
         head, sep, tail = text.rpartition("\n\n")
         if not sep or not tail.strip() or len(tail) > 2000 or ".neoxider_agents" not in tail:
+            break
+        if not tail.lstrip().startswith("["):  # only an injected bracketed paragraph, never the human's own text
             break
         if not any(marker in tail for marker in ("scratch", "[Progress", "PROGRESS.", "progress/")):
             break

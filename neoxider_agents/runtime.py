@@ -147,6 +147,38 @@ def _errorish(line, event):
     return any(marker in lowered for marker in _ERRORISH)
 
 
+STAGE_KEY = "NEOXIDER_STAGE_FILES"
+
+
+def stage_files(spec):
+    """Copy provider-requested files into place for one turn; return only the paths this call created."""
+    created = []
+    try:
+        mapping = json.loads(spec) if spec else {}
+    except ValueError:
+        return created
+    if not isinstance(mapping, dict):
+        return created
+    for destination, source in mapping.items():
+        try:
+            with open(source, "rb") as handle:
+                data = handle.read()
+            with open(destination, "xb") as out:  # never overwrite a file the user already has
+                out.write(data)
+            created.append(destination)
+        except OSError:
+            continue
+    return created
+
+
+def unstage_files(paths):
+    for path in paths or ():
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+
 def _spawn_pipe(argv, cwd=None, env=None, terminal=False):
     """Like process.spawn but stdin=PIPE held open for steering (runtime-only).
 
@@ -495,7 +527,10 @@ class Turn:
         env = dict(private_env if profile_root else os.environ, PYTHONIOENCODING="utf-8", PYTHONUTF8="1",
                    PWD=self.directory, AGENT_ACTIVITY_FILE=str(self.store.path(self.name, ".activity.jsonl")), AGENT_TASK=self.name)
         env.update(child_lineage(self.name))
+        overrides = dict(overrides or {})
+        stage_spec = overrides.pop(STAGE_KEY, "")
         env.update(overrides)
+        staged = []
         signals = {}
         for key in ("SIGTERM", "SIGHUP", "SIGINT", "SIGBREAK"):
             sig = getattr(signal, key, None)
@@ -509,6 +544,7 @@ class Turn:
         code = 0
         control = ControlSignal(self.name)
         try:
+            staged = stage_files(stage_spec)
             try:
                 self._ensure_dialog().begin_turn(self.prompt, source=self.dialog_source,
                                                    sequence=self.dialog_sequence)
@@ -625,6 +661,7 @@ class Turn:
                 code = self.tree.process.returncode or 0
             return code, output_filter, self.action, self.reason, self.by
         finally:
+            unstage_files(staged)
             try:
                 self.finish_steer()
             except Exception:

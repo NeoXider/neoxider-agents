@@ -3,7 +3,10 @@ import json
 import os
 from pathlib import Path
 
-KEYS = ("engine", "model", "effort")
+KEYS = ("engine", "model", "effort", "auto_clean_days", "max_running")
+# Non-negative whole numbers; 0 or empty means off (auto-clean) or unlimited (max running).
+NUMERIC_KEYS = ("auto_clean_days", "max_running")
+KEY_HINT = "engine, model, effort, auto_clean_days or max_running"
 
 
 class NoInstalledEngine(ValueError):
@@ -27,7 +30,7 @@ def read():
     except (OSError, ValueError) as error:
         raise ValueError("cannot read config %s; fix its JSON or set AGENT_CONFIG to another file" % path) from error
     if not isinstance(data, dict) or any(key not in KEYS or not isinstance(value, str) or "\n" in value or "\r" in value for key, value in data.items()):
-        raise ValueError("invalid config %s; use string keys engine, model and effort" % path)
+        raise ValueError("invalid config %s; use string keys %s" % (path, KEY_HINT))
     return data
 
 
@@ -75,7 +78,7 @@ def command(args):
         raise ValueError("config %s: use neoxider config %s KEY%s" % (action, action, " VALUE" if action == "set" else ""))
     key = args[1]
     if key not in KEYS:
-        raise ValueError("unknown config key '%s'; use engine, model or effort" % key)
+        raise ValueError("unknown config key '%s'; use %s" % (key, KEY_HINT))
     data = read()
     if action == "get":
         print(data.get(key, ""))
@@ -83,6 +86,8 @@ def command(args):
     value = args[2]
     if "\n" in value or "\r" in value:
         raise ValueError("config values must be one line; remove the newline")
+    if key in NUMERIC_KEYS and value and not (value.isdigit() and len(value) <= 6):
+        raise ValueError("config %s must be a whole number of 0 or more (0 = off)" % key)
     if key == "engine":
         import re
         provider_root = Path(os.environ.get("AGENT_PROVIDER_DIR") or Path(__file__).resolve().parents[1] / "providers")

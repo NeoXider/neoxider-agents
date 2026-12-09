@@ -350,8 +350,12 @@ class StripSuffixTests(unittest.TestCase):
         multiline = ("\n\n[neoxider workspace] Files for this task live under .neoxider_agents/\n"
                      "Scratch goes in .neoxider_agents/scratch/demo/; do not create logs in the project root.")
         self.assertEqual(strip_neoxider_suffix(base + multiline), base)
-        plain = "\n\nPut scratch notes under .neoxider_agents/scratch/demo/ for this task."
-        self.assertEqual(strip_neoxider_suffix(base + plain), base)
+        from neoxider_agents.lifecycle import TERSE, scratch_note
+        self.assertEqual(strip_neoxider_suffix(base + scratch_note("demo")), base)
+        self.assertEqual(strip_neoxider_suffix(base + TERSE + scratch_note("demo")), base)
+        # An unbracketed paragraph is the human's own text even when it names the folder.
+        plain = base + "\n\nPut scratch notes under .neoxider_agents/scratch/demo/ for this task."
+        self.assertEqual(strip_neoxider_suffix(plain), plain)
         # A user sentence merely mentioning the folder mid-text is not a suffix.
         keeping = base + "\n\nMention .neoxider_agents only in passing here."
         self.assertEqual(strip_neoxider_suffix(keeping), keeping)

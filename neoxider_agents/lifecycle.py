@@ -50,7 +50,7 @@ def progress(name, resume=False, directory=None):
 
 
 def scratch_note(name):
-    return ("\n[Workspace] Put scratch notes, logs, captured test output and temp files under "
+    return ("\n\n[Workspace] Put scratch notes, logs, captured test output and temp files under "
             ".neoxider_agents/scratch/%s/; never create report/log/tmp files in the project root "
             "unless the task asks for a deliverable there." % name)
 
@@ -783,6 +783,7 @@ def _execute(store, name, opts, provider, model, effort, session, prompt, resume
         if progress_on:
             augmented += progress(name, resume, opts["dir"])
         if not resume and not (opts.get("--no-terse") or opts.get("--verbose")):
+            # WHY: --no-terse/--verbose promise the prompt verbatim, so the workspace note rides with the style suffix.
             augmented += TERSE + scratch_note(name)
         header(store, name, "reply" if resume else "run", augmented, "task=%s engine=%s session=%s" % (name, provider.engine, session))
         turn = Turn(store, name, provider, model, effort, opts["dir"], session, augmented,

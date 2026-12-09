@@ -37,7 +37,7 @@ COMMANDS = {
     "test-api": "--base-url URL --goal TEXT [--out F] [-e ENGINE] [-m MODEL] [-f EFFORT] [-C DIR] [-t NAME]",
     "gui": "[PORT] [--lan] [--localhost] [--token SECRET]",
     "openai-server": "[start [--detach]] [-e ENGINE] [-m MODEL | -m ENGINE/MODEL ...] [-f EFFORT] [-p PORT|0] [--api-key SECRET] [--check] | list | stop PORT|NAME|all | check -m ... (see openai_server.py --help)",
-    "config": "get KEY | set KEY VALUE | list (keys: engine, model, effort)",
+    "config": "get KEY | set KEY VALUE | list (keys: engine, model, effort, auto_clean_days, max_running)",
     "brief": "--outcome TEXT [--owns GLOBS] [--not-touch GLOBS] [--return TEXT] [--context-file FILE]",
     "workspace": "tidy DIR [--dry-run]  (move legacy PROGRESS.*.md files from DIR root into DIR/.neoxider_agents/progress/)",
     "completion": "[powershell|bash|zsh] [--install] [--profile FILE]", "help": "[COMMAND]"}

@@ -528,6 +528,11 @@ def command(store, opts, args):
                                    instruction, budget)
     out_dir = handoff_dir(directory)
     try:
+        try:
+            from .workspace import ensure
+            ensure(directory)  # the folder gets its "*" .gitignore before the handoff file lands in it
+        except ImportError:
+            pass
         out_dir.mkdir(parents=True, exist_ok=True)
     except OSError as error:
         raise ValueError("handoff: cannot create %s: %s" % (out_dir, error))

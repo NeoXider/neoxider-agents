@@ -348,8 +348,9 @@ class SendSemanticsTests(unittest.TestCase):
         from neoxider_agents.providers import get_provider, provider_info
         info = provider_info(ROOT / "providers")
         self.assertEqual(set(info), {"claude", "codex", "devin", "gemini", "glm", "junie", "kimi", "opencode"})
+        steering = {"claude", "glm"}  # stream-json input keeps the turn alive (PERF wave 2)
         for engine, descriptor in info.items():
-            self.assertIs(descriptor.get("supports_steer"), False, engine)
+            self.assertIs(descriptor.get("supports_steer"), engine in steering, engine)
         for engine in ("junie", "gemini", "opencode"):
             self.assertIs(getattr(get_provider(engine), "supports_steer", None), False, engine)
 

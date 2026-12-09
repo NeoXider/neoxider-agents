@@ -6,6 +6,9 @@ from pathlib import Path
 from neoxider_agents.providers import BaseProvider, CONFLICT, FAILURE, ROOT, TRANSIENT, executable, model_variant_args, run_log_level, run_supports_flag
 
 
+STAGE_KEY = "NEOXIDER_STAGE_FILES"  # read by runtime.Turn: {destination: bundled source}
+
+
 class Provider(BaseProvider):
     engine = "opencode"
     supports_steer = False
@@ -73,33 +76,19 @@ class Provider(BaseProvider):
             if not path.is_file():
                 raise ValueError("bundled OpenCode chat-only config is unavailable")
             env["OPENCODE_CONFIG"] = str(path)
-            # The chat-only profile travels inside OPENCODE_CONFIG_CONTENT (merged below);
-            # a <cwd>/opencode.json copy would outlive the turn in the user's project.
-            try:
-                config = json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                config = {}
-            if not isinstance(config, dict):
-                config = {}
-            caller = os.environ.get("OPENCODE_CONFIG_CONTENT")
-            if caller:
-                try:
-                    parsed = json.loads(caller)
-                except ValueError:
-                    parsed = None
-                if isinstance(parsed, dict):
-                    config = dict(parsed, **config)
-            if (os.environ.get("AGENT_OPENCODE_KEEP_SMALL_MODEL") != "1" and not caller
-                    and "small_model" not in config and model
-                    and re.fullmatch(r"[A-Za-z0-9._:/-]+", model)):
-                config["small_model"] = model
-            env["OPENCODE_CONFIG_CONTENT"] = json.dumps(config)
+            # WHY: the pinned CLI (v2.4.0, re-checked live 2026-12-09) ignores OPENCODE_CONFIG,
+            # OPENCODE_CONFIG_PATH and agent definitions in OPENCODE_CONFIG_CONTENT ("Agent not found")
+            # and discovers agents only from <cwd>/opencode.json. The copy is staged by the turn
+            # runner just before spawn, only when absent, and removed when the turn ends, so
+            # building a command (preflight) writes nothing and no file outlives the turn.
+            if cwd:
+                env[STAGE_KEY] = json.dumps({str(Path(cwd) / "opencode.json"): str(path)})
             args += ["--agent", agent]
             for image in os.environ.get("AGENT_OPENCODE_IMAGE_PATHS", "").splitlines():
                 if image and os.path.isfile(image):
                     args += ["-f", image]
         if (os.environ.get("AGENT_OPENCODE_KEEP_SMALL_MODEL") != "1" and not os.environ.get("OPENCODE_CONFIG_CONTENT")
-                and "OPENCODE_CONFIG_CONTENT" not in env and re.fullmatch(r"[A-Za-z0-9._:/-]+", model)):
+                and re.fullmatch(r"[A-Za-z0-9._:/-]+", model)):
             env["OPENCODE_CONFIG_CONTENT"] = '{"small_model":"%s"}' % model
         return args, env
 

@@ -342,14 +342,37 @@ class Commands(unittest.TestCase):
         self.assertNotIn("OPENCODE_CONFIG_CONTENT", env)
 
     def test_opencode_chat_only_places_config_where_pinned_cli_looks(self):
+        # The pinned CLI finds agents only in <cwd>/opencode.json: the command asks the turn runner
+        # to stage that copy for the turn; building the command itself writes nothing.
         import tempfile as _tempfile
+        from neoxider_agents.runtime import STAGE_KEY, stage_files, unstage_files
         with _tempfile.TemporaryDirectory() as scratch:
             with patch("neoxider_agents.providers.executable", return_value=["opencode"]), \
                     patch("neoxider_agents.providers.run_supports_flag", return_value=True):
-                get_provider("opencode").command("model", "", scratch, "", True)
-            data = json.loads((Path(scratch) / "opencode.json").read_text(encoding="utf-8"))
+                _args, env = get_provider("opencode").command("model", "", scratch, "", True)
+            target = Path(scratch) / "opencode.json"
+            self.assertFalse(target.exists(), "building a command must not write into the workdir")
+            staged = stage_files(env[STAGE_KEY])
+            self.assertEqual([str(target)], staged)
+            data = json.loads(target.read_text(encoding="utf-8"))
             self.assertIn("neoxider-chat-only", data["agent"])
             self.assertEqual(data["agent"]["neoxider-chat-only"]["tools"], {"*": False})
+            unstage_files(staged)
+            self.assertFalse(target.exists(), "the staged copy is removed when the turn ends")
+
+    def test_opencode_stage_never_touches_an_existing_project_config(self):
+        import tempfile as _tempfile
+        from neoxider_agents.runtime import STAGE_KEY, stage_files, unstage_files
+        with _tempfile.TemporaryDirectory() as scratch:
+            target = Path(scratch) / "opencode.json"
+            target.write_text('{"own": true}', encoding="utf-8")
+            with patch("neoxider_agents.providers.executable", return_value=["opencode"]), \
+                    patch("neoxider_agents.providers.run_supports_flag", return_value=True):
+                _args, env = get_provider("opencode").command("model", "", scratch, "", True)
+            staged = stage_files(env[STAGE_KEY])
+            self.assertEqual([], staged)
+            unstage_files(staged)
+            self.assertEqual('{"own": true}', target.read_text(encoding="utf-8"))
 
     def test_opencode_chat_only_config(self):
         args, env = self.command("opencode", chat_only=True)
