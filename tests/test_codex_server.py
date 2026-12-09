@@ -33,6 +33,51 @@ from activity import close_activity_writers
 
 TOKEN = "fake-capability-token"
 GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+_REGISTRY = {}
+
+
+def setUpModule():
+    # WHY: servers started by these tests register in a throwaway registry, never the user's.
+    _REGISTRY["temp"] = tempfile.TemporaryDirectory(prefix="cxregistry-")
+    _REGISTRY["patch"] = mock.patch.dict(os.environ, {"AGENT_SHARED_SERVER_REGISTRY": _REGISTRY["temp"].name})
+    _REGISTRY["patch"].start()
+
+
+def tearDownModule():
+    _REGISTRY["patch"].stop()
+    _REGISTRY["temp"].cleanup()
+
+
+def half_frame_and_close(server, client, thread_id, turn_id):
+    """The server dies in the middle of a frame (header says 100 bytes, 10 arrive)."""
+    client.sock.sendall(bytes([0x81, 100]) + b"x" * 10)
+    client.sock.close()
+
+
+def spawn_in_job(argv, env, log_path=None, cwd=None, kind="server"):
+    """shared_servers.spawn_detached without CREATE_BREAKAWAY_FROM_JOB (the test runner's job forbids it)."""
+    import subprocess
+    from neoxider_agents import shared_servers
+    log = open(str(log_path), "ab") if log_path else None
+    try:
+        flags = (subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW) if os.name == "nt" else 0
+        process = subprocess.Popen(argv, env=env, cwd=str(cwd) if cwd else None, stdin=subprocess.DEVNULL,
+                                   stdout=log or subprocess.DEVNULL, stderr=subprocess.STDOUT if log else subprocess.DEVNULL,
+                                   creationflags=flags, start_new_session=os.name != "nt")
+    finally:
+        if log:
+            log.close()
+    shared_servers.register(process.pid, kind)
+    return process
+
+
+def wait_until(predicate, timeout=5.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.02)
+    return predicate()
 
 
 def happy_script(server, client, thread_id, turn_id):
@@ -117,6 +162,8 @@ class FakeAppServer:
         self.interrupts = []
         self.approved = threading.Event()
         self.interrupted = threading.Event()
+        self.block_thread_start = False
+        self.turn_start_delay = 0
         fake = self
 
         class Handler(socketserver.BaseRequestHandler):
@@ -203,6 +250,8 @@ class FakeAppServer:
             return client.send({"jsonrpc": "2.0", "id": identity, "result": {
                 "userAgent": "codex/0.174.0", "codexHome": "x", "platformFamily": "windows", "platformOs": "windows"}})
         if method == "thread/start":
+            if self.block_thread_start:
+                return None  # never answers: the turn must still stop promptly
             thread_id = "thr_%d" % (len(self.threads) + 1)
             self.threads[thread_id] = params
             return client.send({"jsonrpc": "2.0", "id": identity, "result": {"thread": {"id": thread_id}}})
@@ -214,9 +263,17 @@ class FakeAppServer:
             return client.send({"jsonrpc": "2.0", "id": identity, "result": {"thread": {"id": params["threadId"]}}})
         if method == "turn/start":
             turn_id = "turn_%d" % len([call for call in self.calls if call[0] == "turn/start"])
-            client.send({"jsonrpc": "2.0", "id": identity, "result": {
-                "turn": {"id": turn_id, "status": "inProgress", "items": []}}})
-            threading.Thread(target=self.script, args=(self, client, params["threadId"], turn_id), daemon=True).start()
+
+            def reply():
+                if self.turn_start_delay:
+                    if self.turn_start_delay < 0:
+                        return  # never answers
+                    time.sleep(self.turn_start_delay)
+                client.send({"jsonrpc": "2.0", "id": identity, "result": {
+                    "turn": {"id": turn_id, "status": "inProgress", "items": []}}})
+                self.script(self, client, params["threadId"], turn_id)
+
+            threading.Thread(target=reply, daemon=True).start()
             return None
         if method == "turn/interrupt":
             self.interrupts.append((params.get("threadId"), params.get("turnId")))
@@ -429,9 +486,11 @@ class TurnTests(CodexCase):
 
 class HostTests(unittest.TestCase):
     def setUp(self):
+        from neoxider_agents import shared_servers
         self.temp = tempfile.TemporaryDirectory(prefix="cxhost-")
         self.addCleanup(self.temp.cleanup)
         self.folder = Path(self.temp.name)
+        self.enterContext(mock.patch.object(shared_servers, "spawn_detached", side_effect=spawn_in_job))
 
     def test_endpoint_without_server_and_autostart_off_is_unavailable(self):
         env = {"AGENT_CODEX_SERVER_STATE": str(self.folder / "none.json"), "AGENT_CODEX_SERVER_AUTOSTART": "0"}
@@ -560,11 +619,299 @@ class RuntimeTests(CodexCase):
             with mock.patch.dict(os.environ, {"AGENT_CHAT_ONLY": "1"}):
                 self.assertFalse(provider.server_wanted())
 
-    def test_server_mode_resume_skips_the_writer_lock_wait(self):
+    def test_server_mode_resume_skips_the_writer_lock_wait_on_a_live_server(self):
+        server = self.fake()
         provider = get_provider("codex")
-        with mock.patch.dict(os.environ, {"AGENT_CODEX_TRANSPORT": "server"}):
+        with mock.patch.dict(os.environ, self.env(server)):
             with mock.patch.object(type(provider), "writer_held", side_effect=AssertionError("lock probed")):
                 self.assertEqual(provider.prepare_resume("thr_1", str(self.work)), "")
+
+
+class MidFrameServer:
+    """Completes the WebSocket handshake, then answers the first message with half a frame and dies."""
+
+    def __init__(self):
+        self.sock = socket.socket()
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen(1)
+        self.url = "ws://127.0.0.1:%d" % self.sock.getsockname()[1]
+        threading.Thread(target=self.serve, daemon=True).start()
+
+    def serve(self):
+        connection, _ = self.sock.accept()
+        head = b""
+        while b"\r\n\r\n" not in head:
+            head += connection.recv(4096)
+        key = [line.split(b": ", 1)[1] for line in head.split(b"\r\n")
+               if line.lower().startswith(b"sec-websocket-key")][0].decode()
+        accept = base64.b64encode(hashlib.sha1((key + GUID).encode()).digest())
+        connection.sendall(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                           b"Sec-WebSocket-Accept: " + accept + b"\r\n\r\n")
+        connection.recv(65536)  # the first request (initialize)
+        connection.sendall(bytes([0x81, 100]) + b"x" * 10)
+        connection.close()
+
+    def close(self):
+        self.sock.close()
+
+
+class AuditFixTests(CodexCase):
+    """Audit round 1: F3 (reader death), F4 (prompt abort)."""
+
+    def test_mid_frame_close_releases_waiters_and_queues_the_sentinel(self):
+        server = MidFrameServer()
+        self.addCleanup(server.close)
+        connection = codex_server.Connection(server.url, "tok")
+        started = time.monotonic()
+        with self.assertRaises(codex_server.RpcError) as caught:
+            connection.request("initialize", {"clientInfo": codex_server.CLIENT_INFO}, timeout=10)
+        self.assertIn("connection closed", str(caught.exception))
+        self.assertIsNone(connection.incoming.get(timeout=3))
+        self.assertLess(time.monotonic() - started, 4)
+        self.assertTrue(wait_until(lambda: not connection.reader.is_alive(), 3))
+        with self.assertRaises(codex_server.ServerUnavailable):
+            connection.send_request("thread/start", {})
+
+    def test_turn_ends_with_an_error_when_the_server_dies_before_answering(self):
+        server = MidFrameServer()
+        self.addCleanup(server.close)
+        tree = codex_server.ServerLaunch(server.url, "tok", "m", "", str(self.work), "", "danger-full-access") \
+            .start("p", {"CODEX_HOME": str(self.codex_home)})
+        self.assertEqual(tree.process.wait(5), 1)
+        output = tree.process.stdout.read1().decode("utf-8")
+        tree.close()
+        self.assertIn('"type": "error"', output)
+        self.assertIn("connection closed", output)
+
+    def test_turn_ends_with_an_error_when_the_server_dies_mid_turn(self):
+        server = self.fake(half_frame_and_close)
+        started = time.monotonic()
+        code, events, _ = self.run_turn(server, timeout=8)
+        self.assertEqual(code, 1)
+        self.assertLess(time.monotonic() - started, 6)
+        self.assertEqual(events[-1]["type"], "error")
+        self.assertIn("connection closed during the turn", events[-1]["message"])
+
+    def test_abort_before_turn_start_sends_no_prompt(self):
+        server = self.fake()
+        server.block_thread_start = True
+        tree = codex_server.ServerLaunch(server.url, TOKEN, "m", "", str(self.work), "", "danger-full-access") \
+            .start("p", {"CODEX_HOME": str(self.codex_home)})
+        self.assertTrue(wait_until(lambda: any(method == "thread/start" for method, _ in server.calls)))
+        started = time.monotonic()
+        tree.kill()
+        self.assertEqual(tree.process.wait(5), codex_server.ABORTED)
+        self.assertLess(time.monotonic() - started, 2)
+        tree.close()
+        self.assertNotIn("turn/start", [method for method, _ in server.calls])
+
+    def test_abort_during_a_blocking_turn_start_interrupts_once_the_turn_is_known(self):
+        server = self.fake(lambda *args: None)
+        server.turn_start_delay = 0.6
+        tree = codex_server.ServerLaunch(server.url, TOKEN, "m", "", str(self.work), "", "danger-full-access") \
+            .start("p", {"CODEX_HOME": str(self.codex_home)})
+        self.assertTrue(wait_until(lambda: any(method == "turn/start" for method, _ in server.calls)))
+        started = time.monotonic()
+        tree.kill()
+        self.assertEqual(tree.process.wait(5), codex_server.ABORTED)
+        self.assertLess(time.monotonic() - started, 4)
+        tree.close()
+        self.assertEqual(server.interrupts, [("thr_1", "turn_1")])
+
+    def test_abort_when_turn_start_never_answers_still_ends_within_the_runner_wait(self):
+        server = self.fake(lambda *args: None)
+        server.turn_start_delay = -1
+        tree = codex_server.ServerLaunch(server.url, TOKEN, "m", "", str(self.work), "", "danger-full-access") \
+            .start("p", {"CODEX_HOME": str(self.codex_home)})
+        self.assertTrue(wait_until(lambda: any(method == "turn/start" for method, _ in server.calls)))
+        started = time.monotonic()
+        tree.kill()
+        self.assertEqual(tree.process.wait(5), codex_server.ABORTED)
+        self.assertLess(time.monotonic() - started, 4.5)
+        tree.close()
+        self.assertEqual(server.interrupts, [])
+
+
+class AuditHostTests(unittest.TestCase):
+    """Audit round 1: F7 (shared_servers), F8 (private state), F9 (tree kill), F12 (one server), F13 (env, cwd)."""
+
+    def setUp(self):
+        from neoxider_agents import shared_servers
+        self.temp = tempfile.TemporaryDirectory(prefix="cxhost2-")
+        self.addCleanup(self.temp.cleanup)
+        self.folder = Path(self.temp.name)
+        self.enterContext(mock.patch.object(shared_servers, "spawn_detached", side_effect=spawn_in_job))
+
+    def fake_codex(self, body):
+        script = self.folder / ("fake_codex_%d.py" % len(list(self.folder.glob("fake_codex_*.py"))))
+        script.write_text("import sys, time, os\nsys.path.insert(0, %r)\n%s" % (str(ROOT), body), encoding="utf-8")
+        return script
+
+    def serving_codex(self):
+        return self.fake_codex(
+            "from tests.test_codex_server import FakeAppServer\n"
+            "args = sys.argv[1:]\n"
+            "url = args[args.index('--listen') + 1]\n"
+            "FakeAppServer(token_sha256=args[args.index('--ws-token-sha256') + 1], port=int(url.rsplit(':', 1)[1]))\n"
+            "time.sleep(120)\n")
+
+    def env(self, script, state=None):
+        env = dict(os.environ, AGENT_CODEX_BIN=str(script),
+                   AGENT_CODEX_SERVER_STATE=str(state or self.folder / "state" / "server.json"))
+        env.pop("AGENT_CODEX_SERVER_URL", None)
+        # WHY: the codex executable is resolved from os.environ (AGENT_CODEX_BIN), not from the env argument.
+        self.enterContext(mock.patch.dict(os.environ, env))
+        return env
+
+    def test_detach_refused_is_unavailable_with_a_clear_message(self):
+        from neoxider_agents import shared_servers
+        env = self.env(self.serving_codex())
+        with mock.patch.object(shared_servers, "spawn_detached",
+                               side_effect=shared_servers.DetachRefused("job forbids breakaway")):
+            with self.assertRaises(codex_server.ServerUnavailable) as caught:
+                codex_server.endpoint(env)
+        self.assertIn("not starting a shared codex app-server", str(caught.exception))
+        self.assertIn("breakaway", str(caught.exception))
+
+    def test_server_starts_registered_in_a_neutral_directory_with_a_scrubbed_environment(self):
+        from neoxider_agents import shared_servers
+        env = self.env(self.serving_codex())
+        env.update(AGENT_TASK="first-owner", GITHUB_TOKEN="gh", OTHER_API_KEY="k", OPENAI_API_KEY="oa",
+                   CODEX_HOME=str(self.folder / "codex-home"))
+        self.enterContext(mock.patch.dict(os.environ, env))
+        seen = {}
+
+        def spy(argv, child_env, log_path=None, cwd=None, kind="server"):
+            seen.update(env=child_env, cwd=cwd, kind=kind)
+            return spawn_in_job(argv, child_env, log_path, cwd, kind)
+
+        with mock.patch.object(shared_servers, "spawn_detached", side_effect=spy):
+            state = codex_server.start_server(env)
+        self.addCleanup(codex_server.stop_server, env)
+        self.assertEqual(Path(seen["cwd"]), (self.folder / "state"))
+        self.assertEqual(seen["kind"], "codex-app-server")
+        for name in ("AGENT_TASK", "GITHUB_TOKEN", "OTHER_API_KEY"):
+            self.assertNotIn(name, seen["env"])
+        self.assertEqual(seen["env"]["OPENAI_API_KEY"], "oa")
+        self.assertIn(state["pid"], shared_servers.protected())
+        self.assertTrue(codex_server.stop_server(env))
+        self.assertNotIn(state["pid"], shared_servers.protected())
+
+    def test_state_file_is_written_owner_only(self):
+        target = self.folder / "private" / "state.json"
+        codex_server._private_dir(target.parent)
+        modes = []
+        real_open = os.open
+
+        def spy(path, flags, mode=0o777, *args, **kwargs):
+            modes.append(mode)
+            return real_open(path, flags, mode, *args, **kwargs)
+
+        with mock.patch("os.open", side_effect=spy):
+            codex_server._write_private(target, '{"token": "t"}')
+        self.assertEqual(modes, [0o600])
+        self.assertEqual(json.loads(target.read_text(encoding="utf-8")), {"token": "t"})
+        self.assertEqual([path.name for path in target.parent.iterdir()], ["state.json"])
+        if os.name != "nt":
+            self.assertEqual(target.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(target.parent.stat().st_mode & 0o777, 0o700)
+
+    def test_failed_start_kills_the_whole_server_tree(self):
+        from neoxider_agents.process import pid_alive
+        marker = self.folder / "child.pid"
+        script = self.fake_codex(
+            "import subprocess\n"
+            "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'])\n"
+            "open(%r, 'w').write(str(child.pid))\n"
+            "time.sleep(120)\n" % str(marker))
+        env = self.env(script)
+        with self.assertRaises(codex_server.ServerUnavailable):
+            codex_server.start_server(env, wait=4.0)
+        self.assertTrue(marker.exists())
+        child = int(marker.read_text())
+        self.assertTrue(wait_until(lambda: not pid_alive(child), 5), "the server's child survived a failed start")
+
+    def test_concurrent_starts_make_one_server(self):
+        env = self.env(self.serving_codex())
+        results, errors = [], []
+
+        def start():
+            try:
+                results.append(codex_server.start_server(env))
+            except Exception as error:
+                errors.append(error)
+
+        workers = [threading.Thread(target=start) for _ in range(3)]
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join(60)
+        self.addCleanup(codex_server.stop_server, env)
+        self.assertEqual(errors, [])
+        self.assertEqual(len({(item["pid"], item["url"]) for item in results}), 1)
+
+    def test_one_slow_health_answer_does_not_replace_a_live_server(self):
+        from neoxider_agents.process import pid_stamp
+        state = {"url": "ws://127.0.0.1:1", "token": "t", "pid": os.getpid(), "pid_start": pid_stamp(os.getpid())}
+        answers = iter([False, False, True])
+        with mock.patch.object(codex_server, "healthy", side_effect=lambda url, timeout=2.0: next(answers)):
+            self.assertTrue(codex_server._live(state, probes=5, budget=10.0))
+
+    def test_a_live_but_unhealthy_recorded_server_is_stopped_before_a_new_start(self):
+        from neoxider_agents import shared_servers
+        from neoxider_agents.process import pid_alive, pid_stamp
+        import subprocess
+        stale = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
+        self.addCleanup(lambda: stale.poll() is None and stale.kill())
+        shared_servers.register(stale.pid, "codex-app-server")
+        state_file = self.folder / "state" / "server.json"
+        state_file.parent.mkdir(parents=True)
+        state_file.write_text(json.dumps({"url": "ws://127.0.0.1:1", "token": "old", "pid": stale.pid,
+                                          "pid_start": pid_stamp(stale.pid)}), encoding="utf-8")
+        env = self.env(self.serving_codex(), state_file)
+        with mock.patch.object(codex_server, "_live", side_effect=lambda state, probes=5, budget=10.0:
+                               bool(state) and state.get("pid") != stale.pid and codex_server.healthy(state["url"])):
+            fresh = codex_server.start_server(env)
+        self.addCleanup(codex_server.stop_server, env)
+        self.assertNotEqual(fresh["pid"], stale.pid)
+        self.assertTrue(wait_until(lambda: not pid_alive(stale.pid), 5), "a second server was started over a live one")
+
+
+class AuditResumeTests(unittest.TestCase):
+    def test_writer_wait_is_kept_unless_a_live_server_will_run_the_turn(self):
+        provider = get_provider("codex")
+        with mock.patch.dict(os.environ, {"AGENT_CODEX_TRANSPORT": "server"}):
+            with mock.patch.object(codex_server, "live_endpoint", return_value=None):
+                with mock.patch.object(type(provider), "writer_held", return_value=False) as probe:
+                    provider.prepare_resume("thr_1", ".")
+                self.assertTrue(probe.called, "the exec fallback path skipped the writer-lock wait")
+            with mock.patch.object(codex_server, "live_endpoint", return_value=("ws://127.0.0.1:1", "t")):
+                with mock.patch.object(type(provider), "writer_held", side_effect=AssertionError("lock probed")):
+                    self.assertEqual(provider.prepare_resume("thr_1", "."), "")
+
+
+class AuditRuntimeTests(CodexCase):
+    def test_interrupt_during_a_blocking_turn_start_returns_within_the_runner_wait(self):
+        server = self.fake(lambda *args: None)
+        server.turn_start_delay = -1
+        store = Store(self.folder / "logs")
+        store.update("task", engine="codex", dir=str(self.work), state="running")
+        self.addCleanup(close_activity_writers)
+        provider = get_provider("codex")
+        turn = Turn(store, "task", provider, "m", "", str(self.work), "", "long")
+
+        def interrupter():
+            wait_until(lambda: any(method == "turn/start" for method, _ in server.calls), 10)
+            turn.action, turn.reason, turn.by = "interrupt", "interrupted by test", "user"
+            turn.wake.set()
+
+        threading.Thread(target=interrupter, daemon=True).start()
+        env = {"AGENT_CODEX_TRANSPORT": "server", "AGENT_CODEX_SERVER_URL": server.url,
+               "AGENT_CODEX_SERVER_TOKEN": TOKEN, "AGENT_CODEX_BIN": sys.executable, "CODEX_HOME": str(self.codex_home)}
+        with mock.patch.dict(os.environ, env):
+            code, output, action, reason, by = turn.run()  # raises RuntimeError if the provider outlives the wait
+        self.assertEqual(action, "interrupt")
+        self.assertEqual(code, codex_server.ABORTED)
 
 
 if __name__ == "__main__":

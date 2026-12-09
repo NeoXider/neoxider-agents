@@ -118,9 +118,12 @@ class Provider(BaseProvider):
 
     def prepare_resume(self, session, cwd):
         if self.server_wanted():
-            # WHY: the shared app-server keeps the threads it ran loaded and serializes their writers itself;
-            # waiting here for a writer lock that server may hold would stall every resume for 30 minutes.
-            return ""
+            from neoxider_agents import codex_server
+            if codex_server.live_endpoint(os.environ) is not None:
+                # WHY: the running shared app-server keeps the threads it ran loaded and may hold their writer
+                # lock itself; waiting for it would stall the resume for 30 minutes. Without a live server the
+                # turn may still fall back to `codex exec`, so the normal writer wait below applies.
+                return ""
         # The writer wait keeps its own 30-min ceiling: AGENT_TIMEOUT_SEC is unset/0 (no step cap) by default.
         writer_wait = os.environ.get("AGENT_CODEX_WRITER_WAIT_SEC", "")
         step_timeout = os.environ.get("AGENT_TIMEOUT_SEC", "")

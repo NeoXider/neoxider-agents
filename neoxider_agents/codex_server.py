@@ -14,7 +14,13 @@ mcp_tool_call, web_search, todo_list, turn.completed with usage, turn.failed, er
 stop. Exec's --ignore-user-config cannot be given to a shared server, so each thread disables the MCP
 servers and the notify hook of the user's config.toml instead (AGENT_CODEX_USER_CONFIG=1 keeps them) and
 gets AGENT_CODEX_MCP servers as per-thread config. Task variables (AGENT_*, NEOXIDER_*, PWD, PYTHON*) reach
-the thread's shells through `shell_environment_policy.set`; the server itself runs without them.
+the thread's shells through `shell_environment_policy.set`; the server itself runs without them and without
+secret-looking variables other than CODEX_*/OPENAI_*/AZURE_OPENAI_* (one owner's credentials must not serve
+every later task; a task that needs its own credentials keeps `codex exec`).
+
+The server is started through `shared_servers.spawn_detached` (outside the owner's job, in the state directory,
+registered so a forced stop of that owner spares it); an owner whose job forbids breakaway does not start one
+and falls back to `codex exec`. The server has no idle exit: it runs until `codex_server stop`.
 """
 import base64
 import hashlib
@@ -24,7 +30,6 @@ import queue
 import secrets
 import socket
 import struct
-import subprocess
 import sys
 import threading
 import time
@@ -50,6 +55,10 @@ GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
 class ServerUnavailable(RuntimeError):
     """No app-server answers; the caller falls back to `codex exec`."""
+
+
+class Cancelled(RuntimeError):
+    """A request wait ended because the turn is being aborted."""
 
 
 class RpcError(RuntimeError):
@@ -117,13 +126,16 @@ class WebSocket:
         self.send_frame(0x1, text.encode("utf-8"))
 
     def receive(self):
-        """Next text message, or None once the socket closed."""
+        """Next text message, or None once the socket closed or broke (also in the middle of a frame)."""
+        try:
+            return self._receive()
+        except (ConnectionError, OSError, ValueError, struct.error):
+            return None
+
+    def _receive(self):
         parts = []
         while True:
-            try:
-                first, second = self._read(2)
-            except (ConnectionError, OSError):
-                return None
+            first, second = self._read(2)
             opcode = first & 0x0F
             size = second & 0x7F
             if size == 126:
@@ -185,49 +197,76 @@ class Connection:
         self.pending = {}
         self.incoming = queue.Queue()
         self.lock = threading.Lock()
+        self.closed = False
         self.reader = threading.Thread(target=self._read, daemon=True, name="codex-app-server-reader")
         self.reader.start()
 
     def _read(self):
-        while True:
-            text = self.socket.receive()
-            if text is None:
-                break
-            try:
-                message = json.loads(text)
-            except ValueError:
-                continue
-            if not isinstance(message, dict):
-                continue
-            if "method" not in message and "id" in message:
-                with self.lock:
-                    waiter = self.pending.pop(message.get("id"), None)
-                if waiter is not None:
-                    waiter.put(message)
+        # WHY: whatever ends this loop (close, a frame cut in half, a bug), every waiter and the turn must hear it.
+        try:
+            while True:
+                text = self.socket.receive()
+                if text is None:
+                    break
+                try:
+                    message = json.loads(text)
+                except ValueError:
                     continue
-            self.incoming.put(message)
-        with self.lock:
-            waiters, self.pending = list(self.pending.values()), {}
-        for waiter in waiters:
-            waiter.put({"error": {"message": "app-server connection closed"}})
-        self.incoming.put(None)
+                if not isinstance(message, dict):
+                    continue
+                if "method" not in message and "id" in message:
+                    with self.lock:
+                        waiter = self.pending.pop(message.get("id"), None)
+                    if waiter is not None:
+                        waiter.put(message)
+                        continue
+                self.incoming.put(message)
+        finally:
+            self.closed = True
+            with self.lock:
+                waiters, self.pending = list(self.pending.values()), {}
+            for waiter in waiters:
+                waiter.put({"error": {"message": "app-server connection closed"}})
+            self.incoming.put(None)
 
     def send(self, message):
         self.socket.send_text(json.dumps(message, ensure_ascii=False))
 
-    def request(self, method, params=None, timeout=60.0):
+    def send_request(self, method, params=None):
+        """Send one request; returns (id, waiter queue) without waiting for the reply."""
         waiter = queue.Queue()
         with self.lock:
+            if self.closed:
+                raise ServerUnavailable("%s: app-server connection closed" % method)
             self.sequence += 1
             identity = self.sequence
             self.pending[identity] = waiter
-        self.send({"jsonrpc": "2.0", "id": identity, "method": method, "params": params or {}})
         try:
-            reply = waiter.get(timeout=timeout)
-        except queue.Empty:
+            self.send({"jsonrpc": "2.0", "id": identity, "method": method, "params": params or {}})
+        except OSError as error:
             with self.lock:
                 self.pending.pop(identity, None)
-            raise ServerUnavailable("%s: no reply within %ss" % (method, timeout))
+            raise ServerUnavailable("%s: %s" % (method, error)) from error
+        return identity, waiter
+
+    def request(self, method, params=None, timeout=60.0, cancel=None):
+        """Send a request and wait for its result; CANCEL (an Event) ends the wait early with Cancelled."""
+        identity, waiter = self.send_request(method, params)
+        deadline = time.monotonic() + timeout
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                with self.lock:
+                    self.pending.pop(identity, None)
+                raise ServerUnavailable("%s: no reply within %ss" % (method, timeout))
+            try:
+                reply = waiter.get(timeout=min(0.1, remaining) if cancel is not None else remaining)
+                break
+            except queue.Empty:
+                if cancel is not None and cancel.is_set():
+                    with self.lock:
+                        self.pending.pop(identity, None)
+                    raise Cancelled(method)
         if reply.get("error"):
             raise RpcError(reply["error"])
         return reply.get("result") or {}
@@ -282,10 +321,21 @@ def healthy(url, timeout=2.0):
     return head.startswith("HTTP/1.1 200") or head.startswith("HTTP/1.0 200")
 
 
+# Variables the app-server itself may need (auth, endpoints, proxies); other secret-looking names stay out:
+# the server is shared, so one owner's credentials must not become every later task's.
+SERVER_SECRET_ALLOW = ("CODEX_", "OPENAI_", "AZURE_OPENAI_")
+
+
 def _server_environment(env):
     """The shared server runs without any task's own variables; threads get theirs per turn."""
-    return {key: value for key, value in env.items()
-            if not key.startswith(TASK_PREFIXES) and key not in TASK_KEYS}
+    result = {}
+    for key, value in env.items():
+        if key.startswith(TASK_PREFIXES) or key in TASK_KEYS:
+            continue
+        if any(word in key.upper() for word in SECRET_WORDS) and not key.upper().startswith(SERVER_SECRET_ALLOW):
+            continue
+        result[key] = value
+    return result
 
 
 def _free_port():
@@ -297,70 +347,106 @@ def _free_port():
 _DETACHED = []  # WHY: a collected Popen of a still-running detached server warns; keep the handle.
 
 
-def _spawn_detached(argv, env, log_path):
-    """Start the server outside the owner's lifetime (breaking away from a job when allowed)."""
-    log = open(str(log_path), "ab")
+def _private_dir(path):
+    path.mkdir(parents=True, exist_ok=True, mode=0o700)
     try:
-        options = {"stdin": subprocess.DEVNULL, "stdout": log, "stderr": subprocess.STDOUT, "env": env,
-                   "close_fds": True}
-        if os.name == "nt":
-            base = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
-            try:
-                return subprocess.Popen(argv, creationflags=base | 0x01000000, **options)  # CREATE_BREAKAWAY_FROM_JOB
-            except OSError:
-                # WHY: a job without BREAKAWAY_OK refuses the flag; the server then lives as long as that job.
-                return subprocess.Popen(argv, creationflags=base, **options)
-        return subprocess.Popen(argv, start_new_session=True, **options)
-    finally:
-        log.close()
+        os.chmod(str(path), 0o700)
+    except OSError:
+        pass
+
+
+def _write_private(path, text):
+    """Write TEXT to PATH through a 0600 temporary file (the state carries the capability token)."""
+    temporary = path.with_name("%s.%d.tmp" % (path.name, os.getpid()))
+    fd = os.open(str(temporary), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(text)
+        os.replace(str(temporary), str(path))
+    except BaseException:
+        try:
+            temporary.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def _live(state, probes=5, budget=10.0):
+    """True when the recorded server process is alive and answers /healthz within a few tries.
+
+    WHY several probes: one slow answer under load must not make an owner start a second server."""
+    from .process import pid_alive
+    if not state or not pid_alive(state.get("pid"), state.get("pid_start", "")):
+        return False
+    deadline = time.monotonic() + budget
+    for attempt in range(max(1, probes)):
+        if healthy(state["url"], timeout=min(2.0, max(0.2, deadline - time.monotonic()))):
+            return True
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(min(0.5 * (attempt + 1), max(0.0, deadline - time.monotonic())))
+    return False
+
+
+def _stop_recorded(state):
+    from .process import pid_alive
+    from .shared_servers import stop
+    if state and pid_alive(state.get("pid"), state.get("pid_start", "")):
+        stop(state["pid"], state.get("pid_start", ""))
 
 
 def start_server(env=None, wait=30.0):
     """Start one shared app-server for this codex binary and CODEX_HOME (or return the live one)."""
-    from .process import pid_alive, pid_stamp
+    from .process import pid_stamp
+    from .shared_servers import DetachRefused, spawn_detached, stop
     from .state import Lock
     env = dict(os.environ if env is None else env)
     argv = _codex_argv()
     path = state_path(env, argv)
-    path.parent.mkdir(parents=True, exist_ok=True)
+    _private_dir(path.parent)
     with Lock(path.with_suffix(".lock"), timeout=wait + 30):
         state = read_state(path)
-        if state and pid_alive(state.get("pid"), state.get("pid_start", "")) and healthy(state["url"]):
+        if _live(state):
             return state
+        # WHY: never leave a recorded server running unseen next to a new one (no stop could reach it).
+        _stop_recorded(state)
         token = secrets.token_urlsafe(32)
         port = _free_port()
         url = "ws://127.0.0.1:%d" % port
         command = argv + ["app-server", "--listen", url, "--ws-auth", "capability-token",
                           "--ws-token-sha256", hashlib.sha256(token.encode("ascii")).hexdigest()]
-        process = _spawn_detached(command, _server_environment(env), path.with_suffix(".log"))
+        try:
+            process = spawn_detached(command, _server_environment(env), path.with_suffix(".log"), cwd=path.parent,
+                                     kind="codex-app-server")
+        except DetachRefused as error:
+            raise ServerUnavailable("not starting a shared codex app-server: %s" % error) from error
         _DETACHED.append(process)
+        stamp = pid_stamp(process.pid)
         deadline = time.monotonic() + wait
         while time.monotonic() < deadline:
             if process.poll() is not None:
+                stop(process.pid, stamp)
                 raise ServerUnavailable("codex app-server exited with %s (see %s)" % (process.returncode,
                                                                                      path.with_suffix(".log")))
             if healthy(url, timeout=1.0):
-                state = {"url": url, "token": token, "pid": process.pid, "pid_start": pid_stamp(process.pid),
+                state = {"url": url, "token": token, "pid": process.pid, "pid_start": stamp,
                          "argv": argv, "codex_home": env.get("CODEX_HOME", ""), "started": time.time()}
-                temporary = path.with_name(path.name + ".tmp")
-                temporary.write_text(json.dumps(state), encoding="utf-8")
-                os.replace(str(temporary), str(path))
+                _write_private(path, json.dumps(state))
                 return state
             time.sleep(0.2)
-        process.kill()
+        stop(process.pid, stamp)
         raise ServerUnavailable("codex app-server did not become healthy within %ss" % wait)
 
 
 def stop_server(env=None):
-    """Stop the recorded shared server; True when one was running."""
-    from .process import kill_tree, pid_alive
+    """Stop the recorded shared server and its children; True when one was running."""
+    from .process import pid_alive
     path = state_path(env)
     state = read_state(path)
     if not state:
         return False
     alive = pid_alive(state.get("pid"), state.get("pid_start", ""))
-    if alive:
-        kill_tree(state["pid"], stamp=state.get("pid_start", ""))
+    _stop_recorded(state)
     try:
         path.unlink()
     except OSError:
@@ -368,9 +454,21 @@ def stop_server(env=None):
     return bool(alive)
 
 
+def live_endpoint(env=None):
+    """(url, token) of an already running shared server, else None; never starts one."""
+    env = os.environ if env is None else env
+    url = (env.get("AGENT_CODEX_SERVER_URL") or "").strip()
+    if url:
+        return (url, env.get("AGENT_CODEX_SERVER_TOKEN", "")) if healthy(url) else None
+    try:
+        state = read_state(state_path(env))
+    except (OSError, ValueError):
+        return None
+    return (state["url"], state.get("token", "")) if _live(state, probes=2, budget=3.0) else None
+
+
 def endpoint(env=None, autostart=True):
     """(url, token) of a live shared server; starts one when allowed. Raises ServerUnavailable."""
-    from .process import pid_alive
     env = os.environ if env is None else env
     url = (env.get("AGENT_CODEX_SERVER_URL") or "").strip()
     if url:
@@ -380,7 +478,7 @@ def endpoint(env=None, autostart=True):
     except (OSError, ValueError) as error:
         raise ServerUnavailable(str(error)) from error
     state = read_state(path)
-    if state and pid_alive(state.get("pid"), state.get("pid_start", "")) and healthy(state["url"]):
+    if _live(state):
         return state["url"], state.get("token", "")
     if not autostart or env.get("AGENT_CODEX_SERVER_AUTOSTART", "1") == "0":
         raise ServerUnavailable("no live shared codex app-server (%s) and autostart is off" % path)
@@ -516,7 +614,7 @@ class CodexTurn:
     label = "codex-app-server"
 
     def __init__(self, url, token, model, effort, directory, session, prompt, env, sandbox="danger-full-access",
-                 interrupt_wait=3.0):
+                 interrupt_wait=3.0, connect_timeout=3.0, start_timeout=60.0):
         self.url = url
         self.token = token
         self.model = model
@@ -528,6 +626,8 @@ class CodexTurn:
         self.sandbox = sandbox
         # WHY: the turn runner waits 5 s for a killed provider; interrupt plus settle must fit inside that.
         self.interrupt_wait = interrupt_wait
+        self.connect_timeout = connect_timeout
+        self.start_timeout = start_timeout
         self.stdout = LineStream()
         self.returncode = None
         self.thread_id = ""
@@ -538,6 +638,11 @@ class CodexTurn:
         self.total = None
         self.retries = 0
         self.thread = threading.Thread(target=self._main, daemon=True, name="codex-app-server-turn")
+        self._state = threading.Lock()
+        self._turn_waiter = None
+        self._turn_error = None
+        self._interrupt_sent = False
+        self._aborter = None
 
     def start(self):
         self.thread.start()
@@ -547,7 +652,12 @@ class CodexTurn:
         return self.thread.is_alive()
 
     def abort(self):
+        """Stop the turn promptly: the interrupt goes out from its own thread with short timeouts."""
         self.aborting.set()
+        with self._state:
+            if self._aborter is None:
+                self._aborter = threading.Thread(target=self._abort_worker, daemon=True, name="codex-app-server-abort")
+                self._aborter.start()
         connection = self.connection
         if connection is not None:
             connection.incoming.put({"method": "_abort"})
@@ -559,6 +669,8 @@ class CodexTurn:
         code = 1
         try:
             code = self._turn()
+        except Cancelled:
+            code = ABORTED
         except RpcError as error:
             self.emit({"type": "error", "message": "codex app-server: %s" % error})
         except ServerUnavailable as error:
@@ -566,22 +678,53 @@ class CodexTurn:
         except Exception as error:  # the facade must always settle
             self.emit({"type": "error", "message": "%s: %s" % (type(error).__name__, error)})
         finally:
+            aborter = self._aborter
+            if aborter is not None:
+                aborter.join(2.5)  # let a pending turn/interrupt leave before the socket closes
             if self.connection is not None:
                 self.connection.close()
             self.returncode = ABORTED if self.aborting.is_set() and code != 0 else code
             self.stdout.close()
 
+    def _poll_turn_start(self):
+        """Pick up the turn/start reply if it has arrived (either thread may call this)."""
+        with self._state:
+            waiter = self._turn_waiter
+            if waiter is None or self.turn_id or self._turn_error is not None:
+                return
+            try:
+                reply = waiter.get_nowait()
+            except queue.Empty:
+                return
+            if reply.get("error"):
+                self._turn_error = reply["error"]
+            else:
+                self.turn_id = str(((reply.get("result") or {}).get("turn") or {}).get("id") or "")
+
+    def _abort_worker(self):
+        deadline = time.monotonic() + 1.0
+        while not self.turn_id and time.monotonic() < deadline and self._turn_error is None:
+            self._poll_turn_start()
+            if self.turn_id or (not self.alive() and self._turn_waiter is None):
+                break
+            time.sleep(0.05)
+        self._interrupt(timeout=1.5)
+
     def _turn(self):
-        self.connection = Connection(self.url, self.token)
+        if self.aborting.is_set():
+            return ABORTED
+        self.connection = Connection(self.url, self.token, timeout=self.connect_timeout)
+        cancel = self.aborting
         self.connection.request("initialize", {"clientInfo": CLIENT_INFO,
-                                               "capabilities": {"optOutNotificationMethods": list(QUIET_METHODS)}})
+                                               "capabilities": {"optOutNotificationMethods": list(QUIET_METHODS)}},
+                                timeout=15.0, cancel=cancel)
         self.connection.notify("initialized")
         settings = {"model": self.model or None, "sandbox": self.sandbox, "approvalPolicy": "never",
                     "config": thread_config(self.env, self.effort)}
         if self.session:
-            result = self.connection.request("thread/resume", dict(settings, threadId=self.session))
+            result = self.connection.request("thread/resume", dict(settings, threadId=self.session), cancel=cancel)
         else:
-            result = self.connection.request("thread/start", dict(settings, cwd=self.directory))
+            result = self.connection.request("thread/start", dict(settings, cwd=self.directory), cancel=cancel)
         self.thread_id = str((result.get("thread") or {}).get("id") or self.session)
         if not self.thread_id:
             raise RpcError({"message": "thread/start returned no thread id"})
@@ -591,40 +734,52 @@ class CodexTurn:
         params = {"threadId": self.thread_id, "input": [{"type": "text", "text": self.prompt, "text_elements": []}]}
         if self.effort:
             params["effort"] = self.effort
-        started = self.connection.request("turn/start", params)
-        self.turn_id = str((started.get("turn") or {}).get("id") or "")
+        identity, waiter = self.connection.send_request("turn/start", params)
+        with self._state:
+            self._turn_waiter = waiter
         self.emit({"type": "turn.started"})
-        interrupt_deadline = None
+        start_deadline = time.monotonic() + self.start_timeout
+        abort_deadline = None
         while True:
+            self._poll_turn_start()
+            if self._turn_error is not None and not self.aborting.is_set():
+                raise RpcError(self._turn_error)
+            if not self.turn_id and time.monotonic() >= start_deadline and not self.aborting.is_set():
+                raise ServerUnavailable("turn/start: no reply within %ss" % self.start_timeout)
+            if self.aborting.is_set():
+                if abort_deadline is None:
+                    abort_deadline = time.monotonic() + self.interrupt_wait
+                elif time.monotonic() >= abort_deadline:
+                    return ABORTED
             try:
-                message = self.connection.incoming.get(timeout=0.5)
+                message = self.connection.incoming.get(timeout=0.1)
             except queue.Empty:
-                message = {}
+                continue
             if message is None:
                 if self.aborting.is_set():
                     return ABORTED
                 raise ServerUnavailable("connection closed during the turn")
-            if self.aborting.is_set() and interrupt_deadline is None:
-                interrupt_deadline = time.monotonic() + self.interrupt_wait
-                self._interrupt()
-            if interrupt_deadline is not None and time.monotonic() >= interrupt_deadline:
-                return ABORTED
             method = message.get("method")
             if not method or method == "_abort":
                 continue
             if "id" in message:
                 self._server_request(message)
                 continue
+            if method == "turn/started" and not self.turn_id:
+                with self._state:
+                    self.turn_id = str((((message.get("params") or {}).get("turn")) or {}).get("id") or "")
             outcome = self._notification(method, message.get("params") or {})
             if outcome is not None:
                 return outcome
 
-    def _interrupt(self):
-        if not self.turn_id:
-            return
+    def _interrupt(self, timeout=1.5):
+        with self._state:
+            if self._interrupt_sent or not self.turn_id or self.connection is None:
+                return
+            self._interrupt_sent = True
         try:
             self.connection.request("turn/interrupt", {"threadId": self.thread_id, "turnId": self.turn_id},
-                                    timeout=self.interrupt_wait)
+                                    timeout=timeout)
         except (RpcError, ServerUnavailable, OSError):
             pass
 
