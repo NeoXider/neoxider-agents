@@ -52,7 +52,9 @@ EFFORT_ORDER = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
 
 
 def lean(env=None):
-    """AGENT_JUNIE_LEAN=1: cap the JVM and reuse the model list instead of a second JVM per turn."""
+    """AGENT_JUNIE_LEAN=1: cap the JVM and reuse the model list instead of a second JVM per turn.
+
+    MCP servers are a separate switch (AGENT_JUNIE_LEAN_MCP, see mcp_flags); lean never drops them."""
     return (os.environ if env is None else env).get("AGENT_JUNIE_LEAN", "").strip().lower() in ("1", "true", "on", "yes")
 
 
@@ -100,15 +102,55 @@ def list_models(base, env=None, timeout=60):
     return data if isinstance(data, dict) else {}
 
 
-def lean_flags(env=None):
-    """CLI flags of a lean Junie turn: no MCP servers from the default (user/project) locations.
+def _read_mcp(path):
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return {}
+    servers = data.get("mcpServers") if isinstance(data, dict) else None
+    return servers if isinstance(servers, dict) else {}
 
-    WHY: each Junie turn otherwise starts its own copy of every user MCP server (a 65 MB node.exe per task,
-    measured); AGENT_JUNIE_KEEP_MCP=1 keeps them."""
+
+def available_mcp_servers(cwd="", env=None):
+    """{name: definition} Junie loads from its default locations: user ~/.junie/mcp/mcp.json, then the
+    project's .junie/mcp/mcp.json (project wins on a name clash)."""
     env = os.environ if env is None else env
-    if not lean(env) or env.get("AGENT_JUNIE_KEEP_MCP") == "1":
+    home = env.get("USERPROFILE") or env.get("HOME") or str(Path.home())
+    found = dict(_read_mcp(Path(home) / ".junie" / "mcp" / "mcp.json"))
+    if cwd:
+        found.update(_read_mcp(Path(cwd) / ".junie" / "mcp" / "mcp.json"))
+    return found
+
+
+def mcp_flags(cwd="", env=None):
+    """Junie MCP flags for AGENT_JUNIE_LEAN_MCP; [] when unset (every server of the default locations).
+
+    `none` starts no MCP server; `a,b` starts only those, copied from Junie's own config into a private
+    generated location. An unknown name raises ValueError. WHY: each Junie turn otherwise starts its own
+    copy of every configured MCP server (a 65 MB node.exe per task, measured)."""
+    env = os.environ if env is None else env
+    names = [name.strip() for name in str(env.get("AGENT_JUNIE_LEAN_MCP") or "").split(",") if name.strip()]
+    if not names:
         return []
-    return ["--mcp-default-locations=false"]
+    if names == ["none"]:
+        return ["--mcp-default-locations=false"]
+    available = available_mcp_servers(cwd, env)
+    unknown = [name for name in names if name not in available]
+    if unknown:
+        raise ValueError("AGENT_JUNIE_LEAN_MCP names MCP servers Junie does not know here: %s (configured: %s)"
+                         % (", ".join(unknown), ", ".join(sorted(available)) or "none"))
+    text = json.dumps({"mcpServers": {name: available[name] for name in names}}, sort_keys=True)
+    root = Path(env.get("AGENT_CLI_LOGS") or Path.home() / ".claude" / "agent-cli-logs") / "junie-mcp"
+    folder = root / hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+    target = folder / "mcp.json"
+    if not target.is_file():
+        folder.mkdir(parents=True, exist_ok=True)
+        temporary = folder / ("mcp.json.%s.tmp" % os.getpid())
+        fd = os.open(str(temporary), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(text)
+        os.replace(str(temporary), str(target))
+    return ["--mcp-default-locations=false", "--mcp-location=%s" % folder]
 
 
 def max_effort(base, model, env=None, timeout=60):
@@ -303,7 +345,12 @@ def main(argv=None):
     if effort and not options.effort:
         emit({"type": "tool_use", "part": {"tool": "junie", "state": {"input": {
             "note": "effort %s (highest listed for %s)" % (effort, options.model)}}}})
-    argv = build_argv(base, options.cwd, options.model, effort, options.session) + lean_flags(env)
+    try:
+        extra = mcp_flags(options.cwd, env)
+    except ValueError as error:
+        emit({"type": "error", "message": "junie: %s" % error})
+        return 1
+    argv = build_argv(base, options.cwd, options.model, effort, options.session) + extra
     return run(argv, options.cwd, prompt, options.session, env, options.chat_only)
 
 
