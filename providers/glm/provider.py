@@ -33,18 +33,20 @@ def config_dir():
 
 class Provider(BaseProvider):
     engine = "glm"
+    supports_steer = True  # GLM runs through Claude Code; see claude provider
 
     def resolve(self, model="", effort=""):
         aliases = {"": DEFAULT_MODEL, "default": DEFAULT_MODEL, "5.3": DEFAULT_MODEL, "flash": FAST_MODEL,
                    "5.3-flash": FAST_MODEL, "5.2": "glm-5.2", "free": "glm-4.7-flash"}
         return aliases.get(model, model), ""
 
-    def command(self, model, effort, cwd, session="", chat_only=False):
+    def command(self, model, effort, cwd, session="", chat_only=False, steer=False):
         key = coding_plan_key()
         if not key:
             raise ValueError("glm needs a Z.ai API key: set ZAI_API_KEY (a Coding Plan key, or any key for the free -m free model)")
         claude = get_provider("claude")
-        args, env = claude.command(model or DEFAULT_MODEL, "", cwd, session=session, chat_only=chat_only)
+        args, env = claude.command(model or DEFAULT_MODEL, "", cwd, session=session, chat_only=chat_only,
+                                   steer=steer and self.supports_steer)
         directory = config_dir()
         directory.mkdir(parents=True, exist_ok=True)
         fast = FAST_MODEL if (model or DEFAULT_MODEL).startswith("glm-5.3") else (model or DEFAULT_MODEL)

@@ -1,4 +1,5 @@
 """One provider tree, in-process log pump and interruptible watchdog/control polling."""
+import inspect
 import json
 import os
 import signal
@@ -146,6 +147,47 @@ def _errorish(line, event):
     return any(marker in lowered for marker in _ERRORISH)
 
 
+def _spawn_pipe(argv, cwd=None, env=None, terminal=False):
+    """Like process.spawn but stdin=PIPE held open for steering (runtime-only).
+
+    Mirrors spawn's Windows job assignment / POSIX session handling so the
+    process tree, kill and lifetime semantics stay identical; only the
+    stdin source differs (pipe instead of the one-shot prompt file).
+    """
+    from .process import ProcessTree, hidden_kwargs
+    options = hidden_kwargs(terminal, argv[0], console=True)
+    job = None
+    if os.name == "nt":
+        from .windows import Job, ensure_lifetime_job, resume
+        ensure_lifetime_job()
+        job = Job()
+        options["creationflags"] |= 4  # CREATE_SUSPENDED, as in process.spawn
+    else:
+        options["start_new_session"] = True
+    process = None
+    try:
+        process = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                   stderr=subprocess.STDOUT, cwd=cwd, env=env,
+                                   close_fds=True, **options)
+        if job:
+            job.assign(process._handle)
+            resume(process.pid)
+        return ProcessTree(process, job)
+    except BaseException:
+        if process:
+            process.kill()
+            process.wait()
+            for stream in (process.stdin, process.stdout):
+                if stream:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+        if job:
+            job.close()
+        raise
+
+
 class Turn:
     def __init__(self, store, name, provider, model, effort, directory, session, prompt, terminal=False,
                  dialog_source=None, dialog_sequence=None):
@@ -173,6 +215,14 @@ class Turn:
         self.dialog_source = dialog_source
         self.dialog_sequence = dialog_sequence
         self._live_filter = None
+        # Steering channel (claude/glm stream-json stdin held open): only
+        # armed inside run() when the provider accepted steer argv.
+        self._steer_enabled = False
+        self._stdin_lock = threading.Lock()
+        self._stdin_open = False
+        self._dialog_lock = threading.Lock()
+        self._steer_done_at = None
+        self._steer_offset = 0
         self.parent_pid = int(os.environ.get("AGENT_LAUNCHER_PID") or os.getppid())
         if os.name == "nt" and not os.environ.get("AGENT_LAUNCHER_PID"):
             from .windows import processes
@@ -209,6 +259,111 @@ class Turn:
             from .dialog import DialogJournal
             self.dialog = DialogJournal(self.store, self.name)
         return self.dialog
+
+    # -- steering (stream-json stdin kept open) --------------------------
+    def _steer_wanted(self, provider):
+        """Steering is opt-out: AGENT_NO_STEER=1 or provider flag off = one-shot."""
+        if os.environ.get("AGENT_NO_STEER") == "1":
+            return False
+        if getattr(provider, "supports_steer", True) is False:
+            return False
+        return getattr(provider, "engine", "") in ("claude", "glm")
+
+    def _write_user_line(self, text):
+        """One stream-json user line on the open stdin pipe (caller holds lock)."""
+        payload = json.dumps({"type": "user", "message": {"role": "user", "content": [
+            {"type": "text", "text": str(text)}]}}, ensure_ascii=False) + "\n"
+        stdin = self.tree.process.stdin
+        stdin.write(payload.encode("utf-8"))
+        stdin.flush()
+
+    def steer(self, text, sequence=None):
+        """Deliver a follow-up into the live turn WITHOUT killing it.
+
+        Writes one stream-json user line to the provider's still-open stdin
+        and journals a `user` dialog record (source="send", same turn).
+        Returns False when no steer channel is open (stdin closed, process
+        gone, or steering disabled) so the caller can fall back to
+        interrupt/queue.
+        """
+        with self._stdin_lock:
+            if not self._steer_enabled or not self._stdin_open or self.tree is None:
+                return False
+            process = self.tree.process
+            if process.stdin is None or process.poll() is not None:
+                return False
+            try:
+                self._write_user_line(text)
+            except (OSError, ValueError):
+                self._stdin_open = False
+                return False
+            self._steer_done_at = None
+        with self._dialog_lock:
+            try:
+                journal = self._ensure_dialog()
+                journal.flush()  # the steered user line breaks the previous text block
+                journal.user(text, source="send", sequence=sequence)
+            except Exception:
+                pass
+        return True
+
+    def finish_steer(self):
+        """Close the provider stdin (EOF): the provider exits after its turn."""
+        with self._stdin_lock:
+            stdin = self.tree.process.stdin if self.tree is not None else None
+            if stdin is not None and self._stdin_open:
+                try:
+                    stdin.close()
+                except (OSError, ValueError):
+                    pass
+            self._stdin_open = False
+
+    # Back-compat/public alias used by tests and future CORE wiring.
+    close_stdin = finish_steer
+
+    def _drain_steer_queue(self):
+        """Consume complete NAME.steer.jsonl lines: {"text": str, "sequence": int|null}.
+
+        CORE/send (another process) appends one JSON object per line; the
+        owner loop drains them here. A line is consumed only when steer()
+        succeeds; a torn trailing line stays for the next poll, an invalid
+        complete line is skipped so it cannot head-of-line block the queue.
+        """
+        path = self.store.path(self.name, ".steer.jsonl")
+        try:
+            size = path.stat().st_size
+        except OSError:
+            return 0
+        if size < self._steer_offset:
+            self._steer_offset = 0
+        if size == self._steer_offset:
+            return 0
+        try:
+            with path.open("rb") as stream:
+                stream.seek(self._steer_offset)
+                data = stream.read()
+        except OSError:
+            return 0
+        complete = data.split(b"\n")[:-1]  # last piece is partial (or b"" at EOF)
+        consumed = 0
+        advance = 0
+        for raw in complete:
+            advance += len(raw) + 1
+            if not raw.strip():
+                continue
+            try:
+                request = json.loads(raw.decode("utf-8"))
+                text = request["text"]
+                if not isinstance(text, str):
+                    raise ValueError("steer text must be a string")
+            except (ValueError, KeyError, TypeError, UnicodeError):
+                continue  # skip invalid complete line (documented above)
+            if not self.steer(text, sequence=request.get("sequence")):
+                advance -= len(raw) + 1
+                break
+            consumed += 1
+        self._steer_offset += advance
+        return consumed
 
     def _write_live(self, output_filter=None, activity=None, force=False):
         """Heartbeat fields to NAME.live.json: no lock, no fsync, >=1s cadence.
@@ -276,6 +431,8 @@ class Turn:
             except ValueError:
                 event, parsed = None, False
         fragments = output_filter.feed(line, event if parsed else None)
+        if parsed and isinstance(event, dict) and event.get("type") == "result":
+            self._steer_done_at = time.monotonic()
         # Codex's parser owns the retry/terminal distinction. In particular, a
         # Reconnecting 5/5 notice still announces an attempt, not its outcome.
         # Only error-shaped lines pay for failure classification.
@@ -295,7 +452,8 @@ class Turn:
             self.last_activity = "%s %s" % (kind, detail)
             log.write("[agent-activity] " + self.last_activity + "\n")
         try:
-            self._ensure_dialog().feed(output_filter.last_event, line)
+            with self._dialog_lock:
+                self._ensure_dialog().feed(output_filter.last_event, line)
         except Exception:
             pass  # the dialog journal must never break a provider turn
         sid = output_filter.session
@@ -322,8 +480,18 @@ class Turn:
             manifest = profiles.validate(self.name)
             private_env = profiles.environment(self.name, os.environ)
             provider = private_provider(provider, private_env, pinned_argv(meta, manifest))
-        argv, overrides = provider.command(self.model, self.effort, self.directory,
-                                               session=self.session, chat_only=os.environ.get("AGENT_CHAT_ONLY") == "1")
+        steer_mode = self._steer_wanted(provider)
+        command_kwargs = dict(session=self.session, chat_only=os.environ.get("AGENT_CHAT_ONLY") == "1")
+        if steer_mode:
+            try:
+                params = inspect.signature(provider.command).parameters
+            except (TypeError, ValueError):
+                params = {}
+            if "steer" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+                command_kwargs["steer"] = True
+            else:
+                steer_mode = False  # provider cannot do stream-json input: one-shot fallback
+        argv, overrides = provider.command(self.model, self.effort, self.directory, **command_kwargs)
         env = dict(private_env if profile_root else os.environ, PYTHONIOENCODING="utf-8", PYTHONUTF8="1",
                    PWD=self.directory, AGENT_ACTIVITY_FILE=str(self.store.path(self.name, ".activity.jsonl")), AGENT_TASK=self.name)
         env.update(child_lineage(self.name))
@@ -351,7 +519,12 @@ class Turn:
                 self.apply_control_locked(meta)
                 if self.action:
                     return 130, output_filter, self.action, self.reason, self.by
-                self.tree = spawn(argv, str(prompt_path), self.directory, env, terminal=self.terminal)
+                if steer_mode:
+                    self.tree = _spawn_pipe(argv, self.directory, env, terminal=self.terminal)
+                    self._steer_enabled = True
+                    self._stdin_open = True
+                else:
+                    self.tree = spawn(argv, str(prompt_path), self.directory, env, terminal=self.terminal)
             for sig in signals:
                 signal.signal(sig, self._signal)
             self.store.update(self.name, provider_pid=self.tree.pid, provider_start=self.tree.stamp,
@@ -362,6 +535,14 @@ class Turn:
                     generation=meta.get("generation"), parent=meta.get("parent", ""),
                     owner_pid=meta.get("pid"), owner_start=meta.get("pid_start"),
                     provider_pid=self.tree.pid, provider_start=self.tree.stamp)))
+            if steer_mode:
+                try:
+                    with self._stdin_lock:
+                        self._write_user_line(self.prompt)
+                        self._steer_done_at = None
+                except (OSError, ValueError):
+                    self._steer_enabled = False
+                    self._stdin_open = False
             heartbeat = ToolHeartbeat(self.provider.engine, self.tree.pid)
             from .logs import TailWriter, enabled, record_digest
             with TailWriter(self.store.path(self.name, ".log"), enabled(self.store.read(self.name).get("keep_logs", "0"))) as log:
@@ -384,6 +565,13 @@ class Turn:
                     if self.action:
                         self.tree.kill()
                         break
+                    if steer_mode:
+                        self._drain_steer_queue()
+                        if (self._stdin_open and self._steer_done_at is not None
+                                and now - self._steer_done_at >= number_env("AGENT_STEER_CLOSE_GRACE_SEC", 1.0)):
+                            # Turn output finished and no steered line arrived
+                            # within the grace window: EOF so the provider exits.
+                            self.finish_steer()
                     elapsed = now - started
                     activity = heartbeat.poll()
                     if activity:
@@ -437,6 +625,10 @@ class Turn:
                 code = self.tree.process.returncode or 0
             return code, output_filter, self.action, self.reason, self.by
         finally:
+            try:
+                self.finish_steer()
+            except Exception:
+                pass
             if self.dialog is not None and os.environ.get("AGENT_DIALOG_TURN_END", "1") != "0":
                 try:
                     dialog_exit = code or (130 if self.action == "stop" else 0)
@@ -448,8 +640,9 @@ class Turn:
                         dialog_state = "error"
                     else:
                         dialog_state = "done"
-                    self.dialog.turn_end(dialog_state, dialog_exit,
-                                         self.reason or ("provider exited %s" % dialog_exit if dialog_exit else ""))
+                    with self._dialog_lock:
+                        self.dialog.turn_end(dialog_state, dialog_exit,
+                                             self.reason or ("provider exited %s" % dialog_exit if dialog_exit else ""))
                     self._write_live(output_filter, force=True)
                 except Exception:
                     pass  # the dialog journal must never break turn teardown
