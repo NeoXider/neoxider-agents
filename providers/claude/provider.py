@@ -75,9 +75,38 @@ class Provider(BaseProvider):
             args += ["--permission-mode", "acceptEdits", "--strict-mcp-config", "--tools", ""]
         else:
             args += shlex.split(os.environ.get("AGENT_CLAUDE_PERMISSION") or "--dangerously-skip-permissions")
+            args += self.lean_args()
         if os.environ.get("AGENT_STREAM_TEXT") != "0":
             args += ["--output-format", "stream-json", "--include-partial-messages", "--verbose"]
-        return args, {"PYTHONIOENCODING": "utf-8"}
+        env = {"PYTHONIOENCODING": "utf-8"}
+        if not chat_only and self.lean_args() and "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC" not in os.environ:
+            # Autoupdater, telemetry and error reporting off for lean workers: about 5% less memory, measured.
+            env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] = "1"
+        return args, env
+
+    @staticmethod
+    def lean_args():
+        """Per-process trimming for worker turns (opt-in AGENT_CLAUDE_LEAN=1|max), [] when off.
+
+        Claude Code has no shared server, so every task pays for its own claude process plus whatever
+        that process loads. Lean workers start no MCP servers (`--strict-mcp-config` with an empty
+        `--mcp-config`, or AGENT_CLAUDE_MCP_CONFIG), read only project/local settings (no user-level
+        plugins, hooks or env; AGENT_CLAUDE_SETTING_SOURCES overrides) and run no hooks
+        (AGENT_CLAUDE_KEEP_HOOKS=1 keeps them). `max` also disables skills and slash commands. `--bare`
+        is not used: it refuses OAuth/subscription logins."""
+        level = os.environ.get("AGENT_CLAUDE_LEAN", "").strip().lower()
+        if level in ("", "0", "off", "false", "no"):
+            return []
+        args = ["--strict-mcp-config", "--mcp-config",
+                os.environ.get("AGENT_CLAUDE_MCP_CONFIG", "").strip() or '{"mcpServers":{}}']
+        sources = os.environ.get("AGENT_CLAUDE_SETTING_SOURCES", "project,local").strip()
+        if sources:
+            args += ["--setting-sources", sources]
+        if os.environ.get("AGENT_CLAUDE_KEEP_HOOKS") != "1":
+            args += ["--settings", '{"disableAllHooks":true}']
+        if level == "max":
+            args += ["--disable-slash-commands"]
+        return args
 
     def doctor(self):
         info = super().doctor()
