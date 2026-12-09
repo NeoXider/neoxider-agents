@@ -6,6 +6,8 @@ All notable changes to this project are documented here. Format follows
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-09
+
 ### Wave nxa1 (2026-12-09): stable at hundreds of agents, clean workdirs, handoff between harnesses
 
 Built in `/teams` mode by four teams on `openrouter/meta/muse-ember-1.1:free`, from a Fable 5.2 audit of HEAD `4f8be14`.
