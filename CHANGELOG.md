@@ -6,6 +6,54 @@ All notable changes to this project are documented here. Format follows
 
 ## [Unreleased]
 
+### Wave nxa1 (2026-12-09): stable at hundreds of agents, clean workdirs, handoff between harnesses
+
+Built in `/teams` mode by four teams on `openrouter/meta/muse-ember-1.1:free`, from a Fable 5.2 audit of HEAD `4f8be14`.
+
+- **Follow-ups reach every harness without an error.** `send` on a live task steers into the running turn where the
+  engine allows it (Claude, GLM: stream-json input, the step is not killed; `steered (#N)`), else interrupts and resumes
+  (Codex, OpenCode, Kimi, Devin), else queues for the end of the turn (Junie, Gemini, or before the session id exists:
+  `queued (#N) task=NAME delivers when the current turn ends`). Before, Junie and Gemini refused with an error.
+  `--interrupt` forces an interrupt (`--now` is its alias); `AGENT_NO_STEER=1` disables steering. A send no longer reports
+  "could not confirm" after the message is durably queued; a send to an orphaned task stops the orphan first instead of
+  starting a second provider on the same session; re-running a name with undelivered messages is refused; `stop` waits for
+  a live owner to record its own stop. Tests: `tests/test_send_semantics.py`, `tests/test_steering.py`.
+- **Nothing lands in the project root.** Workers keep notes, logs and captured output in
+  `<workdir>/.neoxider_agents/scratch/<task>/`; the folder carries a `*` `.gitignore`, and also holds `progress/`
+  (opt-in `--progress`, was `PROGRESS.<task>.md` in the root), `handoff/`, `waves/<wave>/` and `ledger/<task>/`.
+  `neoxider workspace tidy DIR` moves old `PROGRESS.*.md` files in. OpenCode chat-only runs stage `<cwd>/opencode.json`
+  for the turn only when it is absent and remove it afterwards (OpenCode 2.4.0 reads agents only from that file).
+  The stray `bin/%SystemDrive%/` folder came from a child environment without `SystemDrive`; the allow-list now keeps
+  the Windows system variables. Tests: `tests/test_workspace.py`, `tests/test_ux_storage.py`, `tests/test_launchers.py`.
+- **Scale.** Launches check an active-task registry instead of scanning every task ever created (ownership check 4.8 ms
+  on a 2,000-task store, was about 3.7 s); `status --active`/`top` take no workspace snapshot; `wait` uses a native process
+  snapshot and is observe-only (`--own` keeps the old ownership); git baselines are a `write-tree` (no file copies; the
+  owner's store held 5 GB of copies), non-git ones share a content-addressed blob store with GC; heartbeat fields moved to
+  `NAME.live.json` (meta is rewritten only on state changes: 2 writes/s per streaming agent -> 0); activity rows are
+  coalesced through a kept-open writer; admission control `AGENT_MAX_RUNNING` / `config set max_running N` queues extra
+  tasks (`state=queued`). Dead owners are reconciled to `stopped` once instead of being re-read forever.
+  Tests: `tests/test_scale.py`, `tests/test_cleanup.py`.
+- **Disk space.** `neoxider clean --space` reports the state dir by kind (baselines, raw logs, activity, journals,
+  leftovers); `--free` deletes the chosen kinds for settled tasks (never live tasks or undelivered inboxes; journals only
+  when chosen). Auto-clean is off by default: `AGENT_AUTO_CLEAN_DAYS` or `config set auto_clean_days N`, at most once per
+  hour, keeping meta, answer and the dialog journal. Tests: `tests/test_space_cli.py`, `tests/test_config_keys.py`.
+- **Stable chat.** Each task writes `NAME.dialog.jsonl`, an append-only conversation journal that survives raw-log
+  trimming; the GUI fetches only new records (`/api/dialog?after=`) and reconciles the DOM by key, so streaming no longer
+  flickers, loses selection or jumps; tool calls, thinking and the activity log stay collapsed; user bubbles drop the
+  wrapper suffixes; a sent message shows at once and keeps its text until accepted; the send button says whether it
+  steers, interrupts or delivers after the turn. Fleet lists live tasks first without the 2,000-entry cap; `/api/tasks`
+  pages with an ETag; every request checks the Host header in tokenless loopback mode. Storage panel: sizes, dry-run
+  preview, free, auto-clean setting.
+- **Session handoff between harnesses and models.** `neoxider handoff SOURCE --to ENGINE[/MODEL[/EFFORT]]` (or
+  `--session ID` for a Claude Code or Codex session) writes a budgeted file to `.neoxider_agents/handoff/` (source pointer,
+  objective, the last 30 user and agent messages without tool noise, changed files, git state, undelivered messages) and
+  starts the new task with a short prompt that points at it; both tasks are linked. GUI: Transfer… in the chat header.
+  Tests: `tests/test_handoff.py`.
+- **`/ultra` and `/teams`.** Command files under `commands/` (Claude Code, OpenCode); the skill description names both
+  triggers; teams mode documents the lead mechanics measured in this wave (detached `fan`, poll `status`, keep the turn
+  alive, brief and REPORT templates, canary team, quota pause, numeric stop rules); `swarm plan` estimates from measured
+  runs; scripted `ultra run` is marked not implemented.
+
 - **Teams mode (`/teams`): lead-orchestrated squads.** A new standing mode in SKILL.md + `docs/TEAMS_MODE.md`: the root orchestrator owns the objective, cross-team contracts and shared gates, launches one **team lead** per team (default 5 teams × GD/Designer/QA/Developer×2), and each lead orchestrates its members via mailbox briefs and `send`, deciding in-team questions itself. Codifies the measured rules of the 2026-12-09 live run: delegated decision authority (centralization idled 3 of 5 leads), always-busy staffing with honest named gates only, mailbox-file reports (chat-only reports are a procedural FAIL), per-wave reviewer/verifier gates, and the single-checkout `--strict-owns` override of the worktree default. Trigger phrases: `/teams <objective>`, `teams: <objective>`, "teams mode", "режим команд".
 
 - **Silence watchdog is opt-in.** `AGENT_SILENCE_SEC` defaults to `0` for native and legacy launches. Fleet shows quiet live tasks as running while the watchdog is off.
