@@ -42,14 +42,35 @@ def helper_source():
         return "local fallback handoff_dir() in handoff.py (workspace.py absent)"
 
 
+KNOWN_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
+
+
+def _provider_efforts(engine):
+    try:
+        from .providers import provider_info
+        listed = (provider_info().get(engine) or {}).get("efforts") or []
+    except Exception:
+        return ()
+    return tuple(str(item).lower() for item in listed if item)
+
+
 def parse_to(value, opts):
-    """--to ENGINE[/MODEL[/EFFORT]]; -e/-m/-f aliases fill anything --to leaves empty."""
+    """--to ENGINE[/MODEL[/EFFORT]]; -e/-m/-f aliases fill anything --to leaves empty.
+
+    Model ids may contain slashes (e.g. opencode/openrouter/meta/muse-ember-1.1:free/max):
+    engine is the first segment, effort is the LAST segment only when it is a known
+    effort word (base set plus the target provider descriptor's efforts), and the
+    model is everything between, joined with "/".
+    """
     engine = model = effort = ""
     if value:
-        parts = str(value).split("/", 2)
+        parts = str(value).split("/")
         engine = parts[0] or ""
-        model = parts[1] if len(parts) > 1 else ""
-        effort = parts[2] if len(parts) > 2 else ""
+        if len(parts) >= 3 and parts[-1].lower() in KNOWN_EFFORTS + _provider_efforts(engine):
+            effort = parts[-1]
+            model = "/".join(parts[1:-1])
+        elif len(parts) > 1:
+            model = "/".join(parts[1:])
     engine = engine or opts.get("engine") or ""
     model = model or opts.get("model") or ""
     effort = effort or opts.get("effort") or ""

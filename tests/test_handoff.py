@@ -31,6 +31,30 @@ def run_cli(argv):
     return code, out.getvalue(), err.getvalue()
 
 
+class ParseToTests(unittest.TestCase):
+    def test_model_with_slashes_and_effort(self):
+        self.assertEqual(handoff.parse_to("opencode/openrouter/meta/muse-ember-1.1:free/max", {}),
+                         ("opencode", "openrouter/meta/muse-ember-1.1:free", "max"))
+
+    def test_model_with_slashes_no_effort(self):
+        self.assertEqual(handoff.parse_to("opencode/openrouter/meta/muse-ember-1.1:free", {}),
+                         ("opencode", "openrouter/meta/muse-ember-1.1:free", ""))
+
+    def test_simple_model_and_effort(self):
+        self.assertEqual(handoff.parse_to("codex/gpt-6.2-sol/high", {}), ("codex", "gpt-6.2-sol", "high"))
+
+    def test_engine_only_and_empty_model(self):
+        self.assertEqual(handoff.parse_to("claude", {}), ("claude", "", ""))
+        self.assertEqual(handoff.parse_to("claude//high", {}), ("claude", "", "high"))
+
+    def test_aliases_fill_empty_parts(self):
+        self.assertEqual(handoff.parse_to("opencode/openrouter/meta/muse-ember-1.1:free",
+                                          {"effort": "low"}),
+                         ("opencode", "openrouter/meta/muse-ember-1.1:free", "low"))
+        self.assertEqual(handoff.parse_to("", {"engine": "codex", "model": "gpt-x", "effort": "high"}),
+                         ("codex", "gpt-x", "high"))
+
+
 class HandoffTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(tempfile.mkdtemp(prefix="neoxider-handoff-"))
