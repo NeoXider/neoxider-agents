@@ -9,12 +9,12 @@ ROOT = Path(__file__).resolve().parent.parent
 COMMON = {"-e": "engine", "--engine": "engine", "-m": "model", "--model": "model", "-f": "effort", "--effort": "effort", "-C": "dir", "--dir": "dir", "-t": "name", "--task": "name", "-P": "parent", "--parent": "parent", "--prompt-file": "prompt_file", "-p": "prompt_file", "--owns": "owns"}
 SWITCHES = {"--progress", "--no-progress", "--no-terse", "-v", "--verbose", "--terminal", "--log", "--strict-owns", "--notify"}
 COMMANDS = {
-    "run": "[-e ENGINE] [-m MODEL] [-f EFFORT] [-C DIR] [-t NAME] [--progress] [-v] [--log] [--owns GLOBS] [--strict-owns] [--notify] (TEXT | -p FILE | -)",
+    "run": "[-e ENGINE] [-m MODEL] [-f EFFORT] [-C DIR] [-t NAME] [--detach] [--progress] [-v] [--log] [--owns GLOBS] [--strict-owns] [--notify] (TEXT | -p FILE | -)",
     "ask": "[-e ENGINE] [-m MODEL] [-f EFFORT] [-C DIR] [-t NAME] (TEXT | -p FILE | -); prints only the final answer",
     "fan": "[-e ENGINE] [-m MODEL] [-f EFFORT] [-C DIR] [-t BASE] TEXT...",
-    "reply": "NAME [--now | --interrupt | --queue | --if-running] [-e ENGINE] [-m MODEL] [-f EFFORT] [-C DIR] (TEXT | --prompt-file F) | --flush NAME [--now [--sequence N]]",
-    "send": "NAME [--now | --interrupt | --queue | --if-running] [-e ENGINE] [-m MODEL] [-f EFFORT] [-C DIR] (TEXT | --prompt-file F) | --flush NAME [--now [--sequence N]]",
-    "stop": "NAME|GLOB... | --all-mine", "restart": "NAME [TEXT | --prompt-file F] [--fresh] [-C DIR]",
+    "reply": "NAME [--now | --interrupt | --queue | --if-running] [--detach] [-e ENGINE] [-m MODEL] [-f EFFORT] [-C DIR] (TEXT | --prompt-file F) | --flush NAME [--now [--sequence N]]",
+    "send": "NAME [--now | --interrupt | --queue | --if-running] [--detach] [-e ENGINE] [-m MODEL] [-f EFFORT] [-C DIR] (TEXT | --prompt-file F) | --flush NAME [--now [--sequence N]]",
+    "stop": "NAME|GLOB... | --all-mine", "restart": "NAME [TEXT | --prompt-file F] [--fresh] [--detach] [-C DIR]",
     "peek": "NAME [-n N] [-f] [--raw]", "watch": "NAME [-n N] [--raw] (follow activity with status)", "log": "[NAME] [-f] [-n N] [-l]",
     "last": "[NAME]", "result": "[NAME] [--json]",
     "transcript": "(NAME | --session PATH_OR_ID [-e claude|codex]) [-n N] [--role all|user|assistant] [--md|--json] [--max-chars N] [--out FILE]  (ordered prompts, follow-ups and answers; hand a session to another agent)",
@@ -53,6 +53,10 @@ def usage(command=""):
         if command in ("run", "ask", "fan", "test-api"):
             print("Defaults: current directory; prompt slug + 4-character id; configured or installed engine; provider model/effort.")
             print("Progress off, quiet output and bounded ephemeral raw logs. Use --progress, -v and --log to opt in. --debug shows tracebacks.")
+        if command in ("run", "send", "reply", "restart"):
+            print("Without --detach, run (and send/restart to a settled task) owns the turn in this process and blocks")
+            print("until it settles; a send to a running task returns immediately. --detach spawns the owner detached")
+            print("(like fan), prints its pid and returns after launch — for launching several tasks from one script.")
         if command == "config":
             print("Config: AGENT_CONFIG, else %APPDATA%/neoxider-agents/config.json on Windows; ~/.config/neoxider-agents/config.json elsewhere.")
         if command in ("swarm", "ultra"):
@@ -123,6 +127,8 @@ def parse(command, argv):
         switches.update(("--dry-run", "-n", "--json", "--force", "--watch"))
         operands.update({"--state": "state", "--stale": "stale", "--cooldown": "cooldown", "--max-attempts": "max_attempts",
                          "--within": "within", "--limit": "limit", "--interval": "interval", "--message": "message"})
+    if command in ("run", "reply", "send", "restart"):
+        switches.add("--detach")
     if command == "restart":
         switches.add("--fresh")
     if command == "test-api":
@@ -296,6 +302,33 @@ def task_name(store, prompt):
     raise ValueError("could not reserve a task name; choose an explicit unique name with -t NAME")
 
 
+def _detach_wanted(opts):
+    """--detach honored only at the outer launcher; the detached child (AGENT_DETACHED=1) owns in-process."""
+    return bool(opts.get("--detach")) and os.environ.get("AGENT_DETACHED") != "1"
+
+
+def _launch_detached(store, name, argv, opts):
+    """Spawn the foreground owner (run/send/restart child argv) detached, fan-style; return 0 at once."""
+    from .fan import spawn_detached
+    keep_output = bool(opts.get("--log")) or os.environ.get("AGENT_KEEP_LOGS") == "1"
+    process = spawn_detached(store, name, argv, keep_output)
+    print("[agent.sh] ⇉ launched %s detached (pid %s)" % (name, process.pid), file=sys.stderr)
+    return 0
+
+
+def _detach_common_argv(opts, flags=()):
+    argv = []
+    for key, flag in (("engine", "-e"), ("model", "-m"), ("effort", "-f"), ("dir", "-C"), ("parent", "-P")):
+        if opts.get(key):
+            argv += [flag, opts[key]]
+    if opts.get("owns"):
+        argv += ["--owns", opts["owns"]]
+    for flag in flags:
+        if opts.get(flag):
+            argv.append(flag)
+    return argv
+
+
 def dispatch(command, opts, args, store):
     if command == "swarm":
         from .swarm import command as swarm
@@ -419,6 +452,21 @@ def dispatch(command, opts, args, store):
         if command == "restart":
             if not ref:
                 raise ValueError("restart needs NAME [TEXT]")
+            if _detach_wanted(opts):
+                from .state import atomic_write
+                name = store.resolve(ref)
+                argv = ["restart", name] + _detach_common_argv(opts)
+                if opts.get("--fresh"):
+                    argv.append("--fresh")
+                if text:
+                    prompt_file = store.path(name, ".fan.prompt")
+                    atomic_write(prompt_file, text)
+                    argv += ["--prompt-file", str(prompt_file)]
+                if opts.get("--reviewed"):
+                    argv.append("--reviewed")
+                if opts.get("reviewed_report_sha"):
+                    argv += ["--reviewed-report-sha", opts["reviewed_report_sha"]]
+                return _launch_detached(store, name, argv, opts)
             return lifecycle.restart(store, ref, text, opts)
         if opts.get("--flush"):
             if text or len(args) != 1:
@@ -435,6 +483,43 @@ def dispatch(command, opts, args, store):
             if not opts.get("--flush") or not opts.get("--now") or not re.fullmatch(r"[1-9][0-9]{0,15}", value):
                 raise ValueError("--sequence needs a positive inbox number and --flush --now")
             opts["sequence"] = int(value)
+        if _detach_wanted(opts) and ref:
+            # A send to a running task returns at once in-process; only a settled/error task would
+            # block here as its owner — spawn that owner detached instead (see usage note).
+            name = store.resolve(ref)
+            state = lifecycle.effective(store, name) if store.read(name) else ""
+            if state not in ("running", "idle"):
+                from .state import atomic_write
+                flush = opts.get("--flush")
+                explicit_now = bool(opts.get("--now") or opts.get("--interrupt"))
+                selected = opts.get("sequence")
+                argv = ["send", name]
+                if flush:
+                    argv.append("--flush")
+                    if explicit_now:
+                        argv.append("--now")
+                    if selected:
+                        argv += ["--sequence", str(selected)]
+                else:
+                    prompt_file = store.path(name, ".fan.prompt")
+                    atomic_write(prompt_file, text)
+                    argv += ["--prompt-file", str(prompt_file)]
+                    if explicit_now:
+                        argv.append("--now")
+                    elif opts.get("--queue"):
+                        argv.append("--queue")
+                    elif opts.get("--if-running"):
+                        argv.append("--if-running")
+                    if opts.get("--pending-only"):
+                        argv.append("--pending-only")
+                    if opts.get("message_id"):
+                        argv += ["--message-id", opts["message_id"]]
+                argv += _detach_common_argv(opts)
+                if opts.get("--reviewed"):
+                    argv.append("--reviewed")
+                if opts.get("reviewed_report_sha"):
+                    argv += ["--reviewed-report-sha", opts["reviewed_report_sha"]]
+                return _launch_detached(store, name, argv, opts)
         return lifecycle.send(store, ref, text, opts)
     if command in ("run", "ask", "test-api", "fan"):
         from .config import launch_options
@@ -474,6 +559,27 @@ def dispatch(command, opts, args, store):
             name, reservation = task_name(store, prompt)
         valid_name(name)
         opts["name"] = name
+        if _detach_wanted(opts):
+            if opts.get("terminal") or opts.get("--terminal"):
+                raise ValueError("run: --detach cannot combine with --terminal")
+            from .state import atomic_write
+            prompt_file = store.path(name, ".fan.prompt")
+            atomic_write(prompt_file, prompt)
+            argv = ["run", "-t", name]
+            argv += _detach_common_argv(opts, flags=("--no-progress", "--no-terse", "--verbose", "--progress",
+                                                     "--log", "--notify", "--strict-owns", "-v"))
+            if opts.get("--isolate-runtime"):
+                argv.append("--isolate-runtime")
+            for key, flag in (("runtime_profile_root", "--runtime-profile-root"),
+                              ("credential_env_keys", "--credential-env-keys"), ("hard_cost_cap", "--hard-cost-cap")):
+                if opts.get(key):
+                    argv += [flag, opts[key]]
+            argv += ["--prompt-file", str(prompt_file)]
+            try:
+                return _launch_detached(store, name, argv, opts)
+            finally:
+                if reservation:
+                    reservation.unlink(missing_ok=True)
         try:
             code = lifecycle.run(store, name, prompt, opts)
         finally:

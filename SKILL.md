@@ -212,6 +212,11 @@ notification, so the user sees nothing. If you already launched that way, attach
 
 - Start `& $SK run ...` (or `wait <name>`) on Windows or `bash "$SK" run ...` on POSIX using your harness's tracked background job. The command blocks until the
   agent finishes and prints its final answer, so the notification carries the result.
+- Plain `run` (and `send`/`restart` to a *settled* task) owns the turn in-process and blocks until
+  it settles; a `send` to a *running* task returns immediately. When one script must launch several
+  workers sequentially, add `--detach` to `run`/`send`/`reply`/`restart`: the owner is spawned
+  detached (the `fan` wrapper mechanism), the command prints its pid and returns after launch —
+  then track completion with one `wait` job as above.
 - PowerShell's leading `&` is the call operator, not Bash background syntax. Detached POSIX
   `&`/`nohup` alone provides no tracked completion notification; retain a harness handle.
 - For a `fan` wave, follow it with one tracked named `wait name-01 name-02 ...`; retain the

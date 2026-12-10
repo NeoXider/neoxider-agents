@@ -786,11 +786,15 @@ class Classification(unittest.TestCase):
         for text in ('{"type": "provider.transport", "message": "Can\'t reach opencode.ai"}',
                      "getaddrinfo ENOTFOUND opencode.ai", "ECONNRESET: The socket connection was closed unexpectedly",
                      "fetch failed", "connection reset by peer", "EAI_AGAIN",
-                     "Reconnecting... waiting for network (Connection failed: error sending request)"):
+                     "Reconnecting... waiting for network (Connection failed: error sending request)",
+                     "OpenCode server unreachable: POST /api/session/ses_x/prompt: timed out",
+                     '{"type": "provider.no-route", "message": "Model unavailable: openrouter/meta/muse-ember-1.1:free"}',
+                     "no available provider for model (temporarily unavailable)"):
             self.assertTrue(transport_retry_reason(text), text)
         for text in ("", None, "usage limit reached", "401 unauthorized ECONNRESET", "rate limit; fetch failed",
                      "model foo/bar not found", "provider returned an empty answer",
-                     "error sending request: HTTP 401", "error sending request: 429 Too Many Requests"):
+                     "error sending request: HTTP 401", "error sending request: 429 Too Many Requests",
+                     "unauthorized provider.no-route", "payment required; server unreachable"):
             self.assertEqual(transport_retry_reason(text), "", text)
 
     def test_opencode_retry_policy(self):

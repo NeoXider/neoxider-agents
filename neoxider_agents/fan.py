@@ -137,6 +137,21 @@ def await_activity(store, record, timeout):
         Event().wait(0.1)
 
 
+def spawn_detached(store, name, argv, keep_output=False):
+    """Start one foreground owner (``agent.py run|send|restart ...``) as a detached child.
+
+    The child re-enters the CLI with AGENT_DETACHED=1 so its own --detach handling stays out of
+    the way; output goes to the task launcher log or DEVNULL, exactly like a fan wave child.
+    Returns the Popen handle; the caller prints and returns without waiting for the turn."""
+    output = open(store.path(name, ".launcher.log"), "wb") if keep_output else open(os.devnull, "wb")
+    try:
+        return subprocess.Popen([sys.executable, str(ROOT / "agent.py"), *argv], stdin=subprocess.DEVNULL,
+                                env={**os.environ, "AGENT_DETACHED": "1", "AGENT_LAUNCHER_PID": ""},
+                                stdout=output, stderr=subprocess.STDOUT, close_fds=True, **hidden_kwargs())
+    finally:
+        output.close()
+
+
 def fan(store, base, prompts, opts):
     if not prompts:
         raise ValueError("fan: needs >=1 prompt")
@@ -174,15 +189,9 @@ def fan(store, base, prompts, opts):
         atomic_write(prompt_file, prompt)
         argv += ["--prompt-file", str(prompt_file)]
         keep_output = opts.get("--log") or os.environ.get("AGENT_KEEP_LOGS") == "1"
-        output = open(store.path(name, ".launcher.log"), "wb") if keep_output else open(os.devnull, "wb")
         since = time.time()
         generation = (read_meta(store.path(name, ".meta")) or {}).get("generation", "")
-        try:
-            process = subprocess.Popen([sys.executable, str(ROOT / "agent.py"), *argv], stdin=subprocess.DEVNULL,
-                                       env={**os.environ, "AGENT_DETACHED": "1", "AGENT_LAUNCHER_PID": ""},
-                                       stdout=output, stderr=subprocess.STDOUT, close_fds=True, **hidden_kwargs())
-        finally:
-            output.close()
+        process = spawn_detached(store, name, argv, keep_output)
         names.append(name)
         launched.append({"name": name, "process": process, "stamp": pid_stamp(process.pid),
                          "since": since, "generation": generation})

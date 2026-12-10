@@ -619,8 +619,17 @@ TRANSPORT = re.compile(
     r"provider\.transport|ECONNRESET|ECONNREFUSED|ECONNABORTED|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|ENETUNREACH"
     r"|EHOSTUNREACH|EPIPE|socket hang up|socket connection was closed|fetch failed|network error"
     r"|can't reach|getaddrinfo|dns error|tls handshake|connection (?:reset|closed|aborted|refused)"
-    r"|reconnecting\.\.\. waiting for network \(|error sending request"
+    r"|reconnecting\.\.\. waiting for network \(|error sending request|server unreachable|timed out"
+    r"|request timeout|deadline exceeded"
     r"|no such host is known|name or service not known|workspace routing discovery (?:timed out|failed)", re.I)
+# A free-pool route that momentarily has no provider behind a model it does list: the same
+# "Model unavailable" wording a typo'd model gets, but typed provider.no-route / unreachable /
+# temporarily-unavailable — gone minutes later, unlike an unknown model name (stays terminal).
+TRANSIENT_ROUTE = re.compile(
+    r"provider\.no-route|no available provider|temporarily unavailable|server unreachable", re.I)
+ROUTE_FATAL = re.compile(
+    r"unauthorized|invalid api key|authentication|forbidden|payment required"
+    r"|insufficient (?:quota|credit)|quota exceeded", re.I)
 NOT_TRANSPORT = re.compile(
     r"unauthorized|invalid api key|authentication|forbidden|payment required|insufficient (?:quota|credit)"
     r"|quota exceeded|usage limit|rate.?limit|model .*(?:not found|unavailable|unknown)|context window"
@@ -636,6 +645,8 @@ def transport_retry_reason(text):
     provider error stays terminal for everything else (quota, auth, an unknown model); only a fault of the
     network path between this machine and the provider is retried."""
     text = text or ""
+    if TRANSIENT_ROUTE.search(text) and not ROUTE_FATAL.search(text):
+        return "transient network transport failure"
     if not TRANSPORT.search(text) or NOT_TRANSPORT.search(text):
         return ""
     return "transient network transport failure"
