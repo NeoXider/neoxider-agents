@@ -5,6 +5,13 @@ description: Delegate and coordinate CLI coding workers through neoxider launche
 
 # CLI Subagents (Codex Orchestration)
 
+## Post-merge cleanup
+
+When coordinating changes in the neoxider-agents repository, include the
+[post-merge cleanup rules](AGENTS.md#post-merge-cleanup) in every brief that
+authorizes a merge. The coordinator verifies cleanup immediately after the
+merge checks pass.
+
 ## Decide whether to create a worker
 
 Before creating any native or CLI subagent, estimate the useful hands-on work in its

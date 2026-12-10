@@ -11,6 +11,12 @@ reference, model-alias tables, the question-detection heuristic, and known trade
 — it's the canonical operating manual and takes precedence over this file if anything
 here goes stale.
 
+## Post-merge cleanup
+
+Follow the [post-merge cleanup rules](AGENTS.md#post-merge-cleanup) after the
+merge checks pass. Clean up the merged branch, worktree, and temporary copies
+in the same step and verify local and remote state.
+
 ## Model discovery and explicit probes
 
 Use `neoxider models -e opencode --provider opencode --json` for advertised capabilities,

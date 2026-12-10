@@ -1,5 +1,25 @@
 # neoxider-agents — agent instructions
 
+## Post-merge cleanup
+
+After merging into `main` and passing the merge checks, the coordinator
+cleans up in the same step:
+
+- Remove the branch's clean worktree with `git worktree remove <path>` and
+  prune stale registrations.
+- Delete the merged branch locally and on `origin` if it was pushed.
+- Remove temporary copies, build and test outputs, caches, and scratch created
+  for that branch. Preserve any records needed for audit or recovery in the
+  project's ignored `.neoxider_agents/` directory.
+- Verify with `git worktree list`, `git branch --list`, and
+  `git ls-remote --heads origin`. The default end state is one checkout on
+  `main` and only `main` on both local and remote.
+
+Keep branches with unmerged commits and worktrees with uncommitted changes or
+active consumers. Report their path, branch tip SHA, reason, and removal
+condition. Include these cleanup rules in every worker brief that authorizes a
+merge.
+
 ## Integrated orchestration contracts (2026-10-15)
 
 The typed [Python SDK](docs/ORCHESTRATOR_API.md) and CLI share the
