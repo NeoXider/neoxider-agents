@@ -6,6 +6,21 @@ All notable changes to this project are documented here. Format follows
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-10
+
+### Fixed
+
+- **`--detach` for `run`/`send`/`reply`/`restart`.** Plain `run` (and `send`/`restart` to a settled
+  task) owns the turn in-process and blocks until it settles, so a script launching several workers
+  sequentially hangs on the first one; a `send` to a running task already returned immediately.
+  `--detach` spawns the owner through the fan wrapper mechanism, prints its pid and returns after
+  launch. Default foreground ownership is unchanged.
+- **Transient free-pool route failures retry by default.** A prompt POST that times out against an
+  overloaded shared server ("server unreachable … timed out") and `provider.no-route` ("Model
+  unavailable" for a listed free model) matched no retry classifier and killed the turn at once
+  (exit 126). Both now take the default transport retries (cap 5, short backoff); auth, payment,
+  quota wording and unknown-model errors stay terminal.
+
 ## [0.6.0] - 2026-12-10
 
 ### Added
