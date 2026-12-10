@@ -15,6 +15,7 @@ content is rejected, even after a failed enqueue.
 | `accepted` | Queue payload and acceptance snapshot were flushed and fsynced |
 | `delivered` | An invocation containing this message completed with code zero and a nonempty answer |
 | `acknowledged` | Caller supplied explicit assistant acknowledgment evidence |
+| `discarded` | Explicit `receipt --discard UUID` retracted the message before any delivery attempt; its queue payload is removed under the inbox lock |
 
 `delivered` says nothing about the model reading, following or applying the instruction.
 `applied` requires an acknowledged receipt and an explicit `mark_message_applied` call.

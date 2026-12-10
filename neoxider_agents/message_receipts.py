@@ -15,6 +15,11 @@ States mean exactly this and nothing more:
 ``rolled_back``
     An intent whose queue file never became durable. The UUID stays bound to that
     payload digest, so it can never be reused for different content.
+``discarded``
+    An accepted message retracted by an explicit `receipt --discard` before delivery:
+    its queue payload is removed and it is never delivered. A later `send` reusing the
+    same UUID and payload resurrects the original reservation (the idempotency contract),
+    while a different payload still fails closed.
 
 ``applied`` is never inferred: nothing here reads provider output, answer text or tool
 logs. ``applied`` can only be set on top of an already acknowledged receipt.
@@ -62,9 +67,10 @@ ACCEPTED = "accepted"
 DELIVERED = "delivered"
 ACKNOWLEDGED = "acknowledged"
 ROLLED_BACK = "rolled_back"
-STATES = (INTENT, ACCEPTED, DELIVERED, ACKNOWLEDGED, ROLLED_BACK)
-# Only ACCEPTED and above are accepted work; ROLLED_BACK/INTENT are pre-acceptance.
-RANK = {INTENT: 0, ROLLED_BACK: 1, ACCEPTED: 2, DELIVERED: 3, ACKNOWLEDGED: 4}
+DISCARDED = "discarded"
+STATES = (INTENT, ACCEPTED, DELIVERED, ACKNOWLEDGED, ROLLED_BACK, DISCARDED)
+# Only ACCEPTED and above are accepted work; ROLLED_BACK/DISCARDED/INTENT are pre-acceptance.
+RANK = {INTENT: 0, ROLLED_BACK: 1, DISCARDED: 1, ACCEPTED: 2, DELIVERED: 3, ACKNOWLEDGED: 4}
 
 PENDING = "pending"
 ATTEMPTING = "attempting"
@@ -243,7 +249,8 @@ def _transition(previous, record):
     if (previous["sequence"] != record["sequence"] or previous["digest"] != record["digest"]
             or record["rev"] <= previous["rev"]
             or (RANK[record["state"]] < RANK[previous["state"]]
-                and not (previous["state"] == ROLLED_BACK and record["state"] == INTENT))
+                and not (previous["state"] == ROLLED_BACK and record["state"] == INTENT)
+                and not (record["state"] == DISCARDED and previous["state"] in (INTENT, ACCEPTED)))
             or record["attempts"] < previous["attempts"]
             or record["applied"] < previous["applied"]):
         raise ReceiptError("message receipt binding/rank/revision regressed: " + record["id"])
@@ -602,6 +609,13 @@ def cleanup_completed_locked(store, name):
             if _check_payload(store, name, record):
                 inbox_file(store, name, record["sequence"]).unlink()
                 sync_directory(store.path(name, ".inbox"))
+        elif record["state"] == DISCARDED:
+            # A crash between the discard snapshot and its payload removal must not
+            # let the next batch deliver a retracted message.
+            target = inbox_file(store, name, record["sequence"])
+            if target.exists():
+                target.unlink()
+                sync_directory(store.path(name, ".inbox"))
 
 
 def reconcile(store, name):
@@ -727,6 +741,39 @@ def acknowledge_locked(store, name, ref, source="assistant", text="", note=""):
     record["ack_digest"] = digest(text) if str(text) else ""
     record["ack_note"] = compact(note) if note else ""
     return append_locked(store, name, record)
+
+
+def discard(store, name, ref):
+    """Retract a queued message by receipt id or sequence. Takes the lock."""
+    with Lock(store.path(name, ".inbox")):
+        return discard_locked(store, name, ref)
+
+
+def discard_locked(store, name, ref):
+    """As `discard`, for a caller that already holds the `.inbox` lock.
+
+    Only a message that was never attempted may be retracted: the payload is removed
+    under the same lock that batches delivery, so no owner can drain it after the
+    discard snapshot lands. Discarding twice is a no-op; discarding a message whose
+    delivery is in progress or already completed fails honestly.
+    """
+    record = dict(_require(store, name, ref))
+    if record["state"] == DISCARDED:
+        return record
+    if record["state"] not in (INTENT, ACCEPTED):
+        raise ValueError("cannot discard a %s message; it was already delivered" % record["state"])
+    if record["delivery_status"] == ATTEMPTING:
+        raise ValueError("cannot discard a message whose delivery is in progress")
+    record["state"] = DISCARDED
+    record["attempt_outcome"] = "discarded by request before delivery"
+    published = append_locked(store, name, record)
+    target = inbox_file(store, name, record["sequence"])
+    try:
+        target.unlink()
+    except FileNotFoundError:
+        pass
+    sync_directory(store.path(name, ".inbox"))
+    return published
 
 
 def mark_applied(store, name, ref, note=""):
