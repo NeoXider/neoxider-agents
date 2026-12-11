@@ -6,10 +6,9 @@ tracked task state and a redacted activity digest, plus an optional zero-depende
 
 Gemini CLI doesn't read the cross-tool `AGENTS.md` convention (Codex CLI and opencode
 do; Claude Code reads it as secondary context) — this file exists so Gemini picks up
-the same baseline instructions. See [`SKILL.md`](SKILL.md) for the full command
-reference, model-alias tables, the question-detection heuristic, and known trade-offs
-— it's the canonical operating manual and takes precedence over this file if anything
-here goes stale.
+the same baseline instructions. Start with [`SKILL.md`](SKILL.md) for the agent
+workflow and use the [CLI reference](docs/CLI_REFERENCE.md) for detailed commands,
+model aliases and trade-offs.
 
 ## Post-merge cleanup
 
@@ -34,7 +33,7 @@ See the canonical [SKILL.md](SKILL.md) for status and GUI behavior.
 ## Quick reference
 
 For ultra activation and the plan-before-launch protocol, see
-[Ultra / swarm mode](SKILL.md#ultra--swarm-mode). P0 adds `swarm score`,
+[Ultra / swarm mode](docs/modes/ultra.md). P0 adds `swarm score`,
 `swarm map`, advisory `swarm plan` and coordinator-only `swarm record`.
 
 ```powershell
@@ -79,7 +78,8 @@ Windows launchers use Python 3.8+ directly (PowerShell 5.1/7 or cmd), without Gi
 POSIX `agent.sh` is a thin shim; `AGENT_LEGACY=1 ./agent.sh ...` selects the retained Bash
 engine for this release. Existing state files remain compatible. `stop` reaches the owning
 launcher with a STOPPED report and exit 130; cancelling the launcher kills its provider tree.
-See [SKILL.md](SKILL.md#windows--powershell-invocation) for native-parity and migration details.
+See the [Windows CLI reference](docs/CLI_REFERENCE.md#windows--powershell-invocation)
+for native-parity and migration details.
 
 **Phase 2B defaults.** Directory = cwd; name = prompt slug plus collision-checked four-character
 ID; engine/model/effort = flags, then `AGENT_ENGINE` / `AGENT_MODEL` / `AGENT_EFFORT`, then config.

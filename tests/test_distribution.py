@@ -58,6 +58,14 @@ class DistributionMetadataTests(unittest.TestCase):
         self.assertIn("CLAUDE_PLUGIN_ROOT", skill)
         self.assertIn("$CLAUDE_PLUGIN_ROOT/agent.sh", skill)
 
+    def test_skill_local_references_are_bundled(self):
+        skill = (ROOT / "SKILL.md").read_text(encoding="utf-8")
+        for target in re.findall(r"\]\(([^)#]+)(?:#[^)]*)?\)", skill):
+            if "://" in target:
+                continue
+            with self.subTest(target=target):
+                self.assertTrue((ROOT / target).is_file(), target)
+
     def test_readme_does_not_publish_a_stale_exact_test_count(self):
         readme = (ROOT / "README.md").read_text(encoding="utf-8")
         self.assertIsNone(re.search(r"tests-\d+%20offline", readme))

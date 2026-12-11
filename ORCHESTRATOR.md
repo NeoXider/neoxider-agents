@@ -281,7 +281,7 @@ back to `AGENT_ORCHESTRATOR_ID`; missing ownership is refused. `restart NAME` de
 `git status/diff` and continue unfinished work; `--fresh` starts the original prompt as a new
 session with the stored engine/model/effort/directory. Gemini resumes by its saved UUID,
 and Gemini and Junie deliver live follow-ups at the turn boundary. Full syntax is in
-[SKILL.md](SKILL.md#control-foreign-workers-like-native-subagents).
+[CLI reference](docs/CLI_REFERENCE.md#control-foreign-workers-like-native-subagents).
 
 ---
 

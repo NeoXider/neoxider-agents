@@ -8,7 +8,7 @@ its spec is design-only in `docs/ULTRA_WORKFLOW_SPEC.md`. Manual ultra = `swarm 
 plus tracked `run`/`fan` (see `docs/modes/ultra.md`).
 
 P0 adds local memory and an advisory plan to the existing tracked CLI. The
-[skill's ultra trigger](../SKILL.md#ultra--swarm-mode) applies to an explicit user
+[ultra mode guide](modes/ultra.md) applies to an explicit user
 prompt or to objectives with three independent pieces of at least 15 minutes each,
 or a need for independent review or verification across providers. Consult memory,
 show the plan, routes and estimate before any launch, and confirm the plan and any

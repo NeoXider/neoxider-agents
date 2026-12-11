@@ -284,6 +284,7 @@ a bounded timeout and read the log rather than assuming silence means failure. M
 2026-10-14: one OpenCode 1.18.27 SpaceBunny and one Muse Spark 1.3 file task each completed —
 that exact case only (see the native parity report), not stable free quota.
 
+<a id="installation"></a>
 <details>
 <summary><b>Installation options & requirements</b></summary>
 
@@ -529,7 +530,7 @@ the URL it actually bound in a banner you cannot miss.
 <summary><b>Using this repo from other AI coding CLIs</b></summary>
 
 The usage instructions are duplicated across the conventions different tools read automatically:
-[`SKILL.md`](SKILL.md) (Claude Code), [`AGENTS.md`](AGENTS.md) (Codex CLI and opencode natively;
+[`SKILL.md`](SKILL.md) (Agent Skills), [`AGENTS.md`](AGENTS.md) (Codex CLI and opencode natively;
 Claude Code as secondary context), and [`GEMINI.md`](GEMINI.md) (Gemini CLI, which hasn't adopted
 the shared `AGENTS.md` convention). Whichever CLI you're chatting with picks up the same baseline
 with no extra setup.
@@ -540,9 +541,9 @@ Shorter work stays local; explicit worker requests and required independent revi
 
 </details>
 
-**Full command reference:** [`SKILL.md`](SKILL.md) — model aliases, the question-detection
-heuristic, path-normalization notes, every environment knob, and the known trade-offs. It doubles
-as the operating manual an AI agent reads before using this tool.
+Start with the [agent workflow](SKILL.md). For CLI options, model aliases and environment
+variables, use the [CLI reference](docs/CLI_REFERENCE.md). The [OpenCode launch guide](docs/OpenCodeModelRoute.md)
+covers OpenRouter IDs and launcher syntax for PowerShell, cmd.exe and Bash.
 
 ---
 
@@ -661,7 +662,7 @@ Claude Code printed into a Claude task's raw log (each window, `five_hour` / `se
 percent and reset, the source log and when it was seen; a reading whose windows have all reset since
 is reported `stale`); any other engine, OpenCode included, keeps no usage windows locally, so it shows
 only the last refusal recorded in `limits.json`. A bare `limits` lists codex, claude and opencode. See
-[SKILL.md](SKILL.md#check-how-much-usage-a-provider-has-left).
+[usage checks](docs/CLI_REFERENCE.md#check-how-much-usage-a-provider-has-left).
 
 ---
 

@@ -29,8 +29,9 @@ Codex/OpenCode runtime profiles, and typed failure/cost/verification evidence.
 The [Fleet GUI](docs/FLEET_UI.md) reads the same receipts and event journals.
 The [native parity report](docs/NATIVE_PARITY_REPORT.md) is a historical snapshot.
 See [release verification](docs/RELEASE_VERIFICATION_20261015.md) for the accepted
-2026-10-15 source gate and scoped live evidence; [SKILL.md](SKILL.md) is the
-canonical operating manual. Dated evidence does not guarantee a current provider route.
+2026-10-15 source gate and scoped live evidence. Use the [agent workflow](SKILL.md)
+and [CLI reference](docs/CLI_REFERENCE.md) for current operating guidance.
+Dated evidence does not guarantee a current provider route.
 
 Acceptance means durable queue/journal persistence; delivery means successful
 invocation completion with a nonempty answer; acknowledgment requires explicit
@@ -76,17 +77,16 @@ This repo is the Python `neoxider_agents/` core + native launchers + `gui.py`/`g
 and managing CLI coding subagents (Codex, Claude Code, Kimi Code, opencode, Gemini CLI, Devin, Junie, GLM via Z.ai) across a
 tracked task state and a redacted activity digest, plus an optional zero-dependency local web GUI.
 
-If you (an AI agent) are working *in* this repo, see [`SKILL.md`](SKILL.md) for the
-full command reference, model-alias tables, the question-detection heuristic, and
-known trade-offs — it's the canonical operating manual and takes precedence over this
-file if anything here goes stale. This file exists so Codex CLI and opencode (which
+For orchestration, start with [`SKILL.md`](SKILL.md). Its linked
+[CLI reference](docs/CLI_REFERENCE.md) covers detailed commands, model aliases and
+trade-offs. This file exists so Codex CLI and opencode (which
 read `AGENTS.md` natively) and Claude Code (which reads it as secondary context) all
 pick up the same baseline instructions without extra setup.
 
 ## Quick reference
 
 For ultra activation and the plan-before-launch protocol, see
-[Ultra / swarm mode](SKILL.md#ultra--swarm-mode). P0 adds `swarm score`,
+[Ultra / swarm mode](docs/modes/ultra.md). P0 adds `swarm score`,
 `swarm map`, advisory `swarm plan` and coordinator-only `swarm record`.
 
 ```powershell
@@ -132,7 +132,8 @@ Windows launchers use Python 3.8+ directly (PowerShell 5.1/7 or cmd), without Gi
 POSIX `agent.sh` is a thin shim; `AGENT_LEGACY=1 ./agent.sh ...` selects the retained Bash
 engine for this release. Existing state files remain compatible. `stop` reaches the owning
 launcher with a STOPPED report and exit 130; cancelling the launcher kills its provider tree.
-See [SKILL.md](SKILL.md#windows--powershell-invocation) for native-parity and migration details.
+See the [Windows CLI reference](docs/CLI_REFERENCE.md#windows--powershell-invocation)
+for native-parity and migration details.
 
 **Phase 2B defaults.** Directory = cwd; name = prompt slug plus collision-checked four-character
 ID; engine/model/effort = flags, then `AGENT_ENGINE` / `AGENT_MODEL` / `AGENT_EFFORT`, then config.
