@@ -70,6 +70,21 @@ python agent.py models "muse ember" --provider openrouter -f max
 python agent.py models -m "openrouter/meta/muse-ember-1.1:free" --json
 ```
 
+Search can return paid and free models together. For a free-only request,
+check the exact ID and `free_advertised: true`. If price is unknown, stop
+and report it. Never select the first search result by position.
+
+Example for an authorized OpenRouter Muse Ember 1.1 Free task with max effort.
+From the skill root, replace the project path, prompt file and unique task name.
+Run once, then check the same task until it settles:
+
+```text
+python agent.py run --detach -t review-docs -e opencode -m "openrouter/meta/muse-ember-1.1:free" -f max -C "D:/Git/Project" -p "D:/Git/prompt.txt"
+python agent.py status review-docs
+python agent.py peek review-docs
+python agent.py result review-docs --json
+```
+
 Copy the ID unchanged. Request `max` with `-f max`. Never invent a `:free-max`
 suffix. An empty effort list means unknown. A successful chat probe verifies
 only that reply. Empty output or zero usage cannot identify a quota or tool
