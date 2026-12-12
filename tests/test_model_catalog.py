@@ -27,6 +27,10 @@ def record(model="opencode/test", variants=None):
 
 
 class CatalogueTests(unittest.TestCase):
+    def test_openrouter_latest_alias_keeps_tilde(self):
+        identity = "openrouter/~vendor/model-latest"
+        self.assertEqual(catalog.parse_plain(identity)[0]["id"], identity)
+
     def test_multiple_ansi_records_and_allowlist(self):
         models = catalog.parse_verbose("warning\n\x1b[32m" + record(variants={"high": {}, "max": {}}) +
                                        "\x1b[0m" + record("other/second"))
@@ -62,9 +66,9 @@ class CatalogueTests(unittest.TestCase):
     def test_plain_fallback_when_verbose_is_unsupported(self):
         with patch.object(catalog, "executable", return_value=["opencode.exe"]), \
                 patch.object(catalog, "bounded_capture", side_effect=[
-                    RuntimeError("model catalogue CLI failed (exit 1)"), "warning\nopencode/test\n"]) as capture:
+                    RuntimeError("model catalogue CLI failed (exit 1)"), "{}", "warning\nopencode/test\n"]) as capture:
             payload = catalog.catalogue("opencode", "opencode")
-        self.assertEqual(capture.call_args_list[1][0][0], ["opencode.exe", "models"])
+        self.assertEqual(capture.call_args_list[2][0][0], ["opencode.exe", "models"])
         self.assertEqual(payload["source"], "cli-list")
         self.assertEqual([item["id"] for item in payload["models"]], ["opencode/test"])
         self.assertEqual(payload["models"][0]["effort_source"], "unknown")
@@ -72,6 +76,40 @@ class CatalogueTests(unittest.TestCase):
                 patch.object(catalog, "bounded_capture", side_effect=TimeoutError("fixture")):
             with self.assertRaises(TimeoutError):
                 catalog.catalogue("opencode")
+
+    def test_api_variants_search_and_provider_filter(self):
+        record = {"providerID": "openrouter", "id": "meta/muse-ember-1.1:free",
+                  "name": "Muse Ember 1.1", "settings": {"key": "private-value"},
+                  "variants": [{"id": "low"}, {"id": "max", "settings": {"key": "private-value"}}],
+                  "capabilities": {"tools": True, "input": ["text", "image"]},
+                  "cost": [{"input": 0, "output": 0}]}
+        data = json.dumps({"data": [record, dict(record, providerID="other"),
+                                    dict(record, id="unknown", variants=[])]})
+        opts, args = parse("models", ["Muse", "Ember1.1", "--provider", "openrouter", "-f", "max", "--json"])
+        with patch.object(catalog, "executable", return_value=["opencode"]), \
+                patch.object(catalog, "bounded_capture", side_effect=[
+                    RuntimeError("model catalogue CLI failed (exit 1)"), data]) as capture, \
+                contextlib.redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(catalog.command("models", opts, args, None), 0)
+        self.assertEqual(capture.call_args[0][0], ["opencode", "api", "GET", "/api/model"])
+        self.assertNotIn("private-value", output.getvalue())
+        model, = json.loads(output.getvalue())["models"]
+        self.assertEqual(model["id"], "openrouter/meta/muse-ember-1.1:free")
+        self.assertEqual(model["efforts"], ["low", "max"])
+        self.assertEqual(model["source"], "opencode-api")
+        self.assertEqual(model["effort_source"], "cli-advertised")
+        self.assertTrue(model["capabilities"]["toolcall"])
+        self.assertTrue(model["input"]["image"])
+        self.assertTrue(model["free_advertised"])
+
+    def test_search_display_name_and_unknown_effort(self):
+        for effort, count in [([], 1), (["--effort", "high"], 0)]:
+            opts, args = parse("models", ["--search", "test MODEL", "--json"] + effort)
+            payload = {"engine": "opencode", "models": catalog.parse_verbose(record("p/xyz"))}
+            with patch.object(catalog, "catalogue", return_value=payload), \
+                    contextlib.redirect_stdout(io.StringIO()) as output:
+                catalog.command("models", opts, args, None)
+            self.assertEqual(len(json.loads(output.getvalue())["models"]), count)
 
     def test_native_capture_success_timeout_output_limit_and_private_failure(self):
         self.assertEqual(catalog.bounded_capture([sys.executable, "-c", "print('OK')"], 3).strip(), "OK")

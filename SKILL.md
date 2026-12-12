@@ -62,7 +62,18 @@ started. Use `wait NAME` or bounded status checks to observe completion.
 For an OpenRouter model, use `-e opencode -m "openrouter/OWNER/MODEL"`. For
 OpenCode Zen, use `-e opencode -m "opencode/MODEL"`. Copy the complete ID from
 the configured provider's catalog, including any suffix. Preserve an explicit
-variant or effort. Use `neoxider models -e opencode --provider openrouter --json` to discover IDs.
+variant or effort. Search before launching. From the skill root in any Windows shell:
+
+```text
+python agent.py models "muse ember"
+python agent.py models "muse ember" --provider openrouter -f max
+python agent.py models -m "openrouter/meta/muse-ember-1.1:free" --json
+```
+
+Copy the ID unchanged. Request `max` with `-f max`. Never invent a `:free-max`
+suffix. An empty effort list means unknown. A successful chat probe verifies
+only that reply. Empty output or zero usage cannot identify a quota or tool
+failure. Check the task's evidence before changing the route or retrying.
 See the [OpenCode launch guide](docs/OpenCodeModelRoute.md) for all three shells,
 the historical Muse Ember example, and variant handling.
 

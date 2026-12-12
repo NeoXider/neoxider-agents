@@ -17,6 +17,9 @@ OpenRouter entries without a model turn:
 
 ```text
 neoxider models -e opencode --provider openrouter --json
+neoxider models --search "muse ember" --provider openrouter
+neoxider models "muse ember" --provider openrouter -f max
+neoxider models -m "openrouter/meta/muse-ember-1.1:free" --json
 ```
 
 If the wrapper is outside PATH, run the same arguments through the
@@ -28,6 +31,20 @@ should be authorized for the current task.
 `openrouter/meta/muse-ember-1.1:free` appeared in the local OpenRouter
 catalog on 2026-12-12. Verify that exact ID in the active configuration
 before using it. OpenCode Zen and OpenRouter have separate catalogs.
+
+Search matches all words against ID and display name, ignoring case and
+punctuation. The effort filter includes only advertised matches. Omit it
+to see unknown variants. Use `-m "openrouter/meta/muse-ember-1.1:free" -f max`
+when the catalog advertises max. Keep `:free` intact. The literal suffix
+`:free-max` would select a different ID.
+
+OpenCode 2.5.1 exposes model details through `opencode api GET /api/model`.
+The wrapper returns selected metadata only. Prefer `models --json` over raw
+API dumps, which can include private provider settings. A successful probe
+checks the chat response. The standard profile makes tools available but
+the probe prompt does not exercise them. Zero usage with an empty answer
+leaves the cause unknown. Inspect `result NAME --json` and `peek NAME`
+before retrying or attributing it to limits.
 
 ## Launch from your actual shell
 

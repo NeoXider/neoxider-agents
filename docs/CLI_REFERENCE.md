@@ -276,14 +276,16 @@ one report in the Codex shape (`engine`, `state`, `windows`, `reset`, `refused_a
 
 ```powershell
 & $SK models -e opencode --provider opencode --json
-& $SK models -m muse --json
-& $SK probe -m muse -f xhigh -t muse-check --timeout 200 --json
-& $SK probe -m muse -f xhigh -t muse-standard --standard --json
+& $SK models "muse ember" --provider openrouter
+& $SK models --search "muse ember" -f max
+& $SK models -m "openrouter/meta/muse-ember-1.1:free" --json
+& $SK probe -m "openrouter/meta/muse-ember-1.1:free" -f xhigh -t muse-check --timeout 200 --json
+& $SK probe -m "openrouter/meta/muse-ember-1.1:free" -f xhigh -t muse-standard --standard --json
 ```
 
 `models` returns CLI-advertised capabilities, limits, cost and per-model reasoning variants.
 Empty variants mean unknown modes; configured provider effort hints are not model evidence.
-Other engines currently expose configured IDs only. GUI mode pickers show advertised modes
+Other engines expose configured IDs and engine-wide effort hints. GUI mode pickers show advertised modes
 when known and label generic hints `unverified`. Catalogue presence proves no availability,
 remaining quota or quality ranking.
 

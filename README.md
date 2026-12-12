@@ -102,16 +102,17 @@ login and settings are untouched).
 
 ```powershell
 neoxider models -e opencode --provider opencode --json
-neoxider models -m muse --json
-neoxider models --refresh -m opencode/space-bunny-free
-neoxider probe -m muse -f xhigh -t muse-check --timeout 200 --json
-neoxider probe -m muse -f xhigh -t muse-standard --standard --json
+neoxider models "muse ember" --provider openrouter
+neoxider models --search "muse ember" -f max
+neoxider models -m "openrouter/meta/muse-ember-1.1:free" --json
+neoxider probe -m "openrouter/meta/muse-ember-1.1:free" -f xhigh -t muse-check --timeout 200 --json
+neoxider probe -m "openrouter/meta/muse-ember-1.1:free" -f xhigh -t muse-standard --standard --json
 ```
 
-`models` reads OpenCode's verbose catalogue: IDs, reasoning/tool/image capabilities,
+`models` reads OpenCode’s verbose catalog or the v2 model API: IDs, reasoning/tool/image capabilities,
 token limits, advertised input/output cost and model-specific variant names. It makes no
 inference about remaining quota, availability or model quality. Empty variants mean
-**unknown modes**. Other engines expose configured IDs only. The GUI's run and bridge forms
+**unknown modes**. Other engines expose configured IDs and engine-wide effort hints. The GUI's run and bridge forms
 use model-specific modes; generic provider hints are labelled `unverified`.
 
 `probe` makes one explicit OpenCode `Reply OK` call through the tracked harness, with all

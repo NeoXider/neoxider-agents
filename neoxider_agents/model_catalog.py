@@ -12,7 +12,7 @@ from threading import Event
 from .providers import ROOT, executable, get_provider
 
 MAX_BYTES = 4 * 1024 * 1024
-ID = re.compile(r"^[A-Za-z0-9._:-]+/[A-Za-z0-9._:/-]+$")
+ID = re.compile(r"^[A-Za-z0-9._:-]+/[A-Za-z0-9._:~/\-]+$")
 ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 
 
@@ -60,7 +60,11 @@ def normalize(model_id, record, source="cli-advertised"):
     caps = record.get("capabilities", {})
     caps = caps if isinstance(caps, dict) else {}
     variants = record.get("variants")
-    modes = sorted(key for key in variants if re.fullmatch(r"[A-Za-z0-9._-]+", key)) if isinstance(variants, dict) else []
+    modes = []
+    if isinstance(variants, dict):
+        modes = [key for key in variants if re.fullmatch(r"[A-Za-z0-9._-]+", key)]
+        if source != "opencode-api":
+            modes.sort()
     cost = _numbers(record.get("cost"))
     return {"id": model_id, "name": str(record.get("name") or model_id)[:160],
             "provider": model_id.split("/", 1)[0], "source": source,
@@ -115,12 +119,49 @@ def parse_plain(text):
     return result
 
 
+def parse_api_models(text):
+    """OpenCode 2.x returns a location-scoped list. Keep only public model metadata."""
+    payload = json.loads(text)
+    records = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(records, list) or not 0 < len(records) <= 10000:
+        raise ValueError("invalid OpenCode model list")
+    models = []
+    for record in records:
+        if not isinstance(record, dict) or record.get("enabled") is False:
+            continue
+        model_id = "%s/%s" % (record.get("providerID") or "", record.get("id") or "")
+        if not ID.fullmatch(model_id):
+            continue
+        caps = record.get("capabilities")
+        caps = dict(caps) if isinstance(caps, dict) else {}
+        if "tools" in caps:
+            caps["toolcall"] = caps["tools"]
+        for key in ("input", "output"):
+            if isinstance(caps.get(key), list):
+                caps[key] = {kind: True for kind in caps[key] if isinstance(kind, str)}
+        variants = record.get("variants")
+        if isinstance(variants, list):
+            variants = {v["id"]: {} for v in variants if isinstance(v, dict)
+                        and isinstance(v.get("id"), str) and v.get("enabled") is not False}
+        cost = record.get("cost")
+        if isinstance(cost, list):
+            # A single price cannot describe a tiered schedule.
+            cost = cost[0] if len(cost) == 1 else {}
+        item = normalize(model_id, dict(record, capabilities=caps, variants=variants, cost=cost),
+                         source="opencode-api")
+        models.append(item)
+    if not models:
+        raise ValueError("no enabled OpenCode models")
+    return models
+
+
 def catalogue(engine="opencode", provider="", refresh=False, timeout=20):
     get_provider(engine)  # Validate using installed provider plugins.
     if provider and not re.fullmatch(r"[A-Za-z0-9._-]+", provider):
         raise ValueError("invalid provider id")
     if engine == "opencode":
-        argv = executable(engine) + ["models"] + ([provider] if provider else []) + ["--verbose"]
+        base = executable(engine)
+        argv = base + ["models"] + ([provider] if provider else []) + ["--verbose"]
         if refresh:
             argv.append("--refresh")
         source = "cli-advertised"
@@ -130,19 +171,25 @@ def catalogue(engine="opencode", provider="", refresh=False, timeout=20):
         except RuntimeError as error:
             if "failed (exit" not in str(error):
                 raise
-            # Installed CLIs without --verbose print usage on an unknown flag or positional, so the plain call takes none.
-            models = parse_plain(bounded_capture([arg for arg in argv if arg not in ("--verbose", provider)], timeout, True))
-            source, note = "cli-list", "Plain ids from a CLI without --verbose; capabilities, limits and cost are unknown."
+            try:
+                models = parse_api_models(bounded_capture(base + ["api", "GET", "/api/model"], timeout))
+                source = "opencode-api"
+            except (RuntimeError, ValueError, TimeoutError):
+                models = parse_plain(bounded_capture(base + ["models"], timeout, True))
+                source, note = "cli-list", "IDs only; efforts, capabilities, limits and cost are unknown."
+            if refresh:
+                note += " The installed CLI did not accept verbose refresh; using its current catalog."
         if provider:
             models = [model for model in models if model["provider"] == provider]
         return {"engine": engine, "source": source, "models": models, "note": note}
     if provider:
         raise ValueError("--provider is supported by OpenCode only")
     config = json.loads((ROOT / "providers" / engine / "provider.json").read_text(encoding="utf-8"))
-    models = [{"id": model, "name": model, "provider": engine, "source": "configured",
+    labels = config.get("model_labels", {})
+    models = [{"id": model, "name": labels.get(model, model), "provider": engine, "source": "configured",
                "efforts": [], "effort_source": "unknown", "availability": "unprobed", "quota": None}
               for model in config.get("models", [])]
-    return {"engine": engine, "source": "configured", "models": models,
+    return {"engine": engine, "source": "configured", "models": models, "engine_efforts": config.get("efforts", []),
             "note": "Configured hints only; this engine has no model discovery adapter."}
 
 
@@ -265,7 +312,7 @@ def run_probe(store, opts):
 
 
 def command(command_name, opts, args, store):
-    if args:
+    if args and command_name == "probe":
         raise ValueError(command_name + ": use options; remove extra arguments")
     if command_name == "probe":
         payload, code = run_probe(store, opts)
@@ -278,21 +325,44 @@ def command(command_name, opts, args, store):
             if payload["reason"]:
                 print(payload["reason"])
         return code
+    if args and "search" in opts:
+        raise ValueError("models: use QUERY or --search, not both")
+    query = opts.get("search", " ".join(args))
+    terms = [re.sub(r"[\W_]", "", word) for word in query.casefold().split()]
+    terms = [term for term in terms if term]
+    if (args or "search" in opts) and not terms:
+        raise ValueError("models: enter a model name or ID to search")
     payload = catalogue(opts.get("engine", "opencode"), opts.get("provider", ""),
                         opts.get("--refresh", False))
     if opts.get("model"):
-        model, unused = get_provider(payload["engine"]).resolve(opts["model"], "")
+        model = opts["model"]
+        if payload["engine"] == "opencode":
+            model, unused = get_provider(payload["engine"]).resolve(model, "")
         payload["models"] = [item for item in payload["models"] if item["id"] == model]
         if not payload["models"]:
             raise ValueError("model not found in catalogue: " + model)
+    if terms:
+        def matches(item):
+            label = re.sub(r"[\W_]", "", (item["id"] + " " + item.get("name", "")).casefold())
+            return all(term in label for term in terms)
+        payload["models"] = [item for item in payload["models"] if matches(item)]
+    if opts.get("effort"):
+        effort = opts["effort"].casefold()
+        payload["models"] = [item for item in payload["models"]
+                             if any(mode.casefold() == effort for mode in item["efforts"])]
     if opts.get("--json"):
         print(json.dumps(payload, ensure_ascii=False, indent=2))
     else:
+        if not payload["models"]:
+            print("No matching catalog entries. An effort filter excludes models with unknown variants.")
+        if payload.get("engine_efforts"):
+            print("Configured engine efforts (model support unknown): " + ", ".join(payload["engine_efforts"]))
         for item in payload["models"]:
             print("%s | efforts=%s | reasoning=%s | tools=%s | free=%s | context=%s | availability=unprobed" %
                   (item["id"], ",".join(item["efforts"]) or "unknown",
                    item.get("capabilities", {}).get("reasoning", "unknown"),
                    item.get("capabilities", {}).get("toolcall", "unknown"),
-                   item.get("free_advertised", "unknown"), item.get("limits", {}).get("context", "unknown")))
+                   item["free_advertised"] if item.get("free_advertised") is not None else "unknown",
+                   item.get("limits", {}).get("context", "unknown")))
         print(payload["note"])
     return 0

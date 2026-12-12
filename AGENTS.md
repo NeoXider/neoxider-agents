@@ -357,10 +357,12 @@ sessions; `POST /v1/reset` still clears them all, and `/health` lists them.
 
 ## Model discovery and explicit probes
 
-Use `neoxider models -e opencode --provider opencode --json` for advertised capabilities,
+Search with `neoxider models "muse ember" --provider openrouter`. Add `-f max` to filter
+advertised variants. Preserve the full ID including `:free` and pass effort separately.
+Use `neoxider models -m "openrouter/meta/muse-ember-1.1:free" --json` for advertised capabilities,
 limits, cost and model-specific reasoning variants; empty variants mean unknown modes.
 Configured IDs/provider hints do not prove availability, remaining quota or model quality.
-Use `neoxider probe -m muse -f xhigh -t muse-check --timeout 200 --json` for one tracked
+Use `neoxider probe -m "openrouter/meta/muse-ember-1.1:free" -f xhigh -t muse-check --timeout 200 --json` for one tracked
 OpenCode chat-only `Reply OK` call with tools disabled, no retry and no fallback model.
 Use a fresh task name. A probe can consume provider quota/credits; never run paid probes
 automatically. Forwarded effort and effective reasoning are distinct; unreported effective
