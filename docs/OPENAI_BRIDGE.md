@@ -185,7 +185,18 @@ actually getting — it is a wire-compatible shim, not a real low-latency LLM AP
   `--strict-mcp-config --tools ""`, Kimi uses an explicit
   `tools: []` agent profile, and **opencode runs under an agent profile whose tool map is
   `{"*": false}`** (`providers/opencode/chat-only.json`, applied through `OPENCODE_CONFIG` +
-  `--agent neoxider-chat-only`; the unsafe native `serve` path is loopback-only). Codex also
+  `--agent neoxider-chat-only`; the unsafe native `serve` path is loopback-only).
+  On OpenCode 2.x every bridge CLI turn uses `run --standalone` so its helpers stay in
+  the launcher's process tree. If the CLI does not advertise this flag, the bridge
+  refuses the launch unless the pinned binary reports a 1.x version. Each turn uses a
+  private config directory that is removed on exit, error or cancellation. The optional
+  native server keeps its own directory until shutdown. This isolates MCP discovery
+  even when an agent profile already denies tool calls. The authentication data store
+  stays available. Global and project configuration, including custom provider
+  definitions, plugins and inline config overrides, is not inherited by these OpenCode
+  bridge processes. Normal coding runs keep their configuration. Restart the bridge
+  after upgrading when its active requests finish. Existing shared services are left alone.
+  Codex also
   ignores `AGENT_CODEX_SANDBOX`, and Claude keeps
   `--permission-mode acceptEdits` while ignoring `AGENT_CLAUDE_PERMISSION`. Where the provider
   itself refuses a tool-less session (the OpenCode free tier answers `FreeTierError` 403),

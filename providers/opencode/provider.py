@@ -87,11 +87,19 @@ class Provider(BaseProvider):
             # The pinned CLI decides: a build without --dir in its usage fails the launch on the flag;
             # the directory still arrives via subprocess cwd (runtime passes it) — see providers.run_supports_flag.
             args += ["--dir", str(cwd)]
-        if os.environ.get("AGENT_OPENCODE_STANDALONE") == "1" and run_supports_flag(self.engine, "standalone", base):
-            # OpenCode 2.x attaches `run` to a shared background service, and that service spawned the
-            # MCP servers with its own environment. A caller that hands per-run credentials to an MCP
-            # server (a LogicAtlas dispatch runner passing LA_TOKEN) opts into a private server instead.
-            args.append("--standalone")
+        # A fresh v2 CLI still attaches to the background service by default. Its MCP
+        # children then outlive the wrapper's Job/process group and inherit the wrong env.
+        private = os.environ.get("AGENT_OPENCODE_STANDALONE") == "1"
+        if private or chat_only:
+            if run_supports_flag(self.engine, "standalone", base):
+                args.append("--standalone")
+            elif private:
+                # Only a positively identified legacy client runs locally without the flag.
+                # A failed help probe must never silently select the shared service.
+                from neoxider_agents.providers import capture
+                code, version = capture(base + ["--version"])
+                if code != 0 or not re.fullmatch(r"v?1\.\d+\.\d+(?:[-+][\w.-]+)?", version.strip()):
+                    raise ValueError("OpenCode isolation requires run --standalone; check the pinned CLI's run --help")
         args += model_variant_args(self.engine, model, effort, base)
         if session:
             args += ["-s", session]
@@ -112,13 +120,12 @@ class Provider(BaseProvider):
             if not path.is_file():
                 raise ValueError("bundled OpenCode chat-only config is unavailable")
             env["OPENCODE_CONFIG"] = str(path)
-            # WHY: the pinned CLI (v2.4.0, re-checked live 2026-12-09) ignores OPENCODE_CONFIG,
-            # OPENCODE_CONFIG_PATH and agent definitions in OPENCODE_CONFIG_CONTENT ("Agent not found")
-            # and discovers agents only from <cwd>/opencode.json. The copy is staged by the turn
-            # runner just before spawn, only when absent, and removed when the turn ends, so
-            # building a command (preflight) writes nothing and no file outlives the turn.
-            if cwd:
-                env[STAGE_KEY] = json.dumps({str(Path(cwd) / "opencode.json"): str(path)})
+            # Some clients ignore inline profiles, so stage the bundled file for the turn.
+            # A bridge owns an isolated config root, even for an operator-pinned project.
+            # Other probes keep the existing cwd-based discovery and no-clobber semantics.
+            config_root = os.environ.get("AGENT_OPENCODE_BRIDGE_CONFIG") or cwd
+            if config_root:
+                env[STAGE_KEY] = json.dumps({str(Path(config_root) / "opencode.json"): str(path)})
             args += ["--agent", agent]
             for image in os.environ.get("AGENT_OPENCODE_IMAGE_PATHS", "").splitlines():
                 if image and os.path.isfile(image):

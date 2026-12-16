@@ -466,6 +466,12 @@ def _close_process_tree_container(proc):
             pass
         proc._neoxider_job = None
     proc._neoxider_tree_state = "closed"
+    config = getattr(proc, "_neoxider_opencode_config", None)
+    if config is not None:
+        proc._neoxider_opencode_config = None
+        # A Windows file lock must not stop shutdown of the other owned trees.
+        with contextlib.suppress(OSError):
+            config.cleanup()
 
 
 def _claim_process_tree(proc):
@@ -737,6 +743,34 @@ def _prompt_argument(text):
             pass
 
 
+def _isolate_opencode(env, root):
+    """Keep global and project MCP definitions out of the bridge's OpenCode process.
+
+    An agent's tools map controls execution but does not stop MCP discovery or startup.
+    Keep the data/auth store in place. Only configuration belongs to this invocation.
+    """
+    directory = os.path.join(root, "opencode")
+    os.mkdir(directory)
+    for key in ("OPENCODE_CONFIG", "OPENCODE_CONFIG_CONTENT", "OPENCODE_CLI_CONFIG_CONTENT"):
+        env.pop(key, None)
+    env.update(XDG_CONFIG_HOME=root, OPENCODE_CONFIG_DIR=directory,
+               OPENCODE_CONFIG_PROJECT_DISABLE="1", OPENCODE_DISABLE_PROJECT_CONFIG="1",
+               OPENCODE_DISABLE_CLAUDE_CODE="1", AGENT_OPENCODE_BRIDGE_CONFIG=directory,
+               AGENT_OPENCODE_STANDALONE="1")
+    return directory
+
+
+@contextlib.contextmanager
+def _provider_env(engine, stream=False):
+    env = _stream_env() if stream else _chatonly_env()
+    if engine != "opencode":
+        yield env
+        return
+    with tempfile.TemporaryDirectory(prefix="neoxider-chat-") as root:
+        _isolate_opencode(env, root)
+        yield env
+
+
 def run_agent(engine, model, effort, workdir, prompt, name, timeout):
     args = [PYTHON, SK, "run", "--no-progress", "-e", engine, "-C", to_git_bash_path(workdir), "-t", name]
     if model:
@@ -744,8 +778,8 @@ def run_agent(engine, model, effort, workdir, prompt, name, timeout):
     if effort:
         args += ["-f", effort]
     _CTX.task, _CTX.last_run = name, None
-    with _prompt_argument(prompt) as prompt_args:
-        _run_agent_process(args + prompt_args, timeout, _chatonly_env())
+    with _prompt_argument(prompt) as prompt_args, _provider_env(engine) as env:
+        _run_agent_process(args + prompt_args, timeout, env)
     return last_output(read_log(name))
 
 
@@ -767,8 +801,8 @@ def reply_agent(engine, model, effort, workdir, name, answer, timeout):
     args += ["-C", to_git_bash_path(workdir), name]
     before = len(read_log(name))
     _CTX.task, _CTX.last_run = name, None
-    with _prompt_argument(answer) as answer_args:
-        _run_agent_process(args + answer_args, timeout, _chatonly_env())
+    with _prompt_argument(answer) as answer_args, _provider_env(engine) as env:
+        _run_agent_process(args + answer_args, timeout, env)
     after = read_log(name)
     if len(after) == before:
         return None  # nothing was appended -> the resume died before its block; don't echo stale
@@ -906,9 +940,9 @@ def run_agent_live(engine, model, effort, workdir, prompt, name, timeout, on_del
     if effort:
         args += ["-f", effort]
     _CTX.task, _CTX.last_run = name, None
-    with _prompt_argument(prompt) as prompt_args:
+    with _prompt_argument(prompt) as prompt_args, _provider_env(engine, stream=True) as env:
         proc = _popen_process_tree(args + prompt_args, stdout=subprocess.DEVNULL,
-                                   stderr=subprocess.DEVNULL, cwd=HERE, env=_stream_env())
+                                   stderr=subprocess.DEVNULL, cwd=HERE, env=env)
         try:
             _tail_task_log(name, proc, timeout, on_delta)
         finally:
@@ -929,9 +963,9 @@ def reply_agent_live(engine, model, effort, workdir, name, answer, timeout, on_d
     before_bytes = _log_size(name)
     before_text = len(read_log(name))
     _CTX.task, _CTX.last_run = name, None
-    with _prompt_argument(answer) as answer_args:
+    with _prompt_argument(answer) as answer_args, _provider_env(engine, stream=True) as env:
         proc = _popen_process_tree(args + answer_args, stdout=subprocess.DEVNULL,
-                                   stderr=subprocess.DEVNULL, cwd=HERE, env=_stream_env())
+                                   stderr=subprocess.DEVNULL, cwd=HERE, env=env)
         try:
             _tail_task_log(name, proc, timeout, on_delta, start_size=before_bytes)
         finally:
@@ -957,10 +991,8 @@ def reply_agent_live(engine, model, effort, workdir, name, answer, timeout, on_d
 import urllib.request as _urlreq
 import urllib.error as _urlerr
 
-# The chat-only profile the bridge's opencode sessions must run under. `"tools": {"*": false}` in
-# providers/opencode/chat-only.json disables EVERY tool -- built-ins and MCP servers alike -- and
-# OPENCODE_CONFIG merges with (does not replace) the user's own config, so providers/models/auth
-# still work. WHY this matters: AGENT_CHAT_ONLY=1 only reaches the agent.sh provider scripts.
+# The opt-in native server bypasses the agent.sh provider scripts. Give it its own
+# configuration too, for the lifetime of that server rather than an individual request.
 OPENCODE_CHATONLY_AGENT = "neoxider-chat-only"
 OPENCODE_CHATONLY_CONFIG = os.environ.get("AGENT_OPENCODE_CHATONLY_CONFIG") or os.path.join(
     PROVIDERS_DIR, "opencode", "chat-only.json")
@@ -1003,11 +1035,19 @@ def _ensure_opencode_server():
         _OC["base"] = None
         port = _free_port()
         env = dict(os.environ)
-        env["OPENCODE_CONFIG"] = OPENCODE_CHATONLY_CONFIG.replace("\\", "/")
-        proc = _popen_process_tree(
-            _cli_command("opencode", "serve", "--port", str(port), "--hostname", "127.0.0.1"),
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env,
-        )
+        config = tempfile.TemporaryDirectory(prefix="neoxider-native-chat-")
+        try:
+            directory = _isolate_opencode(env, config.name)
+            shutil.copyfile(OPENCODE_CHATONLY_CONFIG, os.path.join(directory, "opencode.json"))
+            with _PROCESS_TREES_LOCK:  # bind config ownership before shutdown can claim the Job
+                proc = _popen_process_tree(
+                    _cli_command("opencode", "serve", "--port", str(port), "--hostname", "127.0.0.1"),
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env,
+                )
+                proc._neoxider_opencode_config = config
+        except BaseException:
+            config.cleanup()
+            raise
         base = "http://127.0.0.1:%d" % port
         # wait for /api/health
         for _ in range(120):

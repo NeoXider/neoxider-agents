@@ -1098,6 +1098,70 @@ class ChatOnlyEnvTests(unittest.TestCase):
         self.assertEqual(env.get("AGENT_CHAT_ONLY"), "1")
         self.assertNotIn("AGENT_CHAT_ONLY", os.environ)  # _chatonly_env must copy, not mutate
 
+    def test_opencode_bridge_isolates_each_client_and_cleans_up_on_error(self):
+        inherited = {"OPENCODE_CONFIG_CONTENT": '{"mcp":{"servers":{"old":{}}}}',
+                     "OPENCODE_CONFIG": "old.json", "OPENCODE_CLI_CONFIG_CONTENT": "{}",
+                     "OPENCODE_CONFIG_DIR": "old", "XDG_DATA_HOME": "auth-store"}
+        with mock.patch.dict(os.environ, inherited), srv._provider_env("opencode") as first:
+            root = first["XDG_CONFIG_HOME"]
+            self.assertEqual(first["XDG_DATA_HOME"], "auth-store")
+            self.assertEqual(first["AGENT_OPENCODE_STANDALONE"], "1")
+            self.assertEqual(first["OPENCODE_CONFIG_PROJECT_DISABLE"], "1")
+            self.assertEqual(first["OPENCODE_DISABLE_CLAUDE_CODE"], "1")
+            self.assertEqual(first["OPENCODE_CONFIG_DIR"], os.path.join(root, "opencode"))
+            self.assertEqual(os.listdir(first["OPENCODE_CONFIG_DIR"]), [])
+            for key in ("OPENCODE_CONFIG", "OPENCODE_CONFIG_CONTENT", "OPENCODE_CLI_CONFIG_CONTENT"):
+                self.assertNotIn(key, first)
+            for error in (TimeoutError, KeyboardInterrupt, RuntimeError):
+                with self.assertRaises(error), srv._provider_env("opencode", stream=True) as second:
+                    other = second["XDG_CONFIG_HOME"]
+                    self.assertNotEqual(root, other)
+                    self.assertEqual(second["AGENT_STREAM_TEXT"], "1")
+                    raise error()
+                self.assertFalse(os.path.exists(other))
+                self.assertTrue(os.path.isdir(root))
+            with srv._provider_env("codex") as unchanged:
+                self.assertEqual(unchanged["OPENCODE_CONFIG_DIR"], "old")
+            self.assertEqual(os.environ["OPENCODE_CONFIG_DIR"], "old")
+        self.assertFalse(os.path.exists(root))
+
+    def test_opencode_isolation_reaches_actual_launch_paths(self):
+        roots = []
+
+        def capture(env):
+            self.assertEqual(env["AGENT_OPENCODE_STANDALONE"], "1")
+            self.assertTrue(os.path.isdir(env["OPENCODE_CONFIG_DIR"]))
+            roots.append(env["XDG_CONFIG_HOME"])
+            raise TimeoutError("fixture")
+
+        with mock.patch.object(srv, "read_log", return_value=""), \
+                mock.patch.object(srv, "_run_agent_process", side_effect=lambda *a: capture(a[-1])), \
+                mock.patch.object(srv, "_popen_process_tree", side_effect=lambda *a, **k: capture(k["env"])):
+            for launch in (srv.run_agent, srv.reply_agent, srv.run_agent_live, srv.reply_agent_live):
+                extra = [lambda _: None] if launch in (srv.run_agent_live, srv.reply_agent_live) else []
+                with self.assertRaisesRegex(TimeoutError, "fixture"):
+                    launch("opencode", "a/b", "", ".", "text", "task", 15, *extra)
+        self.assertEqual(len(set(roots)), 4)
+        self.assertFalse(any(os.path.exists(root) for root in roots))
+
+    def test_native_opencode_config_lives_only_until_the_owned_server_closes(self):
+        state = {"base": None, "proc": None, "lock": threading.Lock()}
+        proc = argparse.Namespace(poll=lambda: None)
+        with mock.patch.object(srv, "_OC", state), mock.patch.object(srv, "_free_port", return_value=18181), \
+                mock.patch.object(srv, "_popen_process_tree", return_value=proc) as popen, \
+                mock.patch.object(srv._urlreq, "urlopen") as urlopen, \
+                mock.patch.object(srv, "_terminate_process_tree", side_effect=srv._close_process_tree_container):
+            urlopen.return_value.__enter__.return_value.status = 200
+            base = srv._ensure_opencode_server()
+            env = popen.call_args.kwargs["env"]
+            root = env["XDG_CONFIG_HOME"]
+            with open(os.path.join(env["OPENCODE_CONFIG_DIR"], "opencode.json"), encoding="utf-8") as file:
+                self.assertIn(srv.OPENCODE_CHATONLY_AGENT, json.load(file)["agent"])
+            self.assertEqual(srv._ensure_opencode_server(), base)
+            self.assertEqual(popen.call_count, 1)
+            srv.opencode_native_kill()
+            self.assertFalse(os.path.exists(root))
+
     def test_run_agent_passes_chatonly_env_to_subprocess(self):
         captured = {}
 

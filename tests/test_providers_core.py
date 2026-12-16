@@ -305,9 +305,18 @@ class Commands(unittest.TestCase):
             with patch.dict(os.environ, {"AGENT_OPENCODE_STANDALONE": "1"}):
                 args, _ = provider.command("model", "high", "D:/Temp/agents-ux/providers", "", False)
             self.assertIn("--standalone", args)
-        with patch("neoxider_agents.providers.executable", return_value=["opencode"]),                 patch("neoxider_agents.providers.run_supports_flag", return_value=False),                 patch.dict(os.environ, {"AGENT_OPENCODE_STANDALONE": "1"}):
-            args, _ = get_provider("opencode").command("model", "high", "D:/Temp/agents-ux/providers", "", False)
-        self.assertNotIn("--standalone", args)
+        with patch("neoxider_agents.providers.executable", return_value=["pinned-opencode"]), \
+                patch("neoxider_agents.providers.run_supports_flag", return_value=False), \
+                patch.dict(os.environ, {"AGENT_OPENCODE_STANDALONE": "1"}), \
+                patch("neoxider_agents.providers.capture") as capture:
+            for response in ((124, ""), (0, "2.5.1"), (1, "1.20.1")):
+                capture.return_value = response
+                with self.assertRaisesRegex(ValueError, "standalone"):
+                    get_provider("opencode").command("model", "high", "work")
+                capture.assert_called_with(["pinned-opencode", "--version"])
+            capture.return_value = (0, "1.18.16")
+            args, _ = get_provider("opencode").command("model", "high", "work")
+            self.assertNotIn("--standalone", args)
 
     def test_opencode_directory_flag_dropped_when_cli_lacks_it(self):
         with patch("neoxider_agents.providers.executable", return_value=["opencode"]), \
@@ -376,9 +385,22 @@ class Commands(unittest.TestCase):
 
     def test_opencode_chat_only_config(self):
         args, env = self.command("opencode", chat_only=True)
+        self.assertIn("--standalone", args)
         self.assertIn("neoxider-chat-only", args)
         data = json.loads(Path(env["OPENCODE_CONFIG"]).read_text(encoding="utf-8"))
         self.assertEqual(data["agent"]["neoxider-chat-only"]["tools"], {"*": False})
+
+    def test_opencode_bridge_stages_only_in_the_private_config_directory(self):
+        with tempfile.TemporaryDirectory() as root:
+            with patch.dict(os.environ, {"AGENT_OPENCODE_BRIDGE_CONFIG": root,
+                                        "AGENT_OPENCODE_STANDALONE": "1",
+                                        "AGENT_OPENCODE_FREETIER_COMPAT": "1"}):
+                args, env = self.command("opencode", chat_only=True)
+            self.assertIn("--standalone", args)
+            self.assertIn("neoxider-freetier", args)
+            self.assertEqual(json.loads(env["NEOXIDER_STAGE_FILES"]),
+                             {str(Path(root) / "opencode.json"): env["OPENCODE_CONFIG"]})
+            self.assertFalse(list(Path(root).iterdir()))
 
     def test_opencode_freetier_compat_selects_reduced_profile(self):
         with patch.dict(os.environ, {"AGENT_OPENCODE_FREETIER_COMPAT": "1"}):
