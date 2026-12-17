@@ -202,6 +202,10 @@ def assess(store, name, meta, options, explicit, now):
         return row
     from .providers import known_limits
     limit = known_limits(store.root, now).get(provider.engine)
+    # OpenCode serves independent model routes. An unnamed limit still covers the engine.
+    if (limit and provider.engine == "opencode" and limit.get("model") and meta.get("model")
+            and limit["model"] != meta["model"]):
+        limit = None
     if limit and not force and provider.engine == "codex":
         # Providers lift limits early (2026-12-03: days before the stated reset). A throttled probe (at most one
         # tiny call per re-check interval) clears the recorded refusal when Codex answers, so --watch resumes.

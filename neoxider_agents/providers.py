@@ -596,8 +596,24 @@ def clear_limit(root, engine):
         pass
 
 
+def refusal_deadline(row):
+    """Resolve both saved absolute deadlines and relative hints from free_limit_reset_note."""
+    until = row.get("resets_epoch")
+    if type(until) in (int, float):
+        return until
+    recorded = row.get("recorded_epoch")
+    if type(recorded) not in (int, float):
+        return 0
+    match = re.fullmatch(r"([0-9]{1,6}(?:[.][0-9]+)?) (min|h)", str(row.get("resets", "")).strip())
+    if match:
+        span = float(match[1]) * (3600 if match[2] == "h" else 60)
+        if span > 0:
+            return recorded + span
+    return recorded + 6 * 3600
+
+
 def known_limits(root=None, now=None):
-    """Recorded limits that are still in force: absolute resets in the future, relative/unknown ones for 6 hours."""
+    """Return refusals still in force, using the same deadlines as the limits command."""
     try:
         known = json.loads(limits_path(root).read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -607,9 +623,7 @@ def known_limits(root=None, now=None):
     for engine, row in (known.items() if isinstance(known, dict) else ()):
         if not isinstance(row, dict):
             continue
-        until = row.get("resets_epoch")
-        if not isinstance(until, (int, float)):
-            until = float(row.get("recorded_epoch") or 0) + 6 * 3600
+        until = refusal_deadline(row)
         if until > now:
             active[engine] = dict(row, until=until)
     return active

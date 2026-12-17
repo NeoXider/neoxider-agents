@@ -367,6 +367,16 @@ class RecordedLimitsTests(unittest.TestCase):
         self.addCleanup(logs.cleanup)
         self.root = logs.name
 
+    def test_relative_refusal_uses_recorded_time_across_restarts(self):
+        from neoxider_agents.providers import refusal_deadline
+        for hint, seconds in (("1.0 h", 3600), ("15 min", 900), ("unknown", 21600)):
+            row = {"recorded_epoch": 1000, "resets": hint}
+            self.assertEqual(refusal_deadline(row), 1000 + seconds)
+            data = {"opencode": row}
+            self.assertTrue(limits._refusal("opencode", data, 999 + seconds)["in_force"])
+            self.assertFalse(limits._refusal("opencode", data, 1000 + seconds)["in_force"])
+        self.assertEqual(refusal_deadline(dict(row, resets_epoch=3400)), 3400)
+
     def test_opencode_without_a_refusal_says_it_records_no_limits(self):
         report = limits.read_recorded("opencode", self.root)
         self.assertEqual(limits.UNKNOWN, report["state"])

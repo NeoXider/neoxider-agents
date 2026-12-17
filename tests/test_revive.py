@@ -309,6 +309,18 @@ class ReviveTests(unittest.TestCase):
         actions = {row["name"]: row["action"] for row in data["skipped"]}
         self.assertIn("usage limit not reset", actions["loop"])
 
+    def test_opencode_refusal_does_not_block_another_model(self):
+        from neoxider_agents import providers
+        self.seed("other", "error", model="model-b")
+        self.seed("limited", "error", model="model-a")
+        providers.record_limit(self.store.root, "opencode", "model-a", "usage limit; try again at Dec 31st, 2099 11:00 AM")
+        provider = providers.get_provider("fixture")
+        provider.engine = "opencode"
+        with mock.patch.object(providers, "get_provider", return_value=provider):
+            _, data, _ = self.json_revive("--dry-run", "--max-attempts", "0")
+        self.assertIn("other", [row["name"] for row in data["candidates"]])
+        self.assertIn("usage limit", {r["name"]: r["action"] for r in data["skipped"]}["limited"])
+
     def test_a_recorded_codex_limit_is_rechecked_and_a_dry_run_never_probes(self):
         # 2026-12-03: Codex lifted its limit days early; revive kept skipping on the recorded reset until then.
         from neoxider_agents import limits, providers

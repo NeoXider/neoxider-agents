@@ -297,9 +297,8 @@ def _refusal(engine, recorded, now):
     row = recorded.get(engine)
     if not isinstance(row, dict) or not _number(row.get("recorded_epoch")):
         return None
-    until = row.get("resets_epoch")
-    if not _number(until):
-        until = row["recorded_epoch"] + UNTIMED_REFUSAL_SECONDS
+    from .providers import refusal_deadline
+    until = refusal_deadline(row)
     return {"at": _local(row["recorded_epoch"]), "epoch": row["recorded_epoch"], "model": row.get("model") or None,
             "resets": row.get("resets") or None, "in_force": until > now, "reason": row.get("reason") or None}
 
