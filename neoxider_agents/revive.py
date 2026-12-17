@@ -155,6 +155,10 @@ def assess(store, name, meta, options, explicit, now):
         row["action"] = "skip: engine %s cannot resume a session; use restart --fresh" % provider.engine
         return row
     if not session:
+        # The provider may have died before issuing its first session ID. Missing
+        # identity alone cannot tell an external scheduler whether a replay is safe.
+        if state == "stopped":
+            row["process_state"], _ = liveness(meta)
         row["action"] = "skip: no saved session id; use restart --fresh"
         return row
     alive, pid = liveness(meta)

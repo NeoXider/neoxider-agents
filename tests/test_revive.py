@@ -203,6 +203,15 @@ class ReviveTests(unittest.TestCase):
         _, data, _ = self.json_revive("--dry-run", "--stale", "0")
         self.assertEqual([row["name"] for row in data["candidates"]], ["fresh"])
 
+    def test_stopped_without_session_exposes_liveness_but_never_revives(self):
+        self.seed("early", "stopped", session="")
+        for state in ("unknown", "alive", "dead"):
+            with mock.patch.object(revive, "liveness", return_value=(state, "")):
+                _, data, _ = self.json_revive("--dry-run", "--state", "stopped", "early")
+            self.assertFalse(data["candidates"])
+            self.assertEqual(data["skipped"][0]["process_state"], state)
+            self.assertIn("no saved session", data["skipped"][0]["action"])
+
     def test_liveness_by_pid_decides_before_quiet_time(self):
         sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], **hidden_kwargs())
         dead_stamp = pid_stamp(sleeper.pid)
