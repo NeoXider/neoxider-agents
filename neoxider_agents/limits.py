@@ -16,7 +16,8 @@ Claude Code prints a ``rate_limit_event`` into its stream-json during a turn: ``
 each window it reports (``five_hour``, ``seven_day``) to ``utilization`` (a fraction, 0.41 = 41%) and ``resetsAt``
 (epoch seconds), next to the request's overall ``status`` (``allowed``, ``allowed_warning``, ``rejected``). neoxider
 keeps that stream in each Claude task's raw log (``NAME.log`` in the agent logs directory), so ``limits -e claude``
-reads the newest such reading. Other engines record no windows locally; for them ``limits`` reports the last refusal a
+reads the newest such reading. OpenCode reads the Go allowance from its local CLI server.
+For engines without usage windows, ``limits`` reports the last refusal a
 task recorded in ``limits.json`` (the note ``doctor`` also reads), if any.
 """
 import glob
@@ -372,6 +373,42 @@ def read_recorded(engine, root=None, recorded=None):
     return report
 
 
+GO_WINDOWS = {"rolling": "5-hour", "weekly": "Weekly", "monthly": "Monthly"}
+
+
+def opencode_go_limits(timeout=4):
+    """Ask the local OpenCode server for Go allowance without invoking a model."""
+    from .providers import executable
+    try:
+        result = subprocess.run(
+            [*executable("opencode"), "api", "get", "/api/experimental/usage/limits"],
+            capture_output=True, encoding="utf-8", errors="replace", timeout=timeout,
+        )
+        if result.returncode:
+            return None
+        payload = json.loads(result.stdout)
+        go = payload["data"]["go"]
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+        return None
+    if not isinstance(go, dict):
+        return None
+    now = time.time()
+    windows = []
+    for key, label in GO_WINDOWS.items():
+        bucket = go.get(key)
+        if not isinstance(bucket, dict):
+            continue
+        percent, reset = bucket.get("percent"), bucket.get("resetsAt")
+        if not _number(percent) or not 0 <= percent <= 100:
+            continue
+        reset = reset / 1000 if _number(reset) and reset > 0 else None
+        windows.append(dict(id=key, label=label, used_percent=percent,
+                            resets_at=reset, limited=bucket.get("limited") is True,
+                            stale=reset is not None and reset <= now))
+    return dict(plan_type="OpenCode Go", source="provider", fetched_at=now,
+                windows=windows) if windows else None
+
+
 def probe_codex(timeout=180):
     """One tiny read-only turn in an empty folder; the answer or the refusal decides."""
     with tempfile.TemporaryDirectory() as empty:
@@ -391,10 +428,24 @@ def probe_codex(timeout=180):
 
 
 def describe(report):
-    parts = ["%s: %s" % (report["engine"], report["state"])]
+    state = report["state"]
+    if report.get("opencode_go"):
+        state = "free-route status " + state
+    parts = ["%s: %s" % (report["engine"], state)]
     refusal = report.get("refusal")
     if report.get("reset") and not (refusal and report["reset"] == refusal.get("resets")):
         parts.append("reset %s" % report["reset"])
+    go = report.get("opencode_go")
+    if go:
+        parts.append(go["plan_type"])
+        for window in go["windows"]:
+            remaining = 100 - window["used_percent"]
+            line = "%s %.1f%% used, %.1f%% left" % (window["label"], window["used_percent"], remaining)
+            if window["stale"]:
+                line = window["label"] + " (reading expired)"
+            elif window["resets_at"] and (reset := _local(window["resets_at"])):
+                line += " (resets %s)" % reset
+            parts.append(line)
     for key, window in sorted(report.get("windows", {}).items()):
         text = "%s %.0f%%" % (WINDOW_NAMES.get(key, key), window["used_percent"])
         if window.get("stale"):
@@ -533,7 +584,11 @@ def _report(engine, opts, recorded):
         return _codex_report(opts)
     if engine == "claude":
         return read_claude(recorded=recorded)
-    return read_recorded(engine, recorded=recorded)
+    report = read_recorded(engine, recorded=recorded)
+    if engine == "opencode" and (go := opencode_go_limits()):
+        report["opencode_go"] = go
+        report["note"] = "OpenCode Go allowance is separate from free-route limits"
+    return report
 
 
 def command(opts, args):

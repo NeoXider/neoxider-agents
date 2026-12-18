@@ -391,10 +391,42 @@ class RecordedLimitsTests(unittest.TestCase):
         self.assertIn("last refusal", limits.describe(report))
 
     def test_an_old_refusal_without_a_reset_time_is_no_longer_in_force(self):
-        write_refusal(self.root, "opencode", time.time() - 7 * 3600)
+        write_refusal(self.root, "opencode", time.time() - 7 * 3600, resets="unknown")
         report = limits.read_recorded("opencode", self.root)
         self.assertEqual(limits.UNKNOWN, report["state"])
         self.assertIn("no longer in force", limits.describe(report))
+
+
+class OpenCodeGoLimitsTests(unittest.TestCase):
+    @mock.patch("neoxider_agents.providers.executable", return_value=["opencode"])
+    @mock.patch.object(limits.subprocess, "run")
+    def test_reads_all_go_windows_and_ignores_workspace(self, run, executable):
+        now = time.time()
+        reset = int((now + 3600) * 1000)
+        run.return_value = limits.subprocess.CompletedProcess([], 0, json.dumps({"data": {
+            "workspace": {"label": "private"},
+            "go": {"rolling": {"percent": 0, "resetsAt": reset, "limited": False},
+                   "weekly": {"percent": 75, "resetsAt": reset, "limited": False},
+                   "monthly": {"percent": 100, "resetsAt": reset, "limited": True}}
+        }}))
+        report = limits._report("opencode", {}, {})
+        go = report["opencode_go"]
+        self.assertEqual(["rolling", "weekly", "monthly"], [item["id"] for item in go["windows"]])
+        self.assertEqual(reset / 1000, go["windows"][1]["resets_at"])
+        self.assertTrue(go["windows"][2]["limited"])
+        self.assertEqual(limits.UNKNOWN, report["state"])
+        self.assertNotIn("private", json.dumps(report))
+        self.assertIn("Weekly 75.0% used, 25.0% left", limits.describe(report))
+        self.assertEqual(["opencode", "api", "get", "/api/experimental/usage/limits"], run.call_args.args[0])
+
+    @mock.patch("neoxider_agents.providers.executable", return_value=["opencode"])
+    @mock.patch.object(limits.subprocess, "run")
+    def test_missing_go_and_cli_failure_leave_free_route_reporting_intact(self, run, executable):
+        for code, body in [(0, '{"data":{"go":null}}'), (1, "unsupported endpoint")]:
+            run.return_value = limits.subprocess.CompletedProcess([], code, body)
+            report = limits._report("opencode", {}, {})
+            self.assertNotIn("opencode_go", report)
+            self.assertEqual(limits.UNKNOWN, report["state"])
 
 
 class BareLimitsTests(unittest.TestCase):

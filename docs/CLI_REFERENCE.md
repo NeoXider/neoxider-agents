@@ -239,6 +239,7 @@ notification, so the user sees nothing. If you already launched that way, attach
 & $SK limits -e codex              # codex: limited, reset 2026-12-03 14:14 / codex: available, short window 34%, weekly 80%
 & $SK limits -e claude             # claude: available, weekly 42% (resets 2026-12-09 08:00), seen 2026-12-02 22:37 in task NAME
 & $SK limits -e claude --json      # windows{five_hour,seven_day}: used_percent, resets_at, reset, stale; source, task, seen_at
+& $SK limits -e opencode --json    # Go allowance in opencode_go, free-route refusal separately
 & $SK limits --probe --json        # safe to poll: probes only while limited/unknown, at most once per 10 min
 ```
 

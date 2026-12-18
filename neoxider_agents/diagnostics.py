@@ -352,6 +352,11 @@ def doctor(store, opts, args, single=False):
                 snapshot = codex_live_limits()
                 if snapshot:
                     data["limits"] = snapshot
+            if args[0] == "opencode" and data.get("available"):
+                from .limits import opencode_go_limits
+                snapshot = opencode_go_limits()
+                if snapshot:
+                    data["limits"] = snapshot
             data["_doctor_deep"] = args[0] == "codex" or callable(getattr(provider, "doctor_deep", None))
         else:
             data = bounded_probes(args)[0]

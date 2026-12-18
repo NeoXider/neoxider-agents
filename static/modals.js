@@ -32,6 +32,7 @@ function renderDoctor(d) {
     const title = PROVIDERS[e.engine]?.label || e.engine;
     const limits = e.limits || {};
     const windows = limits.windows?.length ? limits.windows : [limits.primary, limits.secondary].filter(Boolean);
+    const go = limits.plan_type === "OpenCode Go";
     const estimate = e.usage?.windows || [];
     const refusal = e.limit_refusal;
     const refusalUntil = refusal?.until ?? refusal?.resets_at;
@@ -39,7 +40,7 @@ function renderDoctor(d) {
     for (const w of windows) {
       const percent = w.used_percent ?? w.utilization;
       const expired = doctorWindowExpired(w, now);
-      const used = !expired && !limited && typeof percent === "number" && Number.isFinite(percent)
+      const used = !expired && (!limited || go) && typeof percent === "number" && Number.isFinite(percent)
         ? Math.max(0, Math.min(100, percent)) : null;
       const cls = used >= 80 ? "hi" : used >= 55 ? "mid" : "";
       const remaining = used === null ? null : 100 - used;
@@ -49,7 +50,7 @@ function renderDoctor(d) {
       const details = [used === null || limits.source === "provider" ? "" : t("doctor.recorded"),
         observed,
         expired ? t("doctor.window_expired") : doctorReset(w)].filter(Boolean).join(" · ");
-      h += `<div class="doctor-limit"><div class="doctor-limit-head"><span>${doctorEsc(title + " · " + doctorWindowName(w))}</span><span>${doctorEsc(text)}</span></div>
+      h += `<div class="doctor-limit"><div class="doctor-limit-head"><span>${doctorEsc((go ? limits.plan_type : title) + " · " + doctorWindowName(w))}</span><span>${doctorEsc(text)}</span></div>
         ${remaining === null ? "" : '<div class="bar"><i class="' + cls + '" style="width:' + remaining + '%"></i></div>'}
         <div class="doctor-limit-meta">${doctorEsc(details)}</div></div>`;
     }
