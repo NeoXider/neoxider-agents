@@ -16,12 +16,12 @@ ID = re.compile(r"^[A-Za-z0-9._:-]+/[A-Za-z0-9._:~/\-]+$")
 ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 
 
-def bounded_capture(argv, timeout=20, tolerate_exit=False):
+def bounded_capture(argv, timeout=20, tolerate_exit=False, *, env=None):
     from .process import spawn
     from .providers import close_diagnostic_tree, drain_diagnostic_pipe
     data, sleeper = bytearray(), Event()
     deadline = time.monotonic() + timeout
-    tree = spawn(argv, os.devnull)
+    tree = spawn(argv, os.devnull, env=env) if env is not None else spawn(argv, os.devnull)
     problem = ""
     try:
         while True:
@@ -161,6 +161,8 @@ def catalogue(engine="opencode", provider="", refresh=False, timeout=20):
         raise ValueError("invalid provider id")
     if engine == "opencode":
         base = executable(engine)
+        if os.environ.get("AGENT_OPENCODE_STANDALONE") == "1":
+            base = [*base, "--standalone"]
         argv = base + ["models"] + ([provider] if provider else []) + ["--verbose"]
         if refresh:
             argv.append("--refresh")

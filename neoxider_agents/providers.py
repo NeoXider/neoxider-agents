@@ -19,10 +19,10 @@ ACP_ENGINES = ("kimi", "devin", "junie")
 # Engines whose process is Claude Code and prints its stream-json.
 CLAUDE_ENGINES = ("claude", "glm")
 FAILURE = re.compile(r"usage limit|rate.?limit|quota exceeded|insufficient (quota|credit)|payment required|requires a newer version of|unrecognized_model|issue with the selected model|model[^.?!]*(not found|unavailable|unknown)|unauthoriz|invalid api key|authentication (failed|error)|token expired|session expired|not logged in|please (run|log ?in)|no models are currently available", re.I)
+_RESET_SPAN = r"(\d{1,9}(?:\.\d+)?)\s*(ms|milliseconds?|seconds?|secs?|s|minutes?|mins?|m|hours?|hrs?|h|days?|d)\b"
 RESET_PATTERNS = (
     re.compile(r"try again at ([^.;\n]+)", re.I),
-    re.compile(r"resets?\s+in\s+(\d+(?:\.\d+)?\s*(?:ms|milliseconds?|seconds?|secs?|s|minutes?|mins?|m|hours?|hrs?|h|days?|d))", re.I),
-    re.compile(r"retry\s+after\s+(\d+(?:\.\d+)?\s*(?:ms|milliseconds?|seconds?|secs?|s|minutes?|mins?|m|hours?|hrs?|h|days?|d))", re.I),
+    re.compile(r"(?:resets?\s+in|retry\s+after)\s+(" + _RESET_SPAN + ")", re.I),
     re.compile(r"available again ([^.;\n]+)", re.I),
 )
 CONFLICT = re.compile(r"thread-store conflict|already has an active writer|code\s+-32600", re.I)
@@ -561,43 +561,99 @@ def limits_path(root=None):
     return Path(base) / "limits.json"
 
 
-def record_limit(root, engine, model, reason):
-    """Remember an engine's usage limit so doctor and later runs can warn before the next call fails."""
-    from activity import redact
+def limit_model(model, resolved_model=None):
+    """Prefer the provider id. Older task labels append the selected effort to it."""
+    if resolved_model is not None:
+        return str(resolved_model).partition("#")[0]
+    return re.sub(r"-(?:none|minimal|low|medium|high|xhigh|max|ultra)$", "", str(model or "").partition("#")[0])
+
+
+def _refusals(row):
+    if not isinstance(row, dict):
+        return {}
+    if isinstance(row.get("by_model"), dict):
+        return {key: value for key, value in row["by_model"].items() if isinstance(value, dict)}
+    return {limit_model(row.get("model"), row.get("resolved_model")): row}
+
+
+def _update_limit(root, engine, entry=None, model=None):
+    """Serialize writers across processes; keep a flat last-refusal view for older readers."""
+    from .state import Lock, atomic_write
     path = limits_path(root)
+    if entry is None and not path.exists():
+        return
     try:
-        try:
-            known = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            known = {}
-        if not isinstance(known, dict):
-            known = {}
-        resets = redact(parse_limit_reset(reason or ""))
-        known[engine] = dict(model=model, resets=resets, resets_epoch=parse_reset_epoch(resets),
-                             recorded_epoch=time.time(), reason=redact(" ".join((reason or "").split()))[:300])
         path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = path.with_name("%s.tmp.%s" % (path.name, os.getpid()))
-        temporary.write_text(json.dumps(known, ensure_ascii=False, indent=1), encoding="utf-8")
-        os.replace(temporary, path)
-    except OSError:
+        with Lock(path, timeout=2):
+            try:
+                known = json.loads(path.read_text(encoding="utf-8"))
+            except (FileNotFoundError, ValueError):
+                known = {}
+            if not isinstance(known, dict):
+                known = {}
+            if engine == "opencode" and model is not None:
+                rows = _refusals(known.get(engine))
+                if entry is not None:
+                    rows = {k: v for k, v in rows.items() if refusal_deadline(v) > entry["recorded_epoch"]}
+                    rows.pop(model, None)
+                    rows[model] = entry
+                elif rows.pop(model, None) is None:
+                    return
+                if rows:
+                    entry = dict(next(reversed(rows.values())))
+                    if len(rows) > 1:
+                        entry["by_model"] = rows
+            if entry is not None:
+                known[engine] = entry
+            elif known.pop(engine, None) is None:
+                return
+            atomic_write(path, json.dumps(known, ensure_ascii=False, indent=1))
+    except (OSError, ValueError):
         pass  # diagnostics only: never fail a task because the note could not be written
 
 
-def clear_limit(root, engine):
-    """Forget an engine's recorded limit after it completed a turn again (credits bought or window reset)."""
-    path = limits_path(root)
-    try:
-        known = json.loads(path.read_text(encoding="utf-8"))
-        if isinstance(known, dict) and known.pop(engine, None) is not None:
-            temporary = path.with_name("%s.tmp.%s" % (path.name, os.getpid()))
-            temporary.write_text(json.dumps(known, ensure_ascii=False, indent=1), encoding="utf-8")
-            os.replace(temporary, path)
-    except (OSError, ValueError):
-        pass
+def record_limit(root, engine, model, reason, *, resolved_model=None):
+    """Persist the display label and match OpenCode by its provider/model, regardless of effort."""
+    from activity import redact
+    resets = redact(parse_limit_reset(reason or ""))
+    row = dict(model=model, resets=resets, resets_epoch=parse_reset_epoch(resets),
+               recorded_epoch=time.time(), reason=redact(" ".join((reason or "").split()))[:300])
+    if engine == "opencode":
+        row["resolved_model"] = limit_model(model, resolved_model)
+    _update_limit(root, engine, row, row.get("resolved_model"))
 
 
-def known_limits(root=None, now=None):
-    """Recorded limits that are still in force: absolute resets in the future, relative/unknown ones for 6 hours."""
+def clear_limit(root, engine, model=None):
+    """A successful OpenCode turn only clears its own route. Omitting model clears the engine."""
+    _update_limit(root, engine, model=None if model is None else model.partition("#")[0])
+
+
+def refusal_deadline(row):
+    """Resolve both saved absolute deadlines and relative hints from free_limit_reset_note."""
+    until = row.get("resets_epoch")
+    if type(until) in (int, float):
+        return until
+    recorded = row.get("recorded_epoch")
+    if type(recorded) not in (int, float):
+        return 0
+    match = re.fullmatch(_RESET_SPAN, str(row.get("resets", "")).strip(), re.I | re.ASCII)
+    if match:
+        unit = match[2].lower()
+        scale = .001 if unit == "ms" or unit.startswith("milli") else {"s": 1, "m": 60, "h": 3600, "d": 86400}[unit[0]]
+        return recorded + float(match[1]) * scale
+    return recorded + 6 * 3600
+
+
+def active_refusal(row, now, model=None):
+    """Most recent active OpenCode refusal for this route or the whole engine."""
+    for key, value in reversed(_refusals(row).items()):
+        if (not key or model is None or key == model.partition("#")[0]) and refusal_deadline(value) > now:
+            return value
+    return None
+
+
+def known_limits(root=None, now=None, *, model=None):
+    """Return refusals still in force, using the same deadlines as the limits command."""
     try:
         known = json.loads(limits_path(root).read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -605,11 +661,11 @@ def known_limits(root=None, now=None):
     now = time.time() if now is None else now
     active = {}
     for engine, row in (known.items() if isinstance(known, dict) else ()):
+        if engine == "opencode":
+            row = active_refusal(row, now, model)
         if not isinstance(row, dict):
             continue
-        until = row.get("resets_epoch")
-        if not isinstance(until, (int, float)):
-            until = float(row.get("recorded_epoch") or 0) + 6 * 3600
+        until = refusal_deadline(row)
         if until > now:
             active[engine] = dict(row, until=until)
     return active

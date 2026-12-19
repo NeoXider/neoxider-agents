@@ -15,6 +15,47 @@ from neoxider_agents.output import LIMIT, MARK, OutputFilter
 from neoxider_agents.providers import CONFLICT, executable, failure_reason, get_provider, hidden_options, is_transient_failure, provider_info, which_native
 
 
+class ModelRefusals(unittest.TestCase):
+    def test_literal_model_suffix_and_oldest_active_refusal(self):
+        from neoxider_agents import providers
+        with tempfile.TemporaryDirectory() as root:
+            providers.record_limit(root, "opencode", "vendor/a-max-high", "retry after 1 day",
+                                   resolved_model="vendor/a-max")
+            providers.record_limit(root, "opencode", "vendor/a-medium", "retry after 3s",
+                                   resolved_model="vendor/a")
+            saved = json.loads(providers.limits_path(root).read_text(encoding="utf-8"))["opencode"]
+            now = saved["recorded_epoch"] + 3
+            self.assertNotIn("opencode", providers.known_limits(root, now, model="vendor/a"))
+            self.assertEqual(providers.known_limits(root, now)["opencode"]["resolved_model"], "vendor/a-max")
+            providers.clear_limit(root, "opencode", model="vendor/a-max")
+            self.assertNotIn("opencode", providers.known_limits(root, now))
+
+    def test_saved_relative_units_expire_at_recorded_time(self):
+        from neoxider_agents import providers
+        with tempfile.TemporaryDirectory() as root:
+            for hint, seconds in (("60s", 60), ("9 seconds", 9), ("1.5 minutes", 90), ("2 hrs", 7200),
+                                  ("3 hours", 10800), ("1 day", 86400), ("500 ms", .5),
+                                  ("5 milliseconds", .005), ("1 SEC", 1)):
+                with self.subTest(hint=hint):
+                    providers.record_limit(root, "opencode", "a", "rate limit, retry after " + hint)
+                    row = json.loads(providers.limits_path(root).read_text(encoding="utf-8"))["opencode"]
+                    end = row["recorded_epoch"] + seconds
+                    self.assertIn("opencode", providers.known_limits(root, now=end - .001))
+                    self.assertNotIn("opencode", providers.known_limits(root, now=end))
+
+    def test_legacy_and_global_opencode_refusals_remain_independent(self):
+        from neoxider_agents import providers
+        with tempfile.TemporaryDirectory() as root:
+            path = providers.limits_path(root)
+            path.write_text(json.dumps({"opencode": {"model": "vendor/a-max", "resets_epoch": 4102444800}}))
+            providers.record_limit(root, "opencode", "", "retry after 1 hour")
+            providers.clear_limit(root, "opencode", model="vendor/b")
+            self.assertIn("opencode", providers.known_limits(root, model="vendor/b"))
+            providers.clear_limit(root, "opencode", model="")
+            self.assertNotIn("opencode", providers.known_limits(root, model="vendor/b"))
+            self.assertIn("opencode", providers.known_limits(root, model="vendor/a#medium"))
+
+
 class Aliases(unittest.TestCase):
     def test_version_failure_does_not_claim_cli_is_healthy_or_missing(self):
         from neoxider_agents.providers import BaseProvider

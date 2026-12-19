@@ -203,6 +203,15 @@ class ReviveTests(unittest.TestCase):
         _, data, _ = self.json_revive("--dry-run", "--stale", "0")
         self.assertEqual([row["name"] for row in data["candidates"]], ["fresh"])
 
+    def test_stopped_without_session_exposes_liveness_but_never_revives(self):
+        self.seed("early", "stopped", session="")
+        for state in ("unknown", "alive", "dead"):
+            with mock.patch.object(revive, "liveness", return_value=(state, "")):
+                _, data, _ = self.json_revive("--dry-run", "--state", "stopped", "early")
+            self.assertFalse(data["candidates"])
+            self.assertEqual(data["skipped"][0]["process_state"], state)
+            self.assertIn("no saved session", data["skipped"][0]["action"])
+
     def test_liveness_by_pid_decides_before_quiet_time(self):
         sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], **hidden_kwargs())
         dead_stamp = pid_stamp(sleeper.pid)
@@ -299,6 +308,37 @@ class ReviveTests(unittest.TestCase):
         _, data, _ = self.json_revive("--dry-run", "--max-attempts", "0")
         actions = {row["name"]: row["action"] for row in data["skipped"]}
         self.assertIn("usage limit not reset", actions["loop"])
+
+    def test_opencode_refusal_does_not_block_another_model(self):
+        from neoxider_agents import providers
+        self.seed("other", "error", model="model-b")
+        self.seed("limited", "error", model="model-a")
+        providers.record_limit(self.store.root, "opencode", "model-a", "usage limit; try again at Dec 31st, 2099 11:00 AM")
+        provider = providers.get_provider("fixture")
+        provider.engine = "opencode"
+        with mock.patch.object(providers, "get_provider", return_value=provider):
+            _, data, _ = self.json_revive("--dry-run", "--max-attempts", "0")
+        self.assertIn("other", [row["name"] for row in data["candidates"]])
+        self.assertIn("usage limit", {r["name"]: r["action"] for r in data["skipped"]}["limited"])
+
+    def test_opencode_refusals_survive_other_success_and_effort_changes(self):
+        from neoxider_agents import providers
+        self.seed("same", "error", resolved_model="vendor/a", model="vendor/a-high", effort="high")
+        self.seed("other", "error", resolved_model="vendor/b", model="vendor/b-max")
+        self.seed("legacy", "error", model="vendor/a-medium")
+        providers.record_limit(self.store.root, "opencode", "vendor/a-max", "retry after 2 hours")
+        providers.record_limit(self.store.root, "opencode", "vendor/b", "retry after 3 hours")
+        provider = providers.get_provider("fixture")
+        provider.engine = "opencode"
+        with mock.patch.object(providers, "get_provider", return_value=provider):
+            _, data, _ = self.json_revive("--dry-run")
+            self.assertEqual({row["name"] for row in data["skipped"]}, {"same", "legacy", "other"})
+            providers.clear_limit(self.store.root, "opencode", model="vendor/b")
+            _, data, _ = self.json_revive("--dry-run")
+            self.assertEqual([row["name"] for row in data["candidates"]], ["other"])
+            self.assertEqual({row["name"] for row in data["skipped"]}, {"same", "legacy"})
+            providers.clear_limit(self.store.root, "opencode", model="vendor/a")
+            self.assertNotIn("opencode", providers.known_limits(self.store.root))
 
     def test_a_recorded_codex_limit_is_rechecked_and_a_dry_run_never_probes(self):
         # 2026-12-03: Codex lifted its limit days early; revive kept skipping on the recorded reset until then.

@@ -625,10 +625,10 @@ def provider_limit_seen(turn_failure, output_filter):
     return ""
 
 
-def warn_known_limit(store, engine):
+def warn_known_limit(store, engine, model=None):
     """One stderr line when this engine's last reported usage limit has not reset yet (never blocks the run)."""
     from .providers import known_limits
-    row = known_limits(store.root).get(engine)
+    row = known_limits(store.root, model=model).get(engine)
     if row:
         print("neoxider: warning: %s reported a usage limit (resets %s); this call may fail until then"
               % (engine, row.get("resets") or "unknown"), file=sys.stderr, flush=True)
@@ -872,7 +872,7 @@ def _execute(store, name, opts, provider, model, effort, session, prompt, resume
             (root / "scratch" / name).mkdir(parents=True, exist_ok=True)
         except OSError:
             pass
-    warn_known_limit(store, provider.engine)
+    warn_known_limit(store, provider.engine, model)
     if not quiet_answer:
         hint = " (progress/log echo off; --progress/-v to enable)" if not progress_on and not verbose else ""
         print("[neoxider] started task=%s engine=%s/%s%s" % (name, provider.engine, model, hint), flush=True)
@@ -1068,7 +1068,8 @@ def _execute(store, name, opts, provider, model, effort, session, prompt, resume
             from .providers import limit_line, record_limit
             marker = limit_line(name, provider.engine, model + ("-" + effort if effort else ""), reason) if limited else ""
             if limited:
-                record_limit(store.root, provider.engine, model + ("-" + effort if effort else ""), reason)
+                record_limit(store.root, provider.engine, model + ("-" + effort if effort else ""), reason,
+                             resolved_model=model)
             if quiet_answer:
                 print_answer(store, name)
                 print("neoxider: task=%s %s; %s" % (name, state, reason), file=sys.stderr)
@@ -1143,7 +1144,7 @@ def _execute(store, name, opts, provider, model, effort, session, prompt, resume
             state = "error" if code else "waiting" if files or looks_waiting(answer) else "done"
             if not code:
                 from .providers import clear_limit
-                clear_limit(store.root, provider.engine)
+                clear_limit(store.root, provider.engine, model=model)
             if code:
                 from .diagnostics import classify_failure
                 from dataclasses import asdict

@@ -155,6 +155,10 @@ def assess(store, name, meta, options, explicit, now):
         row["action"] = "skip: engine %s cannot resume a session; use restart --fresh" % provider.engine
         return row
     if not session:
+        # The provider may have died before issuing its first session ID. Missing
+        # identity alone cannot tell an external scheduler whether a replay is safe.
+        if state == "stopped":
+            row["process_state"], _ = liveness(meta)
         row["action"] = "skip: no saved session id; use restart --fresh"
         return row
     alive, pid = liveness(meta)
@@ -196,8 +200,9 @@ def assess(store, name, meta, options, explicit, now):
     if category in HUMAN_CATEGORIES and not force:
         row["action"] = "skip: %s failure needs a human; fix it, then --force" % category
         return row
-    from .providers import known_limits
-    limit = known_limits(store.root, now).get(provider.engine)
+    from .providers import known_limits, limit_model
+    model = limit_model(meta.get("model"), meta.get("resolved_model"))
+    limit = known_limits(store.root, now, model=model).get(provider.engine)
     if limit and not force and provider.engine == "codex":
         # Providers lift limits early (2026-12-03: days before the stated reset). A throttled probe (at most one
         # tiny call per re-check interval) clears the recorded refusal when Codex answers, so --watch resumes.

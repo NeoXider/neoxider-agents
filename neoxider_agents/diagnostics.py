@@ -181,10 +181,12 @@ def render(results, deep_engines, deep, generated, refusals=None):
     for engine, row in sorted(refusals.items()):
         left = int(row["until"] - generated)
         remaining = "resets in %dd%02dh" % (left // 86400, left % 86400 // 3600) if left >= 86400 else "resets in %dh%02dm" % (left // 3600, left % 3600 // 60)
+        model = row.get("model") if engine == "opencode" else None
         lines += ["=== %s usage limit (last reported by a task) ===" % engine,
                   "  LIMITED   resets %s (%s)%s" % (row.get("resets") or "unknown", remaining,
                                                    "" if isinstance(row.get("resets_epoch"), (int, float)) else "; reset time not exact"),
-                  "  revive    BLOCKED until the reset: resumed %s turns fail again; neoxider revive skips them" % engine]
+                  ("  revive    BLOCKED for %s until the reset" % model if model else
+                   "  revive    BLOCKED until the reset: resumed %s turns fail again; neoxider revive skips them" % engine)]
     for row in results:
         live = windows(row)
         source = {"latest_session": "latest session", "task_logs": "recorded task event", "claude_cache": "Claude Code usage cache"}.get(
@@ -205,7 +207,8 @@ def render(results, deep_engines, deep, generated, refusals=None):
                 left = int(reset - generated) if reset else None
                 note = "" if left is None else " resets soon" if left <= 0 else " resets in %dh%02dm" % (left // 3600, left % 3600 // 60)
                 lines.append("  %-9s [%s] %4.0f%% (window %s)%s" % (window.get("label") or "window", "#" * size + "-" * (10 - size), used, label, note))
-            lines.append(revive_line(live, generated))
+            if row["engine"] != "opencode":
+                lines.append(revive_line(live, generated))
         elif row["engine"] == "codex":
             lines += ["=== codex rate limits (from latest session) ===", "  no rate-limit data in recent sessions"]
     claude = next((row for row in results if row["engine"] == "claude"), None)
@@ -350,6 +353,11 @@ def doctor(store, opts, args, single=False):
                 data = _unknown(args[0], "error", "provider returned invalid diagnostic data")
             if args[0] == "codex" and "logged in using chatgpt" in (data.get("login") or "").lower():
                 snapshot = codex_live_limits()
+                if snapshot:
+                    data["limits"] = snapshot
+            if args[0] == "opencode" and data.get("available"):
+                from .limits import opencode_go_limits
+                snapshot = opencode_go_limits()
                 if snapshot:
                     data["limits"] = snapshot
             data["_doctor_deep"] = args[0] == "codex" or callable(getattr(provider, "doctor_deep", None))

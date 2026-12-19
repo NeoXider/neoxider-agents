@@ -89,6 +89,9 @@ def refusal(when):
 
 class LimitsTests(unittest.TestCase):
     def setUp(self):
+        go = mock.patch.object(limits, "opencode_go_limits", return_value=None)
+        go.start()
+        self.addCleanup(go.stop)
         # A bare `limits` also reads Claude task logs and limits.json: keep them away from the real agent logs.
         logs = tempfile.TemporaryDirectory()
         self.addCleanup(logs.cleanup)
@@ -367,6 +370,25 @@ class RecordedLimitsTests(unittest.TestCase):
         self.addCleanup(logs.cleanup)
         self.root = logs.name
 
+    def test_relative_refusal_uses_recorded_time_across_restarts(self):
+        from neoxider_agents.providers import refusal_deadline
+        for hint, seconds in (("1.0 h", 3600), ("15 min", 900), ("unknown", 21600)):
+            row = {"recorded_epoch": 1000, "resets": hint}
+            self.assertEqual(refusal_deadline(row), 1000 + seconds)
+            data = {"opencode": row}
+            self.assertTrue(limits._refusal("opencode", data, 999 + seconds)["in_force"])
+            self.assertFalse(limits._refusal("opencode", data, 1000 + seconds)["in_force"])
+        self.assertEqual(refusal_deadline(dict(row, resets_epoch=3400)), 3400)
+
+    def test_expired_last_model_does_not_hide_an_active_refusal(self):
+        first = dict(model="a", recorded_epoch=1000, resets="1 h")
+        last = dict(model="b", recorded_epoch=1100, resets="2 min")
+        data = {"opencode": dict(last, by_model={"a": first, "b": last})}
+        result = limits._refusal("opencode", data, 2000)
+        self.assertEqual(result["model"], "a")
+        self.assertTrue(result["in_force"])
+        self.assertFalse(limits._refusal("opencode", data, 4600)["in_force"])
+
     def test_opencode_without_a_refusal_says_it_records_no_limits(self):
         report = limits.read_recorded("opencode", self.root)
         self.assertEqual(limits.UNKNOWN, report["state"])
@@ -381,14 +403,80 @@ class RecordedLimitsTests(unittest.TestCase):
         self.assertIn("last refusal", limits.describe(report))
 
     def test_an_old_refusal_without_a_reset_time_is_no_longer_in_force(self):
-        write_refusal(self.root, "opencode", time.time() - 7 * 3600)
+        write_refusal(self.root, "opencode", time.time() - 7 * 3600, resets="unknown")
         report = limits.read_recorded("opencode", self.root)
         self.assertEqual(limits.UNKNOWN, report["state"])
         self.assertIn("no longer in force", limits.describe(report))
 
 
+class OpenCodeGoLimitsTests(unittest.TestCase):
+    @mock.patch("neoxider_agents.providers.executable", return_value=["opencode"])
+    @mock.patch("neoxider_agents.model_catalog.bounded_capture")
+    def test_reads_all_go_windows_and_ignores_workspace(self, run, executable):
+        now = time.time()
+        reset = int((now + 3600) * 1000)
+        run.return_value = json.dumps({"data": {
+            "workspace": {"label": "private"},
+            "go": {"rolling": {"percent": 0, "resetsAt": reset, "limited": False},
+                   "weekly": {"percent": 75, "resetsAt": reset, "limited": False},
+                   "monthly": {"percent": 100, "resetsAt": reset, "limited": True}}
+        }})
+        config = json.dumps({"provider": {"fixture": {}}, "policies": [
+            {"action": "mcp.use", "resource": "allowed-in-job", "effect": "allow"}]})
+        with mock.patch.dict(os.environ, {"OPENCODE_CONFIG_CONTENT": config,
+                                         "OPENCODE_SERVER_URL": "http://localhost:1"}):
+            report = limits._report("opencode", {}, {})
+            self.assertEqual(os.environ["OPENCODE_CONFIG_CONTENT"], config)
+        go = report["opencode_go"]
+        self.assertEqual(["rolling", "weekly", "monthly"], [item["id"] for item in go["windows"]])
+        self.assertEqual(reset / 1000, go["windows"][1]["resets_at"])
+        self.assertTrue(go["windows"][2]["limited"])
+        self.assertEqual(limits.UNKNOWN, report["state"])
+        self.assertNotIn("private", json.dumps(report))
+        self.assertIn("Weekly 75.0% used, 25.0% left", limits.describe(report))
+        self.assertEqual(["opencode", "--standalone", "api", "get", "/api/experimental/usage/limits"],
+                         run.call_args.args[0])
+        env = run.call_args.kwargs["env"]
+        self.assertNotIn("OPENCODE_SERVER_URL", env)
+        child = json.loads(env["OPENCODE_CONFIG_CONTENT"])
+        self.assertEqual(child["provider"], {"fixture": {}})
+        self.assertEqual(child["policies"][-1], {"action": "mcp.use", "resource": "*", "effect": "deny"})
+
+    @mock.patch("neoxider_agents.providers.executable", return_value=["opencode"])
+    @mock.patch("neoxider_agents.model_catalog.bounded_capture")
+    def test_missing_go_and_cli_failure_leave_free_route_reporting_intact(self, run, executable):
+        run.side_effect = ['{"data":{"go":null}}', RuntimeError("unsupported endpoint"), TimeoutError()]
+        for _ in range(3):
+            report = limits._report("opencode", {}, {})
+            self.assertNotIn("opencode_go", report)
+            self.assertEqual(limits.UNKNOWN, report["state"])
+
+    def test_usage_timeout_reaps_children_and_success_reaps_lingering_helpers(self):
+        from neoxider_agents.process import pid_alive
+        script = """
+import sys, subprocess, time, pathlib
+helper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+pathlib.Path(sys.argv[1]).write_text(str(helper.pid))
+if sys.argv[2] == "timeout":
+    time.sleep(60)
+print('{"data":{"go":{"rolling":{"percent":10}}}}')
+"""
+        with tempfile.TemporaryDirectory() as root:
+            for mode in ("success", "timeout"):
+                pid = Path(root) / mode
+                argv = [sys.executable, "-B", "-c", script, str(pid), mode]
+                with mock.patch("neoxider_agents.providers.executable", return_value=argv), \
+                        mock.patch.dict(os.environ, {"OPENCODE_CONFIG_CONTENT": "{}"}):
+                    result = limits.opencode_go_limits(timeout=4)
+                self.assertEqual(result is None, mode == "timeout")
+                self.assertFalse(pid_alive(int(pid.read_text())))
+
+
 class BareLimitsTests(unittest.TestCase):
     def setUp(self):
+        go = mock.patch.object(limits, "opencode_go_limits", return_value=None)
+        go.start()
+        self.addCleanup(go.stop)
         home, logs = tempfile.TemporaryDirectory(), tempfile.TemporaryDirectory()
         self.addCleanup(home.cleanup)
         self.addCleanup(logs.cleanup)

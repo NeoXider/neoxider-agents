@@ -24,6 +24,18 @@ WINDOW = ("task-start", "current-turn")
 
 
 class FailureTests(unittest.TestCase):
+    def test_go_windows_do_not_predict_free_route_revive(self):
+        from neoxider_agents.diagnostics import render
+        info = dict(engine="opencode", state="ok", limits=dict(plan_type="OpenCode Go",
+                    windows=[dict(label="Weekly", used_percent=10)]))
+        refusal = {"opencode": dict(model="opencode/a-free", until=1800)}
+        text = render([info], [], False, 1200, refusal)
+        self.assertIn("BLOCKED for opencode/a-free", text)
+        self.assertIn("Weekly", text)
+        self.assertNotIn("revive    possible", text)
+        info["limits"]["windows"][0]["used_percent"] = 100
+        self.assertNotIn("BLOCKED", render([info], [], False, 1200, {}))
+
     def test_confusion_matrix_trusted_errors(self):
         examples = (
             ("RangeError: Out of memory", "provider_oom"),

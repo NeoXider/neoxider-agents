@@ -27,6 +27,17 @@ def record(model="opencode/test", variants=None):
 
 
 class CatalogueTests(unittest.TestCase):
+    def test_isolated_discovery_keeps_every_fallback_private(self):
+        with patch.dict(os.environ, {"AGENT_OPENCODE_STANDALONE": "1"}), \
+                patch.object(catalog, "executable", return_value=["opencode"]), \
+                patch.object(catalog, "bounded_capture", side_effect=[
+                    RuntimeError("model catalogue CLI failed (exit 1)"), "{}", "opencode/test\n"]) as capture:
+            catalog.catalogue("opencode")
+        self.assertEqual([call.args[0] for call in capture.call_args_list], [
+            ["opencode", "--standalone", "models", "--verbose"],
+            ["opencode", "--standalone", "api", "GET", "/api/model"],
+            ["opencode", "--standalone", "models"]])
+
     def test_openrouter_latest_alias_keeps_tilde(self):
         identity = "openrouter/~vendor/model-latest"
         self.assertEqual(catalog.parse_plain(identity)[0]["id"], identity)
