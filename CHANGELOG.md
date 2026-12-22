@@ -6,6 +6,11 @@ All notable changes to this project are documented here. Format follows
 
 ## [Unreleased]
 
+### Added
+
+- **`/cycle` improvement mode.** Audit, fix and independently verify an objective across rounds.
+  Available through the skill in Codex and command files for Claude Code and OpenCode.
+
 ## [0.6.1] - 2026-12-10
 
 ### Fixed

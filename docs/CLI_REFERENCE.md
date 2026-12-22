@@ -54,6 +54,12 @@ Compact rules:
   (nothing wakes an ended turn). Mailbox: `<workdir>/.neoxider_agents/waves/<wave>/` (see TEAMS_MODE.md).
 - Max 4 rounds; a `limited` member (exit 126) pauses launches (see ramp rule in TEAMS_MODE.md).
 
+## Improvement cycle — `/cycle`
+
+Use `/cycle [objective]` in a client with the neoxider-agents skill. Follow the
+[improvement cycle](modes/cycle.md) for audit, fixes and independent verification.
+With no objective, continue the current one. The cycle uses the existing worker commands.
+
 ## When to route here instead of Hermes `delegate_task` (rule from Victor, 2026-10-19)
 
 `delegate_task` cannot choose a model per call: children take the global `delegation.provider` / `delegation.model` pin or inherit the parent. So when a task needs a specific model or a specific CLI agent, build and drive the worker here instead of flipping the global pin.

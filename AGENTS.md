@@ -88,6 +88,8 @@ pick up the same baseline instructions without extra setup.
 For ultra activation and the plan-before-launch protocol, see
 [Ultra / swarm mode](docs/modes/ultra.md). P0 adds `swarm score`,
 `swarm map`, advisory `swarm plan` and coordinator-only `swarm record`.
+`/cycle [objective]` uses the [improvement cycle](docs/modes/cycle.md) for audit,
+fixes and rechecks of the current or stated objective.
 
 ```powershell
 $SK = './agent.ps1'

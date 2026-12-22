@@ -1,6 +1,6 @@
 ---
 name: neoxider-agents
-description: Delegate and coordinate coding workers through the neoxider CLI (Codex, Claude Code, Kimi Code, OpenCode, Gemini, Devin, Junie, GLM via Z.ai). Use for explicit CLI or model requests, worker follow-ups and recovery, or when the user types /ultra OBJECTIVE or /teams OBJECTIVE. Keep small or tightly coupled work local.
+description: Delegate and coordinate coding workers through the neoxider CLI (Codex, Claude Code, Kimi Code, OpenCode, Gemini, Devin, Junie, GLM via Z.ai). Use for explicit CLI or model requests, worker follow-ups and recovery, or explicit /ultra, /teams, and /cycle objectives. Keep small or tightly coupled work local.
 ---
 
 # neoxider-agents
@@ -121,6 +121,7 @@ task results before claiming availability, tool use or completion.
 | --- | --- |
 | User types `/ultra OBJECTIVE` | [Ultra / swarm mode](docs/modes/ultra.md) |
 | User types `/teams OBJECTIVE` | [Teams mode](docs/modes/teams.md) |
+| User types `/cycle OBJECTIVE` or asks for repeated audit, fix and verification | [Improvement cycle](docs/modes/cycle.md) |
 | One hard task needs a durable multi-round record | [Ledger mode](docs/modes/ledger.md) |
 | Shell syntax, CLI commands and launch defaults | [CLI reference](docs/CLI_REFERENCE.md#commands) |
 | Environment variables and provider transport settings | [CLI environment](docs/CLI_ENVIRONMENT.md) |

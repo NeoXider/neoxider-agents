@@ -154,6 +154,13 @@ neoxider swarm record release-review --role reviewer --verdict pass --gate revie
 The coordinator shows the plan before launching via `run` or `fan`, checks fresh
 reviewer and verifier gates, and records the evidence. See [Swarm memory and routing](docs/SWARM.md).
 
+### Improvement cycle
+
+Use `/cycle <objective>` to audit a workflow, fix confirmed defects and rerun the original
+scenarios after each change. Type `/cycle` to resume the active objective. The cycle works
+locally or with an existing team and ends at verified acceptance or a documented blocker.
+[Workflow](docs/modes/cycle.md) · [Client commands](commands/README.md)
+
 ### Defaults and files
 
 | Setting | Default | Change it |
