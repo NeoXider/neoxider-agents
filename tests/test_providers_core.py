@@ -279,6 +279,14 @@ class Commands(unittest.TestCase):
         self.assertIn("--ignore-user-config", args)
         self.assertFalse(any("mcp_servers" in arg for arg in args))
 
+    def test_codex_model_probe_disables_shell_plugins_and_web_search(self):
+        with patch.dict(os.environ, {"AGENT_MODEL_PROBE": "1"}):
+            probe, _ = self.command("codex", chat_only=True)
+            normal, _ = self.command("codex")
+        for flag in ("features.shell_tool=false", "features.plugins=false", 'web_search="disabled"'):
+            self.assertIn(flag, probe)
+            self.assertNotIn(flag, normal)
+
     def test_codex_mcp_literal_url(self):
         with patch.dict(os.environ, {"AGENT_CODEX_MCP": "unity=http://localhost:123/path?x=1, bad.name=http://bad"}):
             args, _ = self.command("codex")
@@ -309,6 +317,12 @@ class Commands(unittest.TestCase):
         self.assertNotIn("--dangerously-skip-permissions", args)
         self.assertIn("--strict-mcp-config", args)
         self.assertEqual(args[args.index("--tools") + 1], "")
+
+    def test_claude_model_probe_omits_local_settings_and_hooks(self):
+        with patch.dict(os.environ, {"AGENT_MODEL_PROBE": "1"}):
+            args, _ = self.command("claude", chat_only=True)
+        self.assertEqual(args[args.index("--setting-sources") + 1], "")
+        self.assertEqual(json.loads(args[args.index("--settings") + 1]), {"disableAllHooks": True})
 
     def test_claude_stream_opt_out(self):
         with patch.dict(os.environ, {"AGENT_STREAM_TEXT": "0"}):

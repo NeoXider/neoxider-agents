@@ -109,6 +109,7 @@ def lean_mcp_config(names_text, cwd="", env=None):
 
 
 class Provider(BaseProvider):
+    supports_model_probe = True
     engine = "claude"
     # --print --input-format stream-json accepts further user lines on the
     # still-open stdin pipe, so a follow-up can be steered into the live
@@ -141,6 +142,8 @@ class Provider(BaseProvider):
             args += ["--resume", session]
         if chat_only:
             args += ["--permission-mode", "acceptEdits", "--strict-mcp-config", "--tools", ""]
+            if os.environ.get("AGENT_MODEL_PROBE") == "1":
+                args += ["--setting-sources", "", "--settings", '{"disableAllHooks":true}']
         else:
             args += shlex.split(os.environ.get("AGENT_CLAUDE_PERMISSION") or "--dangerously-skip-permissions")
             args += self.lean_args(cwd)

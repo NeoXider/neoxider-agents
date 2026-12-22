@@ -431,6 +431,7 @@ class BaseProvider:
     engine = ""
     supports_resume = True
     supports_interrupt = True
+    supports_model_probe = False
     retry_limit = 0
 
     def resolve(self, model="", effort=""):

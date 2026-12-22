@@ -189,13 +189,65 @@ class ProbeTests(unittest.TestCase):
             store = Store(folder)
             store.update("existing", state="done")
             store.path("reserved", ".reserve").touch()
-            for opts in ({}, {"model": "free", "engine": "gemini"}, {"model": "free", "timeout": "0"},
+            for opts in ({}, {"model": "free", "engine": "gemini"}, {"model": "free", "engine": "junie"},
+                         {"model": "free", "engine": "devin"},
+                         {"model": "6.2-sol", "engine": "codex", "--standard": True},
+                         {"model": "free", "timeout": "0"},
                          {"model": "free", "timeout": "601"}, {"model": "free", "name": "existing"},
                          {"model": "free", "name": "reserved"}):
                 with self.subTest(opts=opts), self.assertRaises(ValueError):
                     catalog.run_probe(store, opts)
             run.assert_not_called()
             self.assertEqual(store.read("existing")["state"], "done")
+
+    def test_codex_probe_reports_the_resolved_route(self):
+        with tempfile.TemporaryDirectory() as folder:
+            store = Store(folder)
+
+            def run(actual_store, name, prompt, opts):
+                self.assertEqual((opts["engine"], opts["model"], opts["effort"], prompt),
+                                 ("codex", "gpt-6.2-sol", "medium", "Reply OK"))
+                self.assertEqual(os.environ["AGENT_MODEL_PROBE"], "1")
+                self.assertFalse(os.environ["AGENT_CODEX_IMAGE_PATHS"])
+                self.assertEqual(list(Path(opts["dir"]).iterdir()), [])
+                actual_store.update(name, resolved_model=opts["model"], effort=opts["effort"], state="done")
+                actual_store.path(name, ".answer").write_text("OK", encoding="utf-8")
+                return 0
+
+            with patch.dict(os.environ, {"AGENT_CODEX_IMAGE_PATHS": "fixture", "CODEX_HOME": folder,
+                                         "AGENT_MODEL_PROBE_WORKSPACE": folder, "AGENT_CODEX_USER_CONFIG": "",
+                                         "OPENAI_BASE_URL": "", "OPENAI_API_BASE": ""}), \
+                    patch("neoxider_agents.lifecycle.run", side_effect=run) as launch:
+                status, code = catalog.run_probe(store, {"model": "6.2-sol", "engine": "codex"})
+            launch.assert_called_once()
+            self.assertEqual((code, status["status"], status["model_input"], status["model_forwarded"]),
+                             (0, "ok", "6.2-sol", "gpt-6.2-sol"))
+
+    def test_catalogue_explicitly_advertises_safe_probe_adapters(self):
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {
+                "CODEX_HOME": folder, "CLAUDE_CONFIG_DIR": folder, "AGENT_MODEL_PROBE_WORKSPACE": folder,
+                "AGENT_CODEX_USER_CONFIG": "", "OPENAI_BASE_URL": "", "OPENAI_API_BASE": "",
+                **{key: "" for key in catalog._CLAUDE_ROUTE_ENV}}):
+            for engine in ("codex", "claude", "kimi", "glm", "gemini", "devin", "junie"):
+                with self.subTest(engine=engine):
+                    self.assertEqual(catalog.catalogue(engine)["probe"], engine in ("codex", "claude", "kimi", "glm"))
+
+    def test_isolated_probe_refuses_native_endpoint_overrides_before_invocation(self):
+        with tempfile.TemporaryDirectory() as folder, patch("neoxider_agents.lifecycle.run") as launch:
+            path = Path(folder)
+            settings = path / ".claude"
+            settings.mkdir()
+            (settings / "settings.local.json").write_text(
+                '{"env":{"ANTHROPIC_BASE_URL":"https://custom.invalid"}}', encoding="utf-8")
+            (path / "config.toml").write_text('model_provider = "private"', encoding="utf-8")
+            with patch.dict(os.environ, {"CODEX_HOME": folder, "CLAUDE_CONFIG_DIR": folder,
+                                         "AGENT_MODEL_PROBE_WORKSPACE": folder}), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                for engine in ("codex", "claude"):
+                    self.assertFalse(catalog.catalogue(engine)["probe"])
+                    with self.assertRaisesRegex(ValueError, "isolated launcher cannot verify"):
+                        catalog.run_probe(Store(folder), {"engine": engine, "model": "exact-model"})
+            launch.assert_not_called()
 
     def test_scratch_cleanup_lock_does_not_kill_the_probe(self):
         with tempfile.TemporaryDirectory() as folder:

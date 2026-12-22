@@ -12,6 +12,8 @@ All notable changes to this project are documented here. Format follows
 
 ### Added
 
+- One-response model route checks for Codex, Claude, Kimi and GLM alongside OpenCode. Model catalogues
+  advertise compatible probe adapters. Each probe retains the requested and forwarded model IDs.
 - **`/cycle` improvement mode.** Audit, fix and independently verify an objective across rounds.
   Available through the skill in Codex and command files for Claude Code and OpenCode.
 

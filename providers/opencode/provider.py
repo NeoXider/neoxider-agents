@@ -10,6 +10,7 @@ STAGE_KEY = "NEOXIDER_STAGE_FILES"  # read by runtime.Turn: {destination: bundle
 
 
 class Provider(BaseProvider):
+    supports_model_probe = True
     engine = "opencode"
     supports_steer = False
 

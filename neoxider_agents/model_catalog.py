@@ -1,9 +1,10 @@
-"""Bounded, allowlisted model discovery and explicit tracked OpenCode probes."""
+"""Bounded model discovery and explicit tracked provider probes."""
 import contextlib
 import io
 import json
 import math
 import os
+from pathlib import Path
 import re
 import tempfile
 import time
@@ -14,6 +15,66 @@ from .providers import ROOT, executable, get_provider
 MAX_BYTES = 4 * 1024 * 1024
 ID = re.compile(r"^[A-Za-z0-9._:-]+/[A-Za-z0-9._:~/\-]+$")
 ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+
+_CODEX_ROUTE_KEYS = ("profile", "openai_base_url", "chatgpt_base_url", "include", "includes")
+_CLAUDE_ROUTE_ENV = ("ANTHROPIC_BASE_URL", "ANTHROPIC_CUSTOM_HEADERS", "ANTHROPIC_MODEL",
+                      "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY")
+
+
+def _known_settings(path, decode):
+    """Read only stock native settings files, with no route configuration in output."""
+    try:
+        with path.open("rb") as stream:
+            data = stream.read(256 * 1024 + 1)
+    except FileNotFoundError:
+        return {}
+    if len(data) > 256 * 1024:
+        raise ValueError("native settings too large")
+    value = decode(data.decode("utf-8-sig"))
+    if not isinstance(value, dict):
+        raise ValueError("invalid native settings")
+    return value
+
+
+def _codex_settings(text):
+    import tomllib
+    return tomllib.loads(text)
+
+
+def probe_available(adapter):
+    if adapter.supports_model_probe is not True:
+        return False
+    engine, env = adapter.engine, os.environ
+    if engine not in ("codex", "claude"):
+        return True
+    try:
+        workspace = Path(env.get("AGENT_MODEL_PROBE_WORKSPACE") or os.getcwd()).resolve()
+        ancestors = (workspace, *workspace.parents)
+        if engine == "codex":
+            home = Path(env.get("CODEX_HOME") or Path.home() / ".codex")
+            files = [home / "config.toml", *(place / ".codex/config.toml" for place in ancestors)]
+            if env.get("AGENT_CODEX_USER_CONFIG") == "1" or env.get("OPENAI_BASE_URL") or env.get("OPENAI_API_BASE"):
+                return False
+            for path in dict.fromkeys(files):
+                settings = _known_settings(path, _codex_settings)
+                if (settings.get("model_provider", "openai") != "openai"
+                        or any(settings.get(key) for key in _CODEX_ROUTE_KEYS)
+                        or "openai" in settings.get("model_providers", {})):
+                    return False
+        else:
+            home = Path(env.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
+            files = [home / "settings.json", *(place / ".claude" / name for place in ancestors
+                                              for name in ("settings.json", "settings.local.json"))]
+            if any(env.get(key) for key in _CLAUDE_ROUTE_ENV):
+                return False
+            for path in dict.fromkeys(files):
+                settings = _known_settings(path, json.loads)
+                if (any(settings.get(key) for key in ("apiKeyHelper", "awsAuthRefresh", "awsCredentialExport"))
+                        or any(key in settings.get("env", {}) for key in _CLAUDE_ROUTE_ENV)):
+                    return False
+    except (ImportError, OSError, ValueError, TypeError):
+        return False
+    return True
 
 
 def bounded_capture(argv, timeout=20, tolerate_exit=False, *, env=None):
@@ -156,7 +217,7 @@ def parse_api_models(text):
 
 
 def catalogue(engine="opencode", provider="", refresh=False, timeout=20):
-    get_provider(engine)  # Validate using installed provider plugins.
+    adapter = get_provider(engine)
     if provider and not re.fullmatch(r"[A-Za-z0-9._-]+", provider):
         raise ValueError("invalid provider id")
     if engine == "opencode":
@@ -183,7 +244,8 @@ def catalogue(engine="opencode", provider="", refresh=False, timeout=20):
                 note += " The installed CLI did not accept verbose refresh; using its current catalog."
         if provider:
             models = [model for model in models if model["provider"] == provider]
-        return {"engine": engine, "source": source, "models": models, "note": note}
+        return {"engine": engine, "source": source, "models": models, "note": note,
+                "probe": probe_available(adapter)}
     if provider:
         raise ValueError("--provider is supported by OpenCode only")
     config = json.loads((ROOT / "providers" / engine / "provider.json").read_text(encoding="utf-8"))
@@ -192,6 +254,7 @@ def catalogue(engine="opencode", provider="", refresh=False, timeout=20):
                "efforts": [], "effort_source": "unknown", "availability": "unprobed", "quota": None}
               for model in config.get("models", [])]
     return {"engine": engine, "source": "configured", "models": models, "engine_efforts": config.get("efforts", []),
+            "probe": probe_available(adapter),
             "note": "Configured hints only; this engine has no model discovery adapter."}
 
 
@@ -237,14 +300,19 @@ def run_probe(store, opts):
     from .logs import answer_text
     from .state import valid_name
     engine = opts.get("engine") or "opencode"
-    if engine != "opencode":
-        raise ValueError("probe currently supports OpenCode only")
+    standard = bool(opts.get("--standard"))
+    if standard and engine != "opencode":
+        raise ValueError("probe --standard is available only for OpenCode")
+    provider = get_provider(engine)
+    if provider.supports_model_probe is not True:
+        raise ValueError("probe: this engine has no verified chat-only mode")
+    if not standard and not probe_available(provider):
+        raise ValueError("probe: the isolated launcher cannot verify this native provider configuration")
     if not opts.get("model"):
         raise ValueError("probe requires an explicit -m MODEL; no fallback model is selected")
     timeout = int(opts.get("timeout", 200))
     if not 1 <= timeout <= 600:
         raise ValueError("probe --timeout must be between 1 and 600 seconds")
-    provider = get_provider(engine)
     model, effort = provider.resolve(opts["model"], opts.get("effort", ""))
     name, reservation = opts.get("name"), None
     if not name:
@@ -258,15 +326,17 @@ def run_probe(store, opts):
             raise ValueError("probe task name is reserved; choose a new -t NAME") from error
         os.close(fd)
     started = time.monotonic()
-    standard = bool(opts.get("--standard"))
     # WHY: a probe is one call bounded by --timeout. Every lifecycle retry (provider, transport, free-tier wait)
     # must be off: on 2026-11-25 `probe --timeout 120` hit `429 provider.free-limit`, the free-limit wait added
     # in 0d66dbd scheduled a 300 s pause and the probe hung 212 s past its own timeout.
-    env = {"AGENT_CHAT_ONLY": "0" if standard else "1", "AGENT_TIMEOUT_SEC": str(timeout),
+    env = {"AGENT_CHAT_ONLY": "0" if standard else "1", "AGENT_MODEL_PROBE": "0" if standard else "1",
+           "AGENT_CODEX_IMAGE_PATHS": "", "AGENT_OPENCODE_IMAGE_PATHS": "", "AGENT_TIMEOUT_SEC": str(timeout),
            "AGENT_OPENCODE_TIMEOUT_SEC": str(timeout),
            "AGENT_SILENCE_SEC": str(timeout), "AGENT_OPENCODE_RETRIES": "0",
            "AGENT_RETRIES": "0", "AGENT_TRANSPORT_RETRIES": "0", "AGENT_FREE_LIMIT_RETRIES": "0",
            "AGENT_PROGRESS": "0"}
+    if not standard:
+        env["AGENT_OPENCODE_BRIDGE_CONFIG"] = ""
     previous = {key: os.environ.get(key) for key in env}
     try:
         meta = answer = None
@@ -289,17 +359,18 @@ def run_probe(store, opts):
             if meta is None:
                 raise
         status = probe_status(code, meta, answer)
-        if meta.get("resolved_model", model) != model or meta.get("effort", effort) != effort:
+        if meta.get("resolved_model") != model or meta.get("effort") != effort:
             status = "route-mismatch"
-        result = {"task": name, "engine": engine, "model_requested": model,
-                  "model_forwarded": meta.get("resolved_model", model), "effort_requested": effort,
-                  "effort_forwarded": meta.get("effort", effort), "effective_effort": None,
+        result = {"task": name, "engine": engine, "model_input": opts["model"], "model_requested": model,
+                  "model_forwarded": meta.get("resolved_model"), "effort_requested": effort,
+                  "effort_forwarded": meta.get("effort"), "effective_effort": None,
                   "effective_effort_source": "not-reported", "status": status,
                   "reply_ok": status == "ok", "exit_code": code,
                   "duration_s": round(time.monotonic() - started, 3),
                   "reason": probe_reason(meta.get("reason", "")),
                   "profile": "standard" if standard else "chat-only",
-                  "scope": ("standard OpenCode in empty workspace; tools available; " if standard else "tools disabled; ") +
+                  "scope": ("standard OpenCode in empty workspace; tools available; " if standard else
+                            "isolated chat-only profile in empty workspace; ") +
                            "only chat response checked; tool execution and remaining quota are unverified"}
         store.update(name, kind="model-probe", probe_status=status)
         return result, code if code else (0 if status == "ok" else 3)

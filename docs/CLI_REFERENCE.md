@@ -292,6 +292,7 @@ one report in the Codex shape (`engine`, `state`, `windows`, `reset`, `refused_a
 & $SK models -m "openrouter/meta/muse-ember-1.1:free" --json
 & $SK probe -m "openrouter/meta/muse-ember-1.1:free" -f xhigh -t muse-check --timeout 200 --json
 & $SK probe -m "openrouter/meta/muse-ember-1.1:free" -f xhigh -t muse-standard --standard --json
+& $SK probe -e codex -m "gpt-6.2-sol" -f medium --timeout 30 --json
 ```
 
 `models` returns CLI-advertised capabilities, limits, cost and per-model reasoning variants.
@@ -300,11 +301,16 @@ Other engines expose configured IDs and engine-wide effort hints. GUI mode picke
 when known and label generic hints `unverified`. Catalogue presence proves no availability,
 remaining quota or quality ranking.
 
-`probe` currently supports OpenCode, using its bundled tool-free chat profile by default. It requires an
+`models --json` sets `probe: true` for OpenCode, Codex, Claude, Kimi and GLM. The other
+adapters have no supported isolated probe profile. The flag describes launcher capability.
+Custom native routing in Codex or Claude is excluded if it cannot be preserved in the
+isolated probe. The launcher checks its configured workspace and native settings before
+launching. `probe` defaults to OpenCode. It requires an
 explicit model, uses a fresh tracked task and empty temporary directory, forwards the chosen
 effort, sends `Reply OK` once, and never retries or selects a fallback. Default timeout 200s,
-allowed range 1–600s. An explicit call can consume quota or credits. Report `status`, full
-model ID and `effort_forwarded`; `effective_effort` is unknown unless independently reported.
+allowed range 1–600s. An explicit call can consume quota or credits. The receipt includes
+`status`, `model_input`, resolved and forwarded model IDs, and `effort_forwarded`.
+`effective_effort` remains unknown when the provider supplies no independent measurement.
 Success proves a chat response, not tool execution or remaining quota. Check failure status
 and task logs before a separately authorized fallback. A `route-rejected` error on the custom
 profile proves neither a quota limit nor model unavailability. `--standard` explicitly selects

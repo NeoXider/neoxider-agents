@@ -13,6 +13,7 @@ class ResumeBusy(ValueError):
 
 
 class Provider(BaseProvider):
+    supports_model_probe = True
     engine = "codex"
     retry_limit = 1
 
@@ -82,6 +83,9 @@ class Provider(BaseProvider):
                         import sys
                         print("neoxider: AGENT_CODEX_MCP: skipping malformed entry (want name=url or name=cmd:command|args)", file=sys.stderr)
         args += ["--skip-git-repo-check"]
+        if chat_only and os.environ.get("AGENT_MODEL_PROBE") == "1":
+            args += ["-c", "features.shell_tool=false", "-c", "features.plugins=false",
+                     "-c", "features.remote_plugin=false", "-c", 'web_search="disabled"']
         if not session:
             args += ["-C", str(cwd)]
         if chat_only:

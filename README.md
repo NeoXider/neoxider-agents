@@ -115,8 +115,9 @@ inference about remaining quota, availability or model quality. Empty variants m
 **unknown modes**. Other engines expose configured IDs and engine-wide effort hints. The GUI's run and bridge forms
 use model-specific modes; generic provider hints are labelled `unverified`.
 
-`probe` makes one explicit OpenCode `Reply OK` call through the tracked harness, with all
-tools disabled in the bundled chat-only profile and an empty temporary working directory.
+`probe` makes one explicit `Reply OK` call through the tracked harness in an empty
+temporary working directory. Select an engine that advertises `probe: true` in
+`models --json`: OpenCode, Codex, Claude, Kimi or GLM. The default engine is OpenCode.
 It requires a model, preserves its alias resolution and requested effort, never substitutes
 another model, and disables retries. Timeout defaults to 200 seconds (range 1–600).
 The JSON result separates forwarded effort from effective effort, which stays unknown when

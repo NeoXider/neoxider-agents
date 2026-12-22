@@ -6,6 +6,7 @@ from neoxider_agents.providers import BaseProvider, ROOT, capture, executable
 
 class Provider(BaseProvider):
     engine = "kimi"
+    supports_model_probe = True
 
     def resolve(self, model="", effort=""):
         aliases = {"": "kimi-code/k3", "default": "kimi-code/k3", "k3": "kimi-code/k3", "kimi-k3": "kimi-code/k3",

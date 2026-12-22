@@ -33,7 +33,7 @@ COMMANDS = {
     "models": "[QUERY | --search TEXT] [-e ENGINE] [--provider ID] [-m EXACT_ID] [-f EFFORT] [--refresh] [--json]  (search names and IDs; -f filters advertised variants only)",
     "swarm": "record TASK --role ROLE --verdict pass|fail --gate review:pass|fail|n/a [--note TEXT] [--override TEXT] | score [--json] | map show|set ROLE ROUTE[,ROUTE...]|unset ROLE | plan OBJECTIVE [--route ENGINE/MODEL] [--json]",
     "ultra": "(alias for swarm)",
-    "probe": "[-e opencode] -m MODEL [-f EFFORT] [-t NAME] [--timeout SECONDS] [--standard] [--json]",
+    "probe": "[-e ENGINE] -m MODEL [-f EFFORT] [-t NAME] [--timeout SECONDS] [--standard (OpenCode)] [--json]",
     "test-api": "--base-url URL --goal TEXT [--out F] [-e ENGINE] [-m MODEL] [-f EFFORT] [-C DIR] [-t NAME]",
     "gui": "[PORT] [--lan] [--localhost] [--token SECRET]",
     "openai-server": "[start [--detach]] [-e ENGINE] [-m MODEL | -m ENGINE/MODEL ...] [-f EFFORT] [-p PORT|0] [--api-key SECRET] [--check] | list | stop PORT|NAME|all | check -m ... (see openai_server.py --help)",

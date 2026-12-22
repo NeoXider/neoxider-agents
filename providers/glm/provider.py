@@ -33,6 +33,7 @@ def config_dir():
 
 class Provider(BaseProvider):
     engine = "glm"
+    supports_model_probe = True
     supports_steer = True  # GLM runs through Claude Code; see claude provider
 
     def resolve(self, model="", effort=""):
