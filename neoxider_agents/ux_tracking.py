@@ -343,6 +343,11 @@ def dashboard_data(store, names=None, fast=False):
                          baseline_partial=partial, baseline_warning=warning,
                          queued=len(store.inbox(name)), usage=usage, tokens=tokens, cost_usd=cost,
                          api_equivalent_usd=api[0] if api else None))
+        if os.environ.get("AGENT_LIVE_FOLLOWUP_STATUS") == "1":
+            # Use task metadata, never a delayed heartbeat from a former launch.
+            for field in ("generation", "pid"):
+                if meta.get(field):
+                    rows[-1][field] = meta[field]
     return rows
 
 

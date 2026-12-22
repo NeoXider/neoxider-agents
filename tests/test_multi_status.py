@@ -89,6 +89,44 @@ class MultiStatusTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "no such task 'missing'"):
                 selection.select(self.store, ["a", "missing"])
 
+    def test_followup_status_is_opt_in_and_detects_replacement_without_scans(self):
+        self.seed("dm-live", generation="generation-A")
+        with mock.patch.dict(os.environ, {"AGENT_LIVE_FOLLOWUP_STATUS": ""}):
+            code, out, err = self.run_cli("status", "dm-live", "--json")
+            self.assertEqual(code, 0, err)
+            ordinary, = json.loads(out)
+            self.assertNotIn("generation", ordinary)
+            self.assertNotIn("pid", ordinary)
+        with mock.patch.dict(os.environ, {"AGENT_LIVE_FOLLOWUP_STATUS": "1"}):
+            code, out, err = self.run_cli("status", "dm-live", "--json")
+            self.assertEqual(code, 0, err)
+            full, = json.loads(out)
+            self.assertEqual(full["generation"], "generation-A")
+            self.assertEqual(str(full["pid"]), str(os.getpid()))
+            with mock.patch.object(Store, "scan", side_effect=AssertionError("archive scan")), \
+                    mock.patch.object(ux, "snapshot", side_effect=AssertionError("workspace scan")):
+                for generation in ("generation-A", "generation-B"):
+                    # A second launch may reuse the task name and even the same PID.
+                    self.store.update("dm-live", generation=generation)
+                    code, out, err = self.run_cli("status", "dm-live", "--active", "--json")
+                    self.assertEqual(code, 0, err)
+                    row, = json.loads(out)
+                    self.assertEqual((row["name"], row["state"]), ("dm-live", "running"))
+                    self.assertEqual((row["generation"], row["pid"]), (generation, full["pid"]))
+                    self.assertNotIn("pid_start", row)
+                self.store.update("dm-live", state="done")
+                self.assertNotEqual(self.run_cli("status", "dm-live", "--active", "--json")[0], 0)
+
+    def test_followup_status_does_not_invent_missing_identifiers(self):
+        self.seed("legacy", "done")
+        self.store.update("legacy", pid="", generation="")
+        with mock.patch.dict(os.environ, {"AGENT_LIVE_FOLLOWUP_STATUS": "1"}):
+            code, out, err = self.run_cli("status", "legacy", "--json")
+            self.assertEqual(code, 0, err)
+            row, = json.loads(out)
+            self.assertNotIn("pid", row)
+            self.assertNotIn("generation", row)
+
     def test_names_and_globs_select_in_one_table(self):
         self.fleet()
         code, out, err = self.run_cli("status", "pl-a", "pl-b")

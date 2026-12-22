@@ -655,8 +655,26 @@ interrupt+resume (codex/opencode/kimi/devin, and claude/glm by default —
 Steering is **off by default**: `AGENT_STEER=1` opts in for claude/glm only (`steered (#N)`).
 A plain send never errors for engine reasons. `--interrupt`/`--now` forces interrupt+resume and
 errors if impossible; `--queue` forces turn-end delivery;
-`send --if-running` queues only into a live task and returns 3 for a settled task. Once enqueued
-and (for interrupt) requested, send reports success — the receipt is the source of truth.
+`send --if-running` queues into a running or idle task by default. Set `AGENT_LIVE_FOLLOWUP=1`
+in the caller's environment and use `send NAME --if-running --message-id UUID --prompt-file FILE`
+to use the ordinary live routing described above. The existing steering channel takes priority
+when available. Otherwise the owner interrupts and resumes the same session if supported, or
+queues the message when interruption is unavailable or the session ID has yet to arrive.
+When the owner has reached its inbox drain limit, the message stays pending for an explicit flush.
+
+A send accepted by this guarded command exits 0 and prints one of these stdout lines.
+
+- `steered (#N) task=NAME`
+- `[agent.sh] resuming (#N) task=NAME`
+- `queued (#N) task=NAME delivers when the current turn ends`
+- `[agent.sh] queued (#N) task=NAME` confirms acceptance without requesting another interruption, including on an idempotent retry.
+
+Reuse the UUID with identical content to get the same sequence without dispatching it again.
+The inbox lock guards both the live-state check and acceptance. A settled or orphaned task
+returns 3 and prints `[agent.sh] NAME is STATE; --if-running sent nothing`.
+
+The stdout line confirms durable acceptance. Use `receipt NAME UUID --json` to check delivery,
+including when an interrupt request has yet to be handled.
 `send` to an orphaned task kills the orphan tree first; re-running a task name with undelivered
 inbox messages is refused. The legacy Bash launcher uses a new owner for its saved session.
 `reply` is an alias, and `--prompt-file F` reads the file as the message.

@@ -166,6 +166,193 @@ class CoreTests(unittest.TestCase):
         self.release(1)
         self.assertIn("PAUSE", self.finish(job))
 
+    def live_followup(self):
+        prompt = self.base / "clarification.txt"
+        prompt.write_text("Уточнение\nSecond line", encoding="utf-8")
+        identifier = "12345678-1234-4234-8234-123456789abc"
+        return prompt, identifier, ("send", "task", "--if-running", "--message-id", identifier,
+                                    "--prompt-file", str(prompt))
+
+    def test_live_followup_interrupts_and_resumes_once_for_the_same_uuid(self):
+        job = self.start(blocked="1 2")
+        session = self.store.session("task")
+        prompt, identifier, argv = self.live_followup()
+        env = dict(self.env, AGENT_LIVE_FOLLOWUP="1")
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            outputs = list(pool.map(lambda _: self.okay(*argv, env=env).strip(), range(2)))
+        self.assertCountEqual(outputs, ["[agent.sh] resuming (#1) task=task", "[agent.sh] queued (#1) task=task"])
+        self.until(lambda: (self.work / "turn.2.started").exists())
+        self.assertFalse((self.work / "turn.1.finished").exists())
+        self.assertEqual(self.store.read("task")["pid"], str(job.pid))
+        self.assertEqual(self.store.read("task")["interrupt_requested"], "1")
+        self.assertEqual(self.store.read("task")["interrupt_handled"], "1")
+        self.assertEqual(self.store.receipt("task", identifier)["delivery_status"], "attempting")
+        self.assertEqual((self.work / "turn.2.session").read_text(encoding="utf-8"), session)
+        self.assertEqual((self.work / "turn.2.prompt").read_text(encoding="utf-8"),
+                         "Message #1:\n" + prompt.read_text(encoding="utf-8"))
+        self.release(2)
+        self.finish(job)
+        receipt = self.store.receipt("task", identifier)
+        self.assertEqual((receipt["delivery_status"], receipt["attempts"]), ("delivered", 1))
+        self.assertEqual(len(self.store.receipts("task")), 1)
+        self.assertFalse((self.work / "turn.3.started").exists())
+        retry = self.cli(*argv, env=env)
+        self.assertEqual(retry.returncode, 3, retry.stdout)
+        self.assertIn("--if-running sent nothing", retry.stdout)
+        self.assertFalse(self.store.inbox("task"))
+
+    def test_live_followup_requires_current_pid_and_generation_before_enqueue(self):
+        job = self.start()
+        _, identifier, argv = self.live_followup()
+        meta = self.store.read("task")
+        env = dict(self.env, AGENT_LIVE_FOLLOWUP="1", AGENT_LIVE_FOLLOWUP_PID=str(meta["pid"]),
+                   AGENT_LIVE_FOLLOWUP_GENERATION=meta["generation"])
+        for field in ("AGENT_LIVE_FOLLOWUP_PID", "AGENT_LIVE_FOLLOWUP_GENERATION"):
+            rejected = self.cli(*argv, env={**env, field: "another"})
+            self.assertEqual(rejected.returncode, 3, rejected.stdout)
+            self.assertFalse(self.store.inbox("task"))
+            self.assertFalse(self.store.read("task").get("interrupt_requested"))
+        self.assertIn("task=task", self.okay(*argv, env=env))
+        self.release(1)
+        self.finish(job)
+        self.assertEqual(self.store.receipt("task", identifier)["delivery_status"], "delivered")
+
+    def test_live_followup_owner_switch_while_steering_cannot_interrupt_the_replacement(self):
+        from unittest import mock
+        from neoxider_agents import lifecycle, providers
+        self.seed(state="running")
+        self.store.update("task", pid=os.getpid(), generation="original")
+        _, identifier, _ = self.live_followup()
+        opts = {"--if-running": True, "message_id": identifier, "prompt_file": "message"}
+        def replace_owner(*args):
+            self.store.update("task", generation="replacement")
+            return False
+        with mock.patch.dict(os.environ, {"AGENT_LIVE_FOLLOWUP": "1",
+                                          "AGENT_LIVE_FOLLOWUP_GENERATION": "original"}), \
+                mock.patch.object(lifecycle, "select_options", return_value={"engine": "fixture"}), \
+                mock.patch.object(providers, "get_provider", return_value=mock.Mock(supports_resume=True, supports_interrupt=True)), \
+                mock.patch.object(lifecycle, "preflight"), mock.patch.object(lifecycle, "_steer_wanted", return_value=True), \
+                mock.patch.object(lifecycle, "_append_steer"), mock.patch.object(lifecycle, "_remove_steer_line"), \
+                mock.patch.object(lifecycle, "_wait_steer_consumed", side_effect=replace_owner), \
+                mock.patch.object(lifecycle, "request_interrupt_locked") as interrupt:
+            self.assertEqual(lifecycle.send(self.store, "task", "fixture", opts), 3)
+            interrupt.assert_not_called()
+        self.assertFalse(self.store.inbox("task"))
+        self.assertEqual(self.store.receipt("task", identifier)["state"], "discarded")
+
+    def test_live_followup_requires_all_options(self):
+        job = self.start()
+        _, _, argv = self.live_followup()
+        enabled = dict(self.env, AGENT_LIVE_FOLLOWUP="1")
+        disabled = dict(self.env, AGENT_LIVE_FOLLOWUP="0")
+        self.assertIn("queued (#1)", self.okay(*argv, env=disabled))
+        self.assertIn("queued (#2)", self.okay(*argv[:3], *argv[5:], env=enabled))
+        self.assertIn("queued (#3)", self.okay(*argv[:4], "22345678-1234-4234-8234-123456789abc",
+                                               "PAUSE", env=enabled))
+        self.assertFalse(self.store.read("task").get("interrupt_requested"))
+        self.assertFalse((self.work / "turn.2.started").exists())
+        self.release(1)
+        self.finish(job)
+
+    def test_live_followup_uses_native_steering_once(self):
+        providers = self.base / "providers"
+        provider = providers / "claude"
+        provider.mkdir(parents=True)
+        (provider / "provider.py").write_text("""
+import os
+import sys
+from neoxider_agents.providers import BaseProvider
+
+class Provider(BaseProvider):
+    supports_steer = True
+
+    def command(self, model, effort, cwd, session="", chat_only=False, steer=False):
+        return [sys.executable, os.environ["FIXTURE_SCRIPT"]], {}
+""", encoding="utf-8")
+        script = self.base / "steering.py"
+        script.write_text("""
+import json
+from pathlib import Path
+import sys
+
+print(json.dumps({"type": "system", "subtype": "init", "session_id": "ses_steering_fixture"}), flush=True)
+for raw in sys.stdin.buffer:
+    prompt = json.loads(raw)["message"]["content"][0]["text"]
+    with Path("steered-prompts").open("a", encoding="utf-8") as out:
+        print(json.dumps(prompt), file=out)
+    print(json.dumps({"type": "result", "subtype": "success", "is_error": False,
+                      "result": "ANSWER", "session_id": "ses_steering_fixture"}), flush=True)
+""", encoding="utf-8")
+        self.env.update(AGENT_PROVIDER_DIR=str(providers), FIXTURE_SCRIPT=str(script),
+                        AGENT_NO_STEER="0", AGENT_STREAM_TEXT="1")
+        job = self.start(engine="claude", wait_ready=False, AGENT_STEER="1",
+                         AGENT_STEER_CLOSE_GRACE_SEC="4")
+        self.until(lambda: self.store.session("task") and self.store.read("task").get("steer_channel") == "1")
+        prompt, identifier, argv = self.live_followup()
+        env = dict(self.env, AGENT_LIVE_FOLLOWUP="1")
+        self.assertEqual(self.okay(*argv, env=env).strip(), "steered (#1) task=task")
+        self.assertEqual(self.okay(*argv, env=env).strip(), "[agent.sh] queued (#1) task=task")
+        prompt_text = prompt.read_text(encoding="utf-8")
+        prompt.write_text("OTHER CONTENT", encoding="utf-8")
+        conflict = self.cli(*argv, env=env)
+        self.assertEqual(conflict.returncode, 1, conflict.stdout)
+        self.assertIn("already bound to different content", conflict.stdout)
+        self.finish(job)
+        self.assertFalse(self.store.read("task").get("interrupt_requested"))
+        prompts = (self.work / "steered-prompts").read_text(encoding="utf-8").splitlines()
+        self.assertEqual([json.loads(line) for line in prompts], ["ORIGINAL", prompt_text])
+        receipt = self.store.receipt("task", identifier)
+        self.assertEqual((receipt["delivery_status"], receipt["attempts"]), ("delivered", 1))
+
+    def test_live_followup_queues_before_session_id(self):
+        source = Path(self.env["FIXTURE_SCRIPT"]).read_text(encoding="utf-8")
+        session_line = '        print("session id: " + session, flush=True)\n'
+        script = self.base / "deferred-session.py"
+        script.write_text(source.replace("    else:\n" + session_line, "", 1).replace(
+            '    delay = float(', session_line[4:] + '    delay = float(', 1), encoding="utf-8")
+        self.env["FIXTURE_SCRIPT"] = str(script)
+        job = self.start(wait_ready=False)
+        self.until(lambda: (self.work / "turn.1.started").exists())
+        self.assertFalse(self.store.session("task"))
+        _, identifier, argv = self.live_followup()
+        env = dict(self.env, AGENT_LIVE_FOLLOWUP="1")
+        self.assertEqual(self.okay(*argv, env=env).strip(), "queued (#1) task=task delivers when the current turn ends")
+        self.assertEqual(self.store.receipt("task", identifier)["delivery_status"], "pending")
+        self.assertFalse(self.store.read("task").get("interrupt_requested"))
+        self.release(1)
+        self.finish(job)
+        self.assertEqual(self.store.receipt("task", identifier)["delivery_status"], "delivered")
+
+    def test_live_followup_queues_when_interrupt_is_unsupported(self):
+        providers = self.base / "providers"
+        fixture = providers / "fixture"
+        fixture.mkdir(parents=True)
+        source = ROOT / "tests/fixtures/providers/fixture/provider.py"
+        (fixture / "provider.py").write_text(source.read_text(encoding="utf-8") +
+                                              "\n    supports_interrupt = False\n", encoding="utf-8")
+        self.env["AGENT_PROVIDER_DIR"] = str(providers)
+        job = self.start()
+        _, identifier, argv = self.live_followup()
+        env = dict(self.env, AGENT_LIVE_FOLLOWUP="1")
+        self.assertEqual(self.okay(*argv, env=env).strip(), "queued (#1) task=task delivers when the current turn ends")
+        self.assertEqual(self.okay(*argv, env=env).strip(), "[agent.sh] queued (#1) task=task")
+        self.assertFalse(self.store.read("task").get("interrupt_requested"))
+        self.release(1)
+        self.finish(job)
+        self.assertEqual(self.store.receipt("task", identifier)["delivery_status"], "delivered")
+
+    def test_live_followup_does_not_interrupt_at_the_drain_limit(self):
+        job = self.start(AGENT_INBOX_MAX_TURNS="0")
+        _, identifier, argv = self.live_followup()
+        env = dict(self.env, AGENT_LIVE_FOLLOWUP="1")
+        self.assertIn("queued (#1)", self.okay(*argv, env=env))
+        self.assertFalse(self.store.read("task").get("interrupt_requested"))
+        self.release(1)
+        self.finish(job)
+        self.assertTrue((self.work / "turn.1.finished").exists())
+        self.assertEqual(self.store.read("task")["state"], "waiting")
+        self.assertEqual(self.store.receipt("task", identifier)["delivery_status"], "pending")
+
     def test_receipt_discard_retracts_a_queued_if_running_message(self):
         # A scheduler notice queued into a turn that is then stopped must be retractable by its
         # stable message id, or an ordinary send on resume would deliver the stale notice.
@@ -695,11 +882,19 @@ Path.read_text = block_control
             self.store.update("task", core_version=2, pid=99999999, pid_start="missing", provider_pid=tree.pid,
                               provider_start=tree.stamp, job_name=tree.job_name)
             self.assertIn("orphaned provider alive", self.okay("status", "task"))
+            _, identifier, argv = self.live_followup()
+            guarded = self.cli(*argv, env=dict(self.env, AGENT_LIVE_FOLLOWUP="1"))
+            self.assertEqual(guarded.returncode, 3, guarded.stdout)
+            self.assertIn("is orphaned; --if-running sent nothing", guarded.stdout)
+            self.assertTrue(pid_alive(tree.pid))
+            self.assertIsNone(self.store.receipt("task", identifier))
+            self.assertFalse((self.work / "turn.1.started").exists())
             self.okay("stop", "task")
             self.until(lambda: not pid_alive(tree.pid))
             self.assertIn("STOPPED", self.okay("result", "task"))
         finally:
             tree.close()
+            tree.process.communicate(timeout=5)
 
     def test_large_answer_last_streams_without_truncation(self):
         self.seed()

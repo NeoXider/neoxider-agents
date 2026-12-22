@@ -405,18 +405,26 @@ def immediate_send_blocker(store, name, meta, provider, sequence=None):
 
 def send(store, ref, text, opts):
     name = store.resolve(ref)
-    resolved = select_options(store, name, opts)
-    from .providers import get_provider
-    provider = get_provider(resolved["engine"])
-    if not provider.supports_resume:
-        raise ValueError("engine '%s' cannot resume (supports_resume=false); start fresh" % resolved["engine"])
-    if opts.get("message_id"):
+    message_id = opts.get("message_id")
+    if message_id:
         from .message_receipts import valid_id
-        valid_id(opts["message_id"])
+        message_id = valid_id(message_id)
     missing_meta = not store.read(name)
     reviewed_resume(store, name, opts)
     turn_options = {key: opts[key] for key in ("model", "effort") if key in opts}
     flush = opts.get("--flush")
+    if_running = opts.get("--if-running")
+    live_followup = (if_running and not flush and message_id and opts.get("prompt_file")
+                     and os.environ.get("AGENT_LIVE_FOLLOWUP") == "1")
+    # A probe and send are separate CLI processes. Fence the observation again
+    # inside each inbox lock, even when the replacement still has the same name.
+    expected = {field: os.environ[key] for field, key in (
+        ("generation", "AGENT_LIVE_FOLLOWUP_GENERATION"), ("pid", "AGENT_LIVE_FOLLOWUP_PID")
+    ) if live_followup and key in os.environ}
+
+    def replaced(current):
+        return any(not value or str(current.get(field, "")) != value for field, value in expected.items())
+
     explicit_now = bool(opts.get("--now") or opts.get("--interrupt"))
     selected = opts.get("sequence")
     sequence = selected
@@ -426,36 +434,56 @@ def send(store, ref, text, opts):
     with Lock(store.path(name, ".inbox")):
         state = effective(store, name)
         task_state = state
-        if opts.get("--if-running") and state not in ("running", "idle"):
-            # Queue-only delivery for schedulers (a soft-pause notice): a settled task is never resumed by it.
-            # Checked under the inbox lock, so the task cannot settle between the check and the enqueue.
+        if if_running and state not in ("running", "idle"):
+            # The inbox lock keeps the owner from settling between this check and enqueue.
             print("[agent.sh] %s is %s; --if-running sent nothing" % (name, state or "unknown"))
             return 3
+        resolved = select_options(store, name, opts)
+        from .providers import get_provider
+        provider = get_provider(resolved["engine"])
+        if not provider.supports_resume:
+            raise ValueError("engine '%s' cannot resume (supports_resume=false); start fresh" % resolved["engine"])
         if state in ("running", "idle"):
             if flush and not explicit_now:
                 print("[agent.sh] %s running; inbox will drain after turn" % name)
                 return 0
             meta = store.read(name)
-            now = bool(explicit_now or not (opts.get("--queue") or opts.get("--if-running")))
+            if live_followup:
+                if replaced(meta):
+                    print("[agent.sh] %s was replaced; --if-running sent nothing" % name)
+                    return 3
+                from .message_receipts import COMMITTED, DISCARDED, receipt_locked
+                previous = receipt_locked(store, name, message_id)
+                if previous and previous["state"] == DISCARDED:
+                    raise ValueError("message id %s was discarded; use a new message id" % message_id)
+                if previous and previous["state"] in COMMITTED:
+                    # Validate the retry's payload, then reuse the enqueue acknowledgment.
+                    receipt = store.enqueue_receipt_locked(name, text, message_id, turn_options)
+                    print("[agent.sh] queued (#%s) task=%s" % (receipt["sequence"], name))
+                    return 0
+            now = bool(explicit_now or (not opts.get("--queue") and (live_followup or not if_running)))
+            drain_unavailable = live_followup and meta.get("inbox_drain_available") == "0"
             queued_fallback = False
             # C3 order: steer first (live input channel), then interrupt, then queue.
             steer_attempt = (not flush and not explicit_now and now
+                             and (not live_followup or store.session(name, meta))
                              and _steer_wanted(provider, state, meta))
             if now and not steer_attempt:
-                blocker = immediate_send_blocker(store, name, meta, provider, sequence=selected)
+                blocker = ("owner reached the inbox drain limit" if drain_unavailable else
+                           immediate_send_blocker(store, name, meta, provider, sequence=selected))
                 if blocker:
                     if explicit_now:
                         raise ValueError(blocker)
                     # C3/M1/M2: a plain send to a live task queues instead of erroring.
                     now = False
-                    queued_fallback = True
+                    queued_fallback = not drain_unavailable
             preflight(store, name, opts, False)
             if flush:
                 pending, _ = store.batch_locked(name, include_unknown=False, sequence=selected)
                 if not pending:
                     raise ValueError("no matching pending messages")
             else:
-                receipt = store.enqueue_receipt_locked(name, text, opts.get("message_id"), turn_options)
+                receipt = store.enqueue_receipt_locked(name, text, message_id, turn_options)
                 sequence = receipt["sequence"]
                 queued_event(store, name, receipt)
                 from .ux_tracking import record_history
@@ -483,7 +511,10 @@ def send(store, ref, text, opts):
             # Dedupe by sequence: close the attempt as delivered so the next
             # drain does not deliver the steered message a second time.
             with Lock(store.path(name, ".inbox")):
-                generation = store.read(name).get("generation", "")
+                current = store.read(name)
+                if replaced(current):
+                    return 3
+                generation = current.get("generation", "")
                 paths = [path for path in store.inbox(name) if path.stem.isdigit() and int(path.stem) == steer_sequence]
                 if paths and generation:
                     store.begin_delivery_locked(name, paths, generation)
@@ -493,12 +524,29 @@ def send(store, ref, text, opts):
         # Unconsumed within ~2s: fall back to interrupt (or queue when the
         # engine cannot interrupt); the inbox line stays for turn-end drain.
         _remove_steer_line(store, name, steer_sequence)
-        if not provider.supports_interrupt:
+        if not provider.supports_interrupt and not expected:
             print("queued (#%s) task=%s delivers when the current turn ends" % (steer_sequence, name))
             return 0
         with Lock(store.path(name, ".inbox")):
+            current = store.read(name)
+            if live_followup:
+                receipt = receipt_locked(store, name, message_id)
+                if replaced(current):
+                    # Only retract our own unattempted message, never another launch's delivery.
+                    if (receipt and receipt["sequence"] == steer_sequence
+                            and receipt["delivery_status"] == "pending"):
+                        store.discard_message_locked(name, message_id)
+                    print("[agent.sh] %s was replaced; --if-running sent nothing" % name)
+                    return 3
+                if (not provider.supports_interrupt or current.get("generation") != meta.get("generation")
+                        or effective(store, name, current) not in ("running", "idle")
+                        or current.get("inbox_drain_available") == "0"
+                        or receipt["delivery_status"] != "pending"
+                        or immediate_send_blocker(store, name, current, provider, sequence=steer_sequence)):
+                    print("[agent.sh] queued (#%s) task=%s" % (steer_sequence, name))
+                    return 0
             try:
-                serial = request_interrupt_locked(store, name, store.read(name), sequence=steer_sequence)
+                serial = request_interrupt_locked(store, name, current, sequence=steer_sequence)
             except OSError as error:
                 raise ValueError("could not request interruption for task '%s'; messages remain in the inbox"
                                  % name) from error
@@ -881,6 +929,7 @@ def _execute(store, name, opts, provider, model, effort, session, prompt, resume
     except OSError:
         pass
     turns = retries = 0
+    max_inbox_turns = number_env("AGENT_INBOX_MAX_TURNS", 32)
     notes = []
     while True:
         augmented = prompt
@@ -898,7 +947,7 @@ def _execute(store, name, opts, provider, model, effort, session, prompt, resume
             pass
         # A turn start is a state transition: stamp activity so a second or later turn of this owner
         # (inbox drain, interrupt + resume) does not read idle until the provider prints.
-        store.update(name, activity_epoch=time.time())
+        store.update(name, activity_epoch=time.time(), inbox_drain_available=int(turns < max_inbox_turns))
         turn = Turn(store, name, provider, model, effort, opts["dir"], session, augmented,
                     opts.get("terminal", False), **_dialog_kwargs(resume, delivered))
         turn_started = time.monotonic()
@@ -1119,12 +1168,13 @@ def _execute(store, name, opts, provider, model, effort, session, prompt, resume
                                                    if path not in interrupted]
             files, batch = store.batch_locked(name, include_unknown=False, interrupted=interrupted,
                                               sequence=interrupt_sequence)
-            if files and code == 0 and turns < number_env("AGENT_INBOX_MAX_TURNS", 32) and session and provider.supports_resume:
+            if files and code == 0 and turns < max_inbox_turns and session and provider.supports_resume:
                 delivered, prompt, resume = files, batch, True
                 model, effort = batch_model_effort(store, name, files, provider, model, effort)
                 turns += 1
                 store.begin_delivery_locked(name, delivered, generation, turn=turns)
-                fields = dict(model=model + ("-" + effort if effort else ""), resolved_model=model, effort=effort)
+                fields = dict(model=model + ("-" + effort if effort else ""), resolved_model=model, effort=effort,
+                              inbox_drain_available=int(turns < max_inbox_turns))
                 if interrupt_serial:
                     fields.update(interrupt_handled=interrupt_serial, interrupt_active="")
                 store.update(name, **fields)
