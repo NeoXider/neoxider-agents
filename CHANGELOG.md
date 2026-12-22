@@ -6,6 +6,10 @@ All notable changes to this project are documented here. Format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- Exact-name status and revive requests now check only the named tasks, preserving filters and newest-first ordering even with large archives.
+
 ### Added
 
 - **`/cycle` improvement mode.** Audit, fix and independently verify an objective across rounds.

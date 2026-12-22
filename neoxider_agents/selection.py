@@ -2,6 +2,7 @@
 import fnmatch
 import os
 import re
+import stat
 import time
 from pathlib import Path
 
@@ -63,11 +64,17 @@ def select(store, patterns, opts=None, owned_only=True):
     from .ux_tracking import _start
     from .views import mine
     opts = opts or {}
-    exact = [item for item in patterns if not is_glob(item)]
+    exact = dict.fromkeys(item for item in patterns if not is_glob(item))
     globs = [item for item in patterns if is_glob(item)]
     for item in exact:
-        if not store.path(item, ".meta").is_file():
+        path = store.path(item, ".meta")
+        try:
+            info = path.stat()
+        except OSError:
+            info = None
+        if info is None or not stat.S_ISREG(info.st_mode):
             raise ValueError("no such task '%s'" % item)
+        exact[item] = info.st_mtime
     states = parse_states(opts["state"]) if "state" in opts else ()
     if opts.get("--active"):
         states = tuple(dict.fromkeys(states + ACTIVE_STATES)) if states else ACTIVE_STATES
@@ -79,7 +86,14 @@ def select(store, patterns, opts=None, owned_only=True):
     # active registry instead of scanning every settled task's meta.
     active_only = bool(opts.get("--active")) and not patterns and not cutoff and here is None \
         and set(states) <= set(ACTIVE_STATES) and hasattr(store, "active_tasks")
-    entries = store.active_tasks() if active_only else store.scan()
+    if exact and not globs:
+        # Runner polls name a task directly. Match Store.scan's order without walking history.
+        ordered = sorted(exact, key=lambda name: (-exact[name], name))
+        if not states and not cutoff and here is None:
+            return ordered, []  # status and revive read the selected metadata themselves
+        entries = ((name, store.read(name), exact[name]) for name in ordered)
+    else:
+        entries = store.active_tasks() if active_only else store.scan()
     for name, meta, stamp in entries:
         explicit = name in exact
         by_glob = [item for item in globs if fnmatch.fnmatchcase(name, item)]

@@ -61,6 +61,34 @@ class MultiStatusTests(unittest.TestCase):
         self.seed("qa-x", "stopped")
         self.seed("foreign-1", "running", parent="somebody-else")
 
+    def test_exact_status_and_revive_never_scan_the_archive(self):
+        self.seed("known", "stopped", parent="somebody-else")
+        self.seed("other", "done")
+        with mock.patch.object(Store, "scan", side_effect=AssertionError("archive scan")), \
+                mock.patch.object(Store, "active_tasks", side_effect=AssertionError("active scan")):
+            code, out, err = self.run_cli("status", "known", "--json")
+            self.assertEqual(code, 0, err)
+            self.assertEqual([row["name"] for row in json.loads(out)], ["known"])
+            code, out, err = self.run_cli("revive", "--dry-run", "--json", "--state", "stopped", "known")
+            self.assertEqual(code, 0, err)
+            self.assertEqual([row["name"] for row in json.loads(out)["skipped"]], ["known"])
+
+    def test_exact_selection_preserves_order_filters_and_missing_errors(self):
+        self.seed("old", "done", age=3600)
+        self.seed("b", "stopped", work=self.other)
+        self.seed("a", "done", parent="someone-else")
+        for name, stamp in (("a", 900), ("b", 900), ("old", 300)):
+            os.utime(self.store.path(name, ".meta"), (stamp, stamp))
+        patterns = ["old", "b", "a", "b"]
+        with mock.patch.object(Store, "scan", side_effect=AssertionError("archive scan")), \
+                mock.patch("neoxider_agents.selection.os.getcwd", return_value=str(self.work)):
+            self.assertEqual(selection.select(self.store, patterns), (["a", "b", "old"], []))
+            self.assertEqual(selection.select(self.store, patterns, {"state": "done"})[0], ["a", "old"])
+            self.assertEqual(selection.select(self.store, patterns, {"since": "5m"})[0], ["a", "b"])
+            self.assertEqual(selection.select(self.store, patterns, {"--here": True})[0], ["a", "old"])
+            with self.assertRaisesRegex(ValueError, "no such task 'missing'"):
+                selection.select(self.store, ["a", "missing"])
+
     def test_names_and_globs_select_in_one_table(self):
         self.fleet()
         code, out, err = self.run_cli("status", "pl-a", "pl-b")
