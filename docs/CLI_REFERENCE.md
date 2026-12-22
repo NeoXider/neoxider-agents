@@ -595,6 +595,10 @@ only `--free` deletes. Auto-clean is off unless `AGENT_AUTO_CLEAN_DAYS`/`auto_cl
 stdout; only `--log` creates `.launcher.log`. `AGENT_LOG_MAX_BYTES` and `AGENT_LOG_TTL_HOURS` change those bounds; `--log` keeps full
 raw logs and opts out of TTL pruning. Final answer/digest/session and durable messages survive
 raw pruning while the task remains listed. Provider-native sessions stay in provider storage.
+Separately, the task list expires settled local chats after 60 inactive days by default.
+Use `neoxider config set chat_retention_days 30` for 30 days or `0` to turn it off.
+The GUI and CLI task lists sweep at most hourly. Live tasks and undelivered messages
+are excluded, and provider-native session files are never touched by this sweep.
 `run` normally prints one start line and one result block; `ask` prints only the final answer.
 To restore old progress/live-output defaults, use `--progress -v`; use `--log` for full transcripts.
 

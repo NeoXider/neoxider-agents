@@ -33,6 +33,7 @@ import openai_server as _bridge_runtime
 import activity as _activity
 from neoxider_agents.logs import enabled as _logs_enabled, prune_task as _prune_task, retention_seconds
 from neoxider_agents.state import Store as _StateStore, native_path
+from neoxider_agents.config import chat_retention_days
 from neoxider_agents import events as _events, message_receipts as _message_receipts
 from neoxider_agents.transcript import strip_neoxider_suffix as _strip_neoxider_suffix, split_messages as _split_messages
 
@@ -554,6 +555,11 @@ def _all_task_rows():
     if root != LOGDIR:
         previous = {}
     try:
+        store = _StateStore(LOGDIR)
+        store.maybe_expire_chats()
+    except OSError:
+        store = None
+    try:
         with os.scandir(LOGDIR) as entries:
             for entry in entries:
                 match = _TASK_LIST_SUFFIX.fullmatch(entry.name)
@@ -567,10 +573,6 @@ def _all_task_rows():
                 artifacts.setdefault(name, {})[suffix] = (stat.st_mtime_ns, stat.st_size)
     except OSError:
         return []
-    try:
-        store = _StateStore(LOGDIR)
-    except OSError:
-        store = None
     for name, files in artifacts.items():
         if ".meta" not in files or safe_task_name(name) is None:
             continue
@@ -1946,12 +1948,12 @@ def storage_free(data):
     return 502, {"error": tail or "storage clean failed"}
 
 
-def storage_autoclean(data):
-    """POST /api/storage/autoclean: persist auto_clean_days (0=off) via the core config."""
+def storage_autoclean(data, key="auto_clean_days"):
+    """Persist a storage policy (0=off) via the core config."""
     days = data.get("days")
     if type(days) is not int or not 0 <= days <= 3650:
         return 400, {"error": "days must be an integer in 0..3650"}
-    args = ["config", "set", "auto_clean_days", str(days)]
+    args = ["config", "set", key, str(days)]
     try:
         result = subprocess.run([PYTHON, SK] + args, capture_output=True, text=True,
                                 encoding="utf-8", errors="replace", timeout=STOP_TIMEOUT_SEC, cwd=HERE,
@@ -3484,6 +3486,8 @@ class H(BaseHTTPRequestHandler):
             except ValueError as exc:
                 return self._send(400, json.dumps({"error": str(exc)}))
             code, result = storage_space(older_arg)
+            if code == 200:
+                result["chat_retention_days"] = chat_retention_days()
             self._send(code, json.dumps(result))
         elif u.path == "/api/fleet":
             try:
@@ -3798,6 +3802,9 @@ class H(BaseHTTPRequestHandler):
             self._send(code, json.dumps(result))
         elif u.path == "/api/storage/autoclean":
             code, result = storage_autoclean(data)
+            self._send(code, json.dumps(result))
+        elif u.path == "/api/storage/chat-retention":
+            code, result = storage_autoclean(data, "chat_retention_days")
             self._send(code, json.dumps(result))
         elif u.path == "/api/reply":
             code, result = control_task(dict(data, message=data.get("answer")), "send")

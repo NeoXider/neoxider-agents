@@ -67,6 +67,7 @@ def failure_cause(store, name, meta, state=None):
 
 
 def task_list(store, limit=20):
+    store.maybe_expire_chats()
     _maybe_auto_clean(store)
     rows = store.scan()
     if limit:
@@ -137,6 +138,8 @@ def status_many(store, patterns, opts):
     """One table for several tasks: names, globs and filters; --detail appends each full status."""
     import json
     from . import selection, ux_tracking
+    if not patterns and not opts.get("--active"):
+        store.maybe_expire_chats()
     _maybe_auto_clean(store)
     names, unmatched = selection.select(store, patterns, opts)
     if patterns and not names:

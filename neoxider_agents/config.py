@@ -3,10 +3,21 @@ import json
 import os
 from pathlib import Path
 
-KEYS = ("engine", "model", "effort", "auto_clean_days", "max_running")
-# Non-negative whole numbers; 0 or empty means off (auto-clean) or unlimited (max running).
-NUMERIC_KEYS = ("auto_clean_days", "max_running")
-KEY_HINT = "engine, model, effort, auto_clean_days or max_running"
+KEYS = ("engine", "model", "effort", "auto_clean_days", "chat_retention_days", "max_running")
+NUMERIC_KEYS = ("auto_clean_days", "chat_retention_days", "max_running")
+KEY_HINT = ", ".join(KEYS)
+DEFAULT_CHAT_RETENTION_DAYS = 60
+
+
+def chat_retention_days():
+    """Use the local setting or the built-in default; invalid config fails closed."""
+    try:
+        raw = read().get("chat_retention_days", "")
+        if not raw:
+            return DEFAULT_CHAT_RETENTION_DAYS
+        return int(raw) if raw.isdecimal() and len(raw) <= 6 else 0
+    except (ValueError, OSError):
+        return 0
 
 
 class NoInstalledEngine(ValueError):
@@ -81,7 +92,7 @@ def command(args):
         raise ValueError("unknown config key '%s'; use %s" % (key, KEY_HINT))
     data = read()
     if action == "get":
-        print(data.get(key, ""))
+        print(chat_retention_days() if key == "chat_retention_days" else data.get(key, ""))
         return 0
     value = args[2]
     if "\n" in value or "\r" in value:

@@ -274,6 +274,7 @@
   "storage.autoclean_off": "автоочистка выключена",
   "storage.autoclean_on": "автоочистка: завершённые задачи старше {days} дн.",
   "storage.autoclean_saved": "сохранено",
+  "storage.chat_retention": "Удалять локальные чаты после неактивности (дней; 0 = выкл.)",
   "composer.resume": "Возобновить",
   "composer.resume_started": "Возобновление запущено",
   "fleet.flush_queue": "Отправить всю очередь сейчас",

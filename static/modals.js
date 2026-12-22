@@ -299,6 +299,10 @@ function renderStorage(d) {
   const state = $("#storage-autoclean-state");
   if (state) state.textContent = days > 0
     ? t("storage.autoclean_on").replace("{days}", days) : t("storage.autoclean_off");
+  const chatDaysInput = $("#storage-chat-days");
+  if (chatDaysInput && document.activeElement !== chatDaysInput && d.chat_retention_days != null) {
+    chatDaysInput.value = String(d.chat_retention_days);
+  }
   updateStorageFreeGate();
 }
 async function loadStorage() {
@@ -393,6 +397,17 @@ async function saveStorageAutoclean() {
     if (state) state.textContent = apiErrorMessage(err);
   }
 }
+async function saveChatRetention() {
+  const input = $("#storage-chat-days");
+  if (!input.value || !input.reportValidity()) return;
+  const state = $("#storage-chat-retention-state");
+  try {
+    await jpost("/api/storage/chat-retention", {days: input.valueAsNumber});
+    state.textContent = t("storage.autoclean_saved");
+  } catch (err) {
+    state.textContent = apiErrorMessage(err);
+  }
+}
 function onEl(id, event, fn) {
   const el = typeof $ === "function" ? $("#" + id) : null;
   if (el && el.addEventListener) el.addEventListener(event, fn);
@@ -408,6 +423,7 @@ onEl("btn-storage-refresh", "click", () => { loadStorage(); });
 onEl("btn-storage-free", "click", () => { previewStorageFree(); });
 onEl("btn-storage-confirm", "click", () => { confirmStorageFree(); });
 onEl("btn-storage-autoclean", "click", () => { saveStorageAutoclean(); });
+onEl("btn-storage-chat-retention", "click", saveChatRetention);
 
 /* Generic in-page confirmation for destructive actions: resolves true/false. */
 let _confirmResolve = null;

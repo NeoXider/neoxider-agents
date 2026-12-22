@@ -396,7 +396,7 @@ class Store:
         self._sync_active(name, data)
         return data
 
-    def scan(self):
+    def scan(self, *, prune_logs=True):
         result = []
         with os.scandir(str(self.root)) as entries:
             for entry in entries:
@@ -405,9 +405,10 @@ class Store:
                         result.append((entry.name[:-5], read_meta(entry.path), entry.stat().st_mtime))
                     except OSError:
                         pass
-        from .logs import prune_task
-        for name, meta, _ in result:
-            prune_task(self, name, meta)
+        if prune_logs:
+            from .logs import prune_task
+            for name, meta, _ in result:
+                prune_task(self, name, meta)
         return sorted(result, key=lambda item: (-item[2], item[0]))
 
     def _active_dir(self):
@@ -569,6 +570,73 @@ class Store:
             if removed:
                 cleaned += 1
         return {"tasks": cleaned, "bytes": freed}
+
+    def maybe_expire_chats(self):
+        """Expire inactive Neoxider task chats, without touching provider history."""
+        from .config import chat_retention_days
+
+        days = chat_retention_days()
+        if days <= 0:
+            return
+        marker = self.root / ".chat-retention-marker"
+        try:
+            if time.time() - marker.stat().st_mtime < 3600:
+                return
+        except FileNotFoundError:
+            pass
+        except OSError:
+            return
+        try:
+            with Lock(marker, timeout=0):
+                if marker.exists() and time.time() - marker.stat().st_mtime < 3600:
+                    return
+                marker.touch()
+                cutoff = time.time() - days * 86400
+                for name, meta, stamp in self.scan(prune_logs=False):
+                    if meta.get("state") in SETTLED_STATES and stamp < cutoff:
+                        self._expire_chat(name, cutoff)
+        except (OSError, ValueError):
+            # Lock contention or an unavailable store can wait for the next sweep.
+            return
+
+    def _expire_chat(self, name, cutoff):
+        meta_path = self.path(name, ".meta")
+        # Exact artifact names: 'task.child' can be another task, not a sidecar.
+        suffixes = (
+            ".dialog.jsonl", ".history.jsonl", ".answer", ".md", ".log",
+            ".original.prompt", ".receipts.jsonl", ".activity.jsonl", ".launcher.log",
+            ".changes.json", ".baseline.json", ".live.json", ".steer.jsonl",
+            ".prompt", ".fan.prompt", ".handoff.prompt", ".revive.prompt", ".stop", ".seen",
+        )
+        try:
+            with Lock(self.path(name, ".owner"), timeout=0), \
+                    Lock(self.path(name, ".inbox"), timeout=0), Lock(meta_path, timeout=0):
+                if (meta_path.is_symlink() or meta_path.stat().st_mtime >= cutoff
+                        or read_meta(meta_path).get("state") not in SETTLED_STATES
+                        or self.inbox(name)):
+                    return
+                paths = []
+                for suffix in suffixes:
+                    path = self.path(name, suffix)
+                    # Example: 'task.launcher.log' may be an artifact of either
+                    # 'task' or 'task.launcher'. Leave ambiguous files alone.
+                    aliases = [path.name[:-len(other)] for other in suffixes
+                               if other != suffix and path.name.endswith(other)]
+                    if not any((self.root / (alias + ".meta")).exists() for alias in aliases):
+                        paths.append(path)
+                for path in paths:
+                    try:
+                        if path.lstat().st_mtime >= cutoff:
+                            return
+                    except FileNotFoundError:
+                        pass
+                for path in paths:
+                    path.unlink(missing_ok=True)
+                meta_path.unlink()
+                self._sync_active(name, {})
+        except (OSError, ValueError):
+            # Keep the record for retry if any removal failed or the task is busy.
+            return
 
     def resolve(self, ref=""):
         if ref and NAME.fullmatch(ref) and self.path(ref, ".meta").is_file():

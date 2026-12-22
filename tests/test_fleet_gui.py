@@ -453,9 +453,11 @@ class FleetHTTPTests(unittest.TestCase):
     def test_storage_get_proxies_clean_space(self):
         payload = {"kinds": {"baselines": {"files": 1, "bytes": 2}}, "tasks": [],
                    "total_bytes": 2, "older_than_days": 30, "dry_run": False, "freed": {}}
-        with patch.object(gui.subprocess, "run", return_value=self._cli(payload)) as run:
+        with patch.object(gui.subprocess, "run", return_value=self._cli(payload)) as run, \
+                patch.object(gui, "chat_retention_days", return_value=30):
+            expected = dict(payload, chat_retention_days=30)
             code, result, _, _ = self.request("GET", "/api/storage?older_than=30d")
-            self.assertEqual((code, result), (200, payload))
+            self.assertEqual((code, result), (200, expected))
             self.assertEqual(run.call_args.args[0][2:], ["clean", "--space", "--json", "--dry-run", "--older-than", "30d"])
             self.assertEqual(run.call_args.kwargs["timeout"], gui.STORAGE_REPORT_TIMEOUT_SEC)
             run.reset_mock()
@@ -464,7 +466,7 @@ class FleetHTTPTests(unittest.TestCase):
             run.assert_not_called()
             run.reset_mock()
             code, result, _, _ = self.request("GET", "/api/storage")
-            self.assertEqual((code, result), (200, payload))
+            self.assertEqual((code, result), (200, expected))
             self.assertEqual(run.call_args.args[0][2:], ["clean", "--space", "--json", "--dry-run", "--older-than", "0d"])
             with patch.object(gui.subprocess, "run", return_value=self._cli(code=1, stdout="", stderr="boom")):
                 code, result, _, _ = self.request("GET", "/api/storage")
@@ -501,6 +503,12 @@ class FleetHTTPTests(unittest.TestCase):
                 with self.subTest(days=days):
                     self.assertEqual(self.request("POST", "/api/storage/autoclean", {"days": days})[0], 400)
             run.assert_not_called()
+
+    def test_chat_retention_can_be_disabled_in_storage(self):
+        with patch.object(gui.subprocess, "run", return_value=self._cli(code=0)) as run:
+            code, result, _, _ = self.request("POST", "/api/storage/chat-retention", {"days": 0})
+            self.assertEqual((code, result), (200, {"ok": True, "days": 0}))
+            self.assertEqual(run.call_args.args[0][2:], ["config", "set", "chat_retention_days", "0"])
 
     def test_project_free_deletes_folder_sessions(self):
         payload = {"dir": "D:/Git/X", "dry_run": False, "files": 3,

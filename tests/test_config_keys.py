@@ -1,6 +1,7 @@
 """Config accepts the wave's numeric keys (auto-clean, admission) and the readers see them."""
 import os
 import tempfile
+import time
 import unittest
 from contextlib import redirect_stdout
 from io import StringIO
@@ -40,6 +41,47 @@ class ConfigKeysTests(unittest.TestCase):
     def test_zero_means_off(self):
         self.set("auto_clean_days", "0")
         self.assertEqual(state.auto_clean_days(), 0)
+
+    def test_chat_retention_removes_old_chats_only(self):
+        store = state.Store(Path(self.tmp.name) / "tasks")
+        now = time.time()
+
+        def chat(name, days, status="done"):
+            for suffix, text in ((".meta", f"state={status}\n"), (".dialog.jsonl", "old conversation")):
+                path = store.path(name, suffix)
+                path.write_text(text, encoding="utf-8")
+                os.utime(path, (now - days * 86400,) * 2)
+
+        chat("old", 61)
+        chat("old.child", 31)
+        chat("live", 61, "running")
+        chat("queued", 61, "queued")
+        chat("pending", 61)
+        chat("busy", 61)
+        chat("recent-reply", 61)
+        store.path("recent-reply", ".dialog.jsonl").touch()
+        inbox = store.path("pending", ".inbox")
+        inbox.mkdir()
+        (inbox / "next.msg").touch()
+
+        self.set("chat_retention_days", "0")
+        store.maybe_expire_chats()
+        self.assertTrue(store.path("old", ".dialog.jsonl").exists())
+        self.set("chat_retention_days", "")
+        self.assertEqual(config.chat_retention_days(), 60)
+        with state.Lock(store.path("busy", ".owner"), timeout=0):
+            store.maybe_expire_chats()
+        for suffix in (".meta", ".dialog.jsonl"):
+            self.assertFalse(store.path("old", suffix).exists())
+        for name in ("old.child", "live", "queued", "pending", "busy", "recent-reply"):
+            self.assertTrue(store.path(name, ".dialog.jsonl").exists(), name)
+
+        self.set("chat_retention_days", "30")
+        store.maybe_expire_chats()
+        self.assertTrue(store.path("old.child", ".meta").exists())  # hourly throttle
+        (store.root / ".chat-retention-marker").unlink()
+        store.maybe_expire_chats()
+        self.assertFalse(store.path("old.child", ".dialog.jsonl").exists())
 
     def test_unknown_key_still_rejected(self):
         with self.assertRaises(ValueError):

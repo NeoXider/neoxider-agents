@@ -170,6 +170,13 @@ locally or with an existing team and ends at verified acceptance or a documented
 | Engine/model/effort | Flags, then `AGENT_ENGINE` / `AGENT_MODEL` / `AGENT_EFFORT`, then config; otherwise installed-engine detection | `config set engine codex`, `config set model MODEL`, `config set effort low` |
 | Project progress file | Off | `--progress` or `AGENT_PROGRESS=1` → `.neoxider_agents/progress/<task>.md`; `--no-progress` remains accepted |
 | Auto-clean of settled bulky files | Off | `AGENT_AUTO_CLEAN_DAYS=N` or `config set auto_clean_days N` (0 = off) |
+| Local chat retention | 60 days | Storage → Delete local chats, or `config set chat_retention_days N` (0 = off) |
+
+The GUI task list and CLI task-list commands check retention at most once an hour.
+Expired settled chats and their local conversation files are removed from the Neoxider
+task store. Active and queued tasks, tasks with pending messages, and history stored
+by the provider are kept. Set `chat_retention_days` to `0` before opening the task
+list if you want to keep local chats indefinitely.
 | Max concurrently running tasks | Unlimited (0) | `AGENT_MAX_RUNNING=N` or `config set max_running N`; excess tasks wait as `state=queued` |
 | Terminal output | One start line and one final block; `ask` is answer only | `-v` / `--verbose` streams output; `--no-terse` changes prompt concision |
 | Raw provider logs | Ephemeral tail, at most 2 MiB per task, expires after 24 hours | `--log` / `AGENT_KEEP_LOGS=1` keeps full logs; `AGENT_LOG_MAX_BYTES` / `AGENT_LOG_TTL_HOURS` |

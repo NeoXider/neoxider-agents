@@ -273,6 +273,7 @@
   "storage.autoclean_off": "auto-clean is off",
   "storage.autoclean_on": "auto-clean: settled tasks older than {days} day(s)",
   "storage.autoclean_saved": "saved",
+  "storage.chat_retention": "Delete local chats after inactivity (days; 0 = off)",
   "composer.resume": "Resume",
   "composer.resume_started": "Resume started",
   "composer.queue": "Queue",
