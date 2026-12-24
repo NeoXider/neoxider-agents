@@ -43,19 +43,41 @@ The following commands assume the shell is already in the wrapper root.
 | Windows cmd.exe | `agent.cmd help run` |
 | Bash | `bash ./agent.sh help run` |
 
-With the wrapper on PATH, this example works in all three shells:
+With the wrapper on PATH, submit this command as a background task in the host:
 
 ```text
-neoxider run --detach -t check-docs -e opencode -m "PROVIDER/MODEL" -C "PROJECT_DIR" --owns "docs/**" -p "PROMPT_FILE"
-neoxider status check-docs
-neoxider peek check-docs
-neoxider result check-docs --json
+neoxider run --notify --progress -t check-docs -e opencode -m "PROVIDER/MODEL" -C "PROJECT_DIR" --owns "docs/**" -p "PROMPT_FILE"
 ```
 
 Replace the placeholders before running. A prompt file avoids shell expansion
-and quoting differences. Without `--detach`, the invocation owns the turn
-and blocks until it settles. A detached launch confirms only that the owner
-started. Use `wait NAME` or bounded status checks to observe completion.
+and quoting differences. Without `--detach`, the command owns the turn until it
+settles; the host's background facility keeps the coordinator unblocked.
+
+### Background supervision is the default
+
+- When the host supports background commands with completion callbacks, run
+  Neoxider `run` or a follow-up `send` to a settled task in the **host's
+  background**, without Neoxider `--detach`. The command owns the turn and the
+  host can report completion. For a new task add `--notify --progress`; for
+  resumed tasks use `AGENT_NOTIFY=1` and `AGENT_PROGRESS=1` when supported by
+  the launcher. Notifications are best effort.
+- When a worker is already detached, or live activity is needed, use
+  `neoxider watch NAME` in the host's background to follow its activity and
+  status; use this on the existing task, never launch a second writer.
+  If there is no `watch` support, use a bounded wait in the background
+  (`neoxider wait NAME --timeout SECONDS`), then `status` and `result`. A wait timeout
+  leaves the worker running. A host that buffers output may only deliver
+  the watcher output at exit. SDK hosts can subscribe to lifecycle events
+  with a [named consumer](docs/ORCHESTRATOR_API.md) for reconnect and replay.
+- When the worker is `waiting`, read the question with `status NAME` and
+  `peek NAME`. Reply to the same task with `send NAME "answer"` when the
+  brief or existing context grants that decision; escalate genuine owner
+  decisions. A quiet task or lost observer is not proof of a stall:
+  check activity, receipts and owner identity before recovery.
+- Record the worker name and host background handle. On completion, read
+  `result NAME --json` and verify the actual diff and checks. A scheduler
+  may reconcile missed notifications; it does not replace supervising the
+  current turn.
 
 ### OpenCode and OpenRouter
 
@@ -76,13 +98,10 @@ and report it. Never select the first search result by position.
 
 Example for an authorized OpenRouter Muse Ember 1.1 Free task with max effort.
 From the skill root, replace the project path, prompt file and unique task name.
-Run once, then check the same task until it settles:
+Run once in the host's background, then verify the same task:
 
 ```text
-python agent.py run --detach -t review-docs -e opencode -m "openrouter/meta/muse-ember-1.1:free" -f max -C "D:/Git/Project" -p "D:/Git/prompt.txt"
-python agent.py status review-docs
-python agent.py peek review-docs
-python agent.py result review-docs --json
+python agent.py run --notify --progress -t review-docs -e opencode -m "openrouter/meta/muse-ember-1.1:free" -f max -C "D:/Git/Project" -p "D:/Git/prompt.txt"
 ```
 
 Copy the ID unchanged. Request `max` with `-f max`. Never invent a `:free-max`

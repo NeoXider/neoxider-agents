@@ -27,6 +27,10 @@ Non-negotiable rules (measured 2026-12-09 — see the spec's live-run notes):
 - **Root launches leads only** (tracked background `run` per lead, never
   override `AGENT_PARENT`); leads launch/task members. Root reads leads'
   TEAM-STATUS and spot-checks diffs — root does not micromanage members.
+- **Supervise active turns.** Root supervises leads and leads supervise
+  members via the [background workflow](../../SKILL.md#background-supervision-is-the-default).
+  Handle waiting questions and terminal results in the same turn lifecycle;
+  scheduled reviews are the recovery path for missed events.
 - **Decision authority is delegated by default.** In-team decomposition,
   sequencing, technical choices and provisional values are the lead's;
   a lead waiting on root for an in-team decision is a brief bug. Root keeps
