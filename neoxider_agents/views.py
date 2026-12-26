@@ -146,7 +146,13 @@ def status_many(store, patterns, opts):
         raise ValueError("no task matches " + ", ".join("'%s'" % item for item in patterns))
     for item in unmatched:
         print("[agent.sh] no task matches '%s'" % item, file=sys.stderr)
-    rows = ux_tracking.dashboard_data(store, names, fast=bool(opts.get("--active")))
+    # LogicAtlas checks the named Unity process during a lease, including after a
+    # stop. --active would hide the terminal record; a full Unity tree snapshot
+    # can outlive the watchdog probe. Only the file counts use the fast path.
+    unity_probe = (opts.get("--json") and len(patterns) == 1
+                   and re.fullmatch(r"la-[0-9a-f]{16}", patterns[0])
+                   and os.environ.get("LA_RUNNER_LEASE") and os.environ.get("LA_GAMEVIEW_REVISION"))
+    rows = ux_tracking.dashboard_data(store, names, fast=bool(opts.get("--active") or unity_probe))
     rows.sort(key=lambda row: row["state"] not in selection.ACTIVE_STATES)
     if opts.get("--json"):
         print(json.dumps(rows, ensure_ascii=False))

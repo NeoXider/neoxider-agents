@@ -114,6 +114,38 @@ class ScaleTests(unittest.TestCase):
         self.assertNotIn("sett-0000", out)
         self.assertEqual(scans, [])
 
+    def test_unity_lease_probes_keep_terminal_status_without_scanning_the_game(self):
+        name = "la-0123456789abcdef"
+        self.seed_live(name, last_activity="Running UI checks", last_activity_epoch=time.time())
+        env = {"LA_RUNNER_LEASE": "fixture", "LA_GAMEVIEW_REVISION": "pending"}
+        with mock.patch.dict(os.environ, env), mock.patch.object(ux, "snapshot", side_effect=AssertionError("scanned")):
+            def probe():
+                code, out, _ = self.output(views.status_many, self.store, [name], {"--json": True})
+                self.assertEqual(code, 0)
+                row, = json.loads(out)
+                self.assertEqual(row["name"], name)
+                return row
+
+            row = probe()
+            self.assertEqual(row["state"], "running")
+            self.assertEqual(row["last_activity"], "Running UI checks")
+            self.assertIsNone(row["files_changed"])
+            self.store.update(name, state="stopped", changed_names="src/one | src/two")
+            row = probe()
+            self.assertEqual(row["state"], "stopped")
+            self.assertEqual(row["files_changed"], 2)
+
+    def test_regular_named_status_still_reads_workspace_changes(self):
+        name = "la-0123456789abcdef"
+        self.seed_live(name)
+        self.seed_live("manual")
+        for task, lease, game in ((name, "", "pending"), (name, "fixture", ""), ("manual", "fixture", "pending")):
+            env = {"LA_RUNNER_LEASE": lease, "LA_GAMEVIEW_REVISION": game}
+            with self.subTest(task=task, lease=bool(lease), game=bool(game)), mock.patch.dict(os.environ, env), \
+                    mock.patch.object(ux, "snapshot", wraps=ux.snapshot) as snapshot:
+                self.output(views.status_many, self.store, [task], {"--json": True})
+                snapshot.assert_called_once()
+
     # (3) wait observe-only: interrupt never stops the watched task.
     def test_wait_observe_only_interrupt_never_stops(self):
         self.seed_live("watched", core_version="1", detached="1")

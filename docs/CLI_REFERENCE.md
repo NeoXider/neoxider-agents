@@ -358,6 +358,10 @@ workers, ledgers, or progress files solely to follow a ritual.
 4. **Track without churn.** Reuse the exact task/session ID. Use `status --active` (or `status 'wave-*'`) for your whole wave in one table, `top --once` for the dashboard,
    `diff NAME` to inspect baseline changes and `result NAME --json` for completion. Prefer `peek` for readable activity,
    `send` for follow-ups, `stop` for cancellation and `restart` for recovery over blind waiting.
+   For LogicAtlas Unity leases, a single `status la-<16 hex digits> --json` probe reads cached
+   file counts while `LA_RUNNER_LEASE` and `LA_GAMEVIEW_REVISION` are set. An unknown count is
+   `null`. The process state and activity still come from the live task, and a stopped task
+   remains visible. Use `diff NAME` and the project Git status for the actual delivery review.
    Read logs before retrying; distinguish
    a provider interruption from a failed implementation. Check partial edits and side effects before
    resume/retry so actions are not duplicated. A quiet live process is not evidence of a hang.
