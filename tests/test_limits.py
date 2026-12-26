@@ -99,6 +99,34 @@ class LimitsTests(unittest.TestCase):
         environment.start()
         self.addCleanup(environment.stop)
 
+    def test_codex_large_history_reads_only_tail_when_latest_window_answers(self):
+        with tempfile.TemporaryDirectory() as home:
+            path = write_session(home, [])
+            with path.open("wb") as stream:
+                stream.seek(24 * 1024 * 1024)
+                stream.write(b"\n" + rate_event(1, 2).encode())
+            with path.open("rb") as stream, mock.patch.object(limits, "open", return_value=stream, create=True):
+                read = stream.read
+                with mock.patch.object(stream, "read", wraps=read) as calls:
+                    result = limits.read_codex(home)
+            self.assertEqual(limits.AVAILABLE, result["state"])
+            self.assertEqual(2, result["windows"]["secondary"]["used_percent"])
+            self.assertTrue(calls.call_args_list)
+            self.assertLessEqual(sum(call.args[0] for call in calls.call_args_list), 256 * 1024)
+            self.assertTrue(all(call.args[0] > 0 for call in calls.call_args_list))
+
+    def test_codex_reverse_reader_preserves_split_events_and_partial_tail(self):
+        later = datetime.now() + timedelta(days=1)
+        lines = [rate_event(42, 87), "ж" * 150000, refusal(later), '{"rate_limits":']
+        with tempfile.TemporaryDirectory() as home:
+            path = write_session(home, [])
+            path.write_bytes("\r\n".join(lines).encode("utf-8"))
+            with path.open("rb") as f:
+                self.assertEqual(list(reversed(lines)), list(limits._reverse_jsonl(f, 37)))
+            result = limits.read_codex(home)
+            self.assertEqual(limits.LIMITED, result["state"])
+            self.assertEqual(87, result["windows"]["secondary"]["used_percent"])
+
     def test_windows_below_the_cap_read_as_available(self):
         with tempfile.TemporaryDirectory() as home:
             write_session(home, [rate_event(34.0, 80.0)])

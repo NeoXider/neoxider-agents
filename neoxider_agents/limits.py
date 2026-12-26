@@ -86,6 +86,36 @@ def _window_passed(window, seen):
     return False
 
 
+def _reverse_jsonl(handle, block_size=65536):
+    """Read a fixed snapshot backwards. Keep at most a block and one split event in memory."""
+    offset = handle.seek(0, os.SEEK_END)
+    fragments = []
+    while offset:
+        length = min(offset, block_size)
+        offset -= length
+        handle.seek(offset)
+        chunk = handle.read(length)
+        if len(chunk) != length:
+            raise OSError("Session log changed during quota read")
+        parts = chunk.split(b"\n")
+        if len(parts) == 1:
+            fragments.append(chunk)
+            continue
+        fragments.append(parts.pop())
+        last = b"".join(reversed(fragments))
+        fragments.clear()
+        if last:
+            yield last.rstrip(b"\r").decode("utf-8", "replace")
+        for line in reversed(parts[1:]):
+            if line:
+                yield line.rstrip(b"\r").decode("utf-8", "replace")
+        fragments.append(parts[0])
+    if fragments:
+        first = b"".join(reversed(fragments))
+        if first:
+            yield first.rstrip(b"\r").decode("utf-8", "replace")
+
+
 def read_codex(home=None, newest=20, details=None):
     """The latest recorded Codex limits: the windows' use, and a reset time when a turn was refused.
 
@@ -94,39 +124,41 @@ def read_codex(home=None, newest=20, details=None):
     """
     report = {"engine": "codex", "state": UNKNOWN, "windows": {}, "reset": None, "refused_at": None, "source": None}
     for path in reversed(_sessions(home or codex_home(), newest)):
+        refused = refused_at = windows = windows_seen = None
+        refused_index = windows_index = None
+        reached = answered = False
         try:
-            with open(path, encoding="utf-8", errors="replace") as handle:
-                lines = handle.read().splitlines()
             modified = datetime.fromtimestamp(os.path.getmtime(path))
+            with open(path, "rb") as handle:
+                for index, line in enumerate(_reverse_jsonl(handle)):
+                    if refused is None and "try again at" in line:
+                        match = _RESET.search(line)
+                        if match:
+                            month, day, year, clock = match.groups()
+                            refused = datetime.strptime("%s %s %s %s" % (month, day, year, clock.replace(" ", "")),
+                                                        "%b %d %Y %I:%M%p")
+                            refused_at, refused_index = _event_time(line, modified), index
+                    if windows is None and '"rate_limits"' in line:
+                        try:
+                            event = json.loads(line)
+                        except ValueError:
+                            continue
+                        found = _find(event, "rate_limits")
+                        if found is not None:
+                            windows, windows_index, windows_seen = _windows(found), index, _event_time(line, modified)
+                            reached = isinstance(found, dict) and bool(found.get("rate_limit_reached_type"))
+                            # Answered: the turn spent tokens (``info`` set) or reported windows. A refused turn also logs a
+                            # token_count, with ``info`` null and, on a credits plan, null windows (2026-12-03 logs, 108/108).
+                            payload = event.get("payload") if isinstance(event, dict) else None
+                            answered = bool(windows) or (isinstance(payload, dict) and payload.get("info") is not None)
+                    # Older refusals cannot invalidate an uncapped, newer answer.
+                    if (answered and refused is None and not reached and
+                            all(w["used_percent"] < 100 for w in windows.values())):
+                        break
+                    if refused is not None and windows is not None:
+                        break
         except OSError:
             continue
-        refused = refused_at = windows = windows_seen = None
-        refused_index = windows_index = -1
-        reached = answered = False
-        for index in range(len(lines) - 1, -1, -1):
-            line = lines[index]
-            if refused is None and "try again at" in line:
-                match = _RESET.search(line)
-                if match:
-                    month, day, year, clock = match.groups()
-                    refused = datetime.strptime("%s %s %s %s" % (month, day, year, clock.replace(" ", "")),
-                                                "%b %d %Y %I:%M%p")
-                    refused_at, refused_index = _event_time(line, modified), index
-            if windows is None and '"rate_limits"' in line:
-                try:
-                    event = json.loads(line)
-                except ValueError:
-                    continue
-                found = _find(event, "rate_limits")
-                if found is not None:
-                    windows, windows_index, windows_seen = _windows(found), index, _event_time(line, modified)
-                    reached = isinstance(found, dict) and bool(found.get("rate_limit_reached_type"))
-                    # Answered: the turn spent tokens (``info`` set) or reported windows. A refused turn also logs a
-                    # token_count, with ``info`` null and, on a credits plan, null windows (2026-12-03 logs, 108/108).
-                    payload = event.get("payload") if isinstance(event, dict) else None
-                    answered = bool(windows) or (isinstance(payload, dict) and payload.get("info") is not None)
-            if refused is not None and windows is not None:
-                break
         # A newer answered session is the latest evidence and wins over an older refusal, even when a credits plan
         # reports no windows; a session whose last token_count did not answer says nothing on its own.
         if refused is None and not answered and not reached:
@@ -135,7 +167,7 @@ def read_codex(home=None, newest=20, details=None):
         report["windows"] = windows or {}
         live = {key: window for key, window in report["windows"].items() if not _window_passed(window, windows_seen)}
         capped = reached or any(window["used_percent"] >= 100 for window in live.values())
-        if refused is not None and windows_index > refused_index and answered and not capped:
+        if refused is not None and answered and windows_index < refused_index and not capped:
             refused = None  # a successful turn came after the refusal: the limit was lifted
         if refused is not None:
             report["reset"] = refused.strftime("%Y-%m-%d %H:%M")
