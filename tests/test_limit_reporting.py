@@ -235,6 +235,18 @@ class LimitReportingTests(unittest.TestCase):
         self.assertEqual(str(meta["delta_known"]), "0")
         self.assertIn("file delta not computed in time", meta["baseline_warning"])
 
+    def test_multiline_provider_failure_preserves_cause_and_exit(self):
+        self.seed("offline", state="running", reason="")
+        reporting.record_stop(self.store, "offline", by="watchdog", code=126, state="error",
+                              reason="unexpected status 403 Forbidden:\r\n<html>\n   access denied\r</html>")
+        meta = self.store.read("offline")
+        self.assertEqual(meta["state"], "error")
+        self.assertEqual(str(meta["exit"]), "126")
+        self.assertEqual(meta["reason"], "unexpected status 403 Forbidden: <html> access denied </html>")
+        self.assertIn("403 Forbidden", self.store.path("offline", ".stop").read_text(encoding="utf-8"))
+        with self.assertRaises(ValueError):
+            self.store.update("offline", reason="raw\nvalue")
+
     def test_status_and_list_show_resets(self):
         self.seed("lim-view")
         code, out, err = self.output(views.status, self.store, "lim-view")

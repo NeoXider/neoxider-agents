@@ -1072,13 +1072,16 @@ def record_stop(store, name, by="orchestrator", reason="stopped by orchestrator"
     names = [] if unknown else [entry["path"] for entry in changes]
     from activity import redact
     from .ux_tracking import record_history
+    # Provider error pages can span lines. Keep their redacted diagnosis in
+    # the single-line metadata format without masking the original failure.
+    reason = " ".join(redact(reason).split())
     has_baseline = store.path(name, ".baseline.json").is_file()
     if unknown:
-        fields = dict(state=state, exit=code, reason=redact(reason), stopped_by=by, stopped_at=now(), finished_epoch=time.time(),
+        fields = dict(state=state, exit=code, reason=reason, stopped_by=by, stopped_at=now(), finished_epoch=time.time(),
                       files="unknown", changed_count="unknown", delta_known=0, delta_pending=0,
                       session=store.session(name, meta))
     else:
-        fields = dict(state=state, exit=code, reason=redact(reason), stopped_by=by, stopped_at=now(), finished_epoch=time.time(),
+        fields = dict(state=state, exit=code, reason=reason, stopped_by=by, stopped_at=now(), finished_epoch=time.time(),
                       files=len(names), changed_count=len(names), delta_known=int(has_baseline), session=store.session(name, meta))
     if not delta_known:
         fields["baseline_warning"] = "file delta not computed in time; use diff to compute it"
