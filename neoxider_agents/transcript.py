@@ -133,7 +133,7 @@ def _suffix_patterns():
     global _suffix_patterns_cache
     if _suffix_patterns_cache is not None:
         return _suffix_patterns_cache
-    from .lifecycle import legacy_scratch_note, progress, scratch_note
+    from .lifecycle import legacy_scratch_note, prior_scratch_note, progress, scratch_note
     name = _NAME_SENTINEL
     old_resume = ("\n\n[Progress] Keep PROGRESS.%s.md current as you continue "
                   "(summary, checklist, log, conclusions)." % name)
@@ -143,7 +143,7 @@ def _suffix_patterns():
                     "Sections: 1. Summary (TL;DR) — goal, status, conclusion. 2. Checklist — [x]/[ ]/[~]. "
                     "3. Log — meaningful steps, outcomes, findings. 4. Conclusions / next steps. "
                     "Update BEFORE and AFTER each significant step. Keep it concise. Do NOT git commit." % name)
-    templates = [progress(name), progress(name, True), scratch_note(name), legacy_scratch_note(name),
+    templates = [progress(name), progress(name, True), scratch_note(name), prior_scratch_note(name), legacy_scratch_note(name),
                  old_protocol, old_resume]
     patterns = []
     for template in templates:

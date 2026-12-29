@@ -349,7 +349,7 @@ def _old_progress(name, resume=False):
 class StripSuffixTests(unittest.TestCase):
     def test_generated_suffix_combinations_stripped(self):
         from neoxider_agents.transcript import strip_neoxider_suffix
-        from neoxider_agents.lifecycle import legacy_scratch_note, scratch_note
+        from neoxider_agents.lifecycle import legacy_scratch_note, prior_scratch_note, scratch_note
         base = "Do the thing."
         # Every generated combination: new progress forms, old PROGRESS.* forms, TERSE, scratch note.
         self.assertEqual(strip_neoxider_suffix(base + progress("demo") + TERSE + scratch_note("demo")), base)
@@ -360,6 +360,8 @@ class StripSuffixTests(unittest.TestCase):
         self.assertEqual(strip_neoxider_suffix(base + _old_progress("demo") + TERSE + scratch_note("demo")), base)
         self.assertEqual(strip_neoxider_suffix(base + scratch_note("other-task.1")), base)
         self.assertEqual(strip_neoxider_suffix(base + legacy_scratch_note("demo")), base)
+        self.assertEqual(strip_neoxider_suffix(base + prior_scratch_note("demo")), base)
+        self.assertIn("disposable/qa-media/", scratch_note("demo"))
         self.assertIn("pack-ready/", scratch_note("demo"))
 
     def test_exact_generated_suffixes_and_kept_mentions(self):

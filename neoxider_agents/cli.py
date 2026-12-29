@@ -9,7 +9,7 @@ ROOT = Path(__file__).resolve().parent.parent
 COMMON = {"-e": "engine", "--engine": "engine", "-m": "model", "--model": "model", "-f": "effort", "--effort": "effort", "-C": "dir", "--dir": "dir", "-t": "name", "--task": "name", "-P": "parent", "--parent": "parent", "--prompt-file": "prompt_file", "-p": "prompt_file", "--owns": "owns"}
 SWITCHES = {"--progress", "--no-progress", "--no-terse", "-v", "--verbose", "--terminal", "--log", "--strict-owns", "--notify"}
 COMMANDS = {
-    "temp": "inspect [TASK] | release|cleanup|pack|restore TASK [--digest HEX --confirm] | sweep [--apply] | mcp",
+    "temp": "inspect [TASK] | release|cleanup|pack|restore|rotate TASK [--digest HEX --confirm] | sweep [--reports] [--apply] | mcp",
     "run": "[-e ENGINE] [-m MODEL] [-f EFFORT] [-C DIR] [-t NAME] [--detach] [--progress] [-v] [--log] [--owns GLOBS] [--strict-owns] [--notify] (TEXT | -p FILE | -)",
     "ask": "[-e ENGINE] [-m MODEL] [-f EFFORT] [-C DIR] [-t NAME] (TEXT | -p FILE | -); prints only the final answer",
     "fan": "[-e ENGINE] [-m MODEL] [-f EFFORT] [-C DIR] [-t BASE] TEXT...",

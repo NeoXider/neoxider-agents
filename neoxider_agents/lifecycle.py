@@ -55,13 +55,21 @@ def legacy_scratch_note(name):
             "unless the task asks for a deliverable there." % name)
 
 
-def scratch_note(name):
+def prior_scratch_note(name):
     return (legacy_scratch_note(name) +
             " For large captures in system Temp use .neoxider_agents/scratch/%s/. "
             "Keep evidence separate. Only regenerable buffers go in disposable/. "
             "Use pack-ready/ for completed timed QA series safe to archive. "
             "Pin needed material with .keep. After handoff use neoxider temp inspect "
             "and release only verified, finished child scratch. Never wipe a scratch tree." % name)
+
+
+def scratch_note(name):
+    return (prior_scratch_note(name) +
+            " Budget free space before recording. Use LA-<number>-<full SHA>/raw/ inside task scratch "
+            "for versioned GameView evidence, with gameview-review.json and timed series. Put only "
+            "disposable image/video copies in disposable/qa-media/. After handoff check temp rotate "
+            "on completed children. Keep one verified original and never purge unfinished QA.")
 
 
 def looks_waiting(answer):

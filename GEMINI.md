@@ -10,6 +10,12 @@ tree, follow links, override pins or assume an interrupted job is disposable.
 CLI `neoxider temp inspect` and MCP `temp_inspect` are read only. Start the
 stdio server with `neoxider temp mcp`.
 
+Keep the latest full QA report accessible. Put GameView captures under
+`LA-<card number>-<full Git SHA>/raw/` in managed task scratch. Only temporary
+image and video copies belong in `disposable/qa-media/`. Use `temp rotate TASK`
+to preview older footage and disposable media. See the retention guide before
+confirming a digest. A stop, failure or pending review is never a cleanup signal.
+
 This repo is the Python `neoxider_agents/` core + native launchers + `gui.py`/`gui.html`: a non-interactive wrapper for launching
 and managing CLI coding subagents (Codex, Claude Code, Kimi Code, opencode, Gemini CLI, Devin, Junie, GLM via Z.ai) across a
 tracked task state and a redacted activity digest, plus an optional zero-dependency local web GUI.

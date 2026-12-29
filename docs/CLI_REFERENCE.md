@@ -656,7 +656,10 @@ See [Temp housekeeping](TEMP_STORAGE.md) for the retention policy and MCP tools.
 Use `neoxider temp inspect [TASK]`, then preview `cleanup`, `pack` or `restore`
 for a single task. Apply an eligible snapshot with `--digest HEX --confirm`.
 Use `temp release TASK --digest HEX --confirm` only after verified handoff.
-Schedule `temp sweep --apply` for age-based housekeeping. `temp mcp` serves stdio.
+Schedule `temp sweep --apply` for age-based housekeeping. Add `--reports` for
+[report rotation](TEMP_STORAGE.md#gameview-report-rotation). Inspect one task with
+`temp rotate TASK` or MCP `temp_rotate`, then supply its digest and confirmation
+to apply. `temp mcp` serves stdio.
 
 ## Control foreign workers like native subagents
 

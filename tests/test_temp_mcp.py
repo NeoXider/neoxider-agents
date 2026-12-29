@@ -59,7 +59,7 @@ class TempMcpTests(unittest.TestCase):
         self.assertIn("tools", init["result"]["capabilities"])
         self.assertEqual(ping, {"jsonrpc": "2.0", "id": "ping", "result": {}})
         tools = {t["name"]: t for t in listing["result"]["tools"]}
-        self.assertEqual(set(tools), {"temp_inspect", "temp_cleanup", "temp_release", "temp_pack"})
+        self.assertEqual(set(tools), {"temp_inspect", "temp_cleanup", "temp_release", "temp_pack", "temp_rotate"})
         for name, tool in tools.items():
             hints = tool["annotations"]
             self.assertFalse(hints["openWorldHint"])

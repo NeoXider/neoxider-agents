@@ -40,6 +40,8 @@ _TOOLS = [
     _tool("temp_release", "Mark unneeded scratch of a completed task as released for later housekeeping. "
           "Requires its inspection digest and confirm=true. Does not delete files.",
           ("task", "digest", "confirm")),
+    _tool("temp_rotate", "Preview verified older GameView frame packing and expiry of the explicit "
+          "disposable/qa-media buffer. Requires a reviewed digest and confirm=true to apply.", ("task",)),
     _tool("temp_pack", "Preview lossless zstd packing of verified QA frames from a completed, explicitly "
           "released task. A confirmed call requires the preview digest. Originals are replaced only after "
           "full archive verification.", ("task",)),
@@ -105,6 +107,9 @@ def _invoke(store, name, args):
     from . import temp_storage
     if name == "temp_inspect":
         return temp_storage.inspect_temp(store, task=args.get("task"))
+    if name == "temp_rotate":
+        from .qa_retention import rotate
+        return rotate(store, args["task"], args.get("digest"), confirm)
     if name == "temp_release":
         return temp_storage.release_temp(store, args["task"], digest=args["digest"], confirm=True)
     operation = temp_storage.cleanup_temp if name == "temp_cleanup" else temp_storage.pack_temp

@@ -89,6 +89,47 @@ codex mcp add neoxider-temp -- (Get-Command python.exe).Source -B (Resolve-Path 
   plan by repeating with its `digest` and `confirm: true`. A blocked or stale
   plan must be resolved at the source. There is no force switch.
 
+## GameView report rotation
+
+This optional policy also covers ignored workspace scratch in the owner's Unity
+project. The workspace must have a local `.neoxider_agents/.gitignore` containing
+only `*`. Task names come from worker state. No command accepts a folder to delete.
+
+- Use `<task>/LA-120-<40-character-commit>/raw/` for the report. Put the complete
+  `gameview-review.json` in `raw/` or `raw/paired/`. An optional `raw/cutout/`
+  report must be complete too. Each report needs one existing image per GameView
+  profile and state. A newer report from a different revision must cover the old
+  states, profiles and locales on the same board card and in the same project.
+- Older timed series inside that raw tree can then be packed in place. The archive
+  preserves original bytes and SHA-256 per frame. Missing logs, mixed revisions,
+  extra files, linked frames, pins and incomplete captures stay untouched. Named
+  screenshots, videos, measurements, comparison reports and the current revision
+  remain directly accessible. A hard-linked comparison image outside a series
+  doesn't qualify that file for removal.
+- Only use `<task>/disposable/qa-media/` for regenerable, unnecessary image or
+  video copies. These expire independently of new reports. The sweep skips
+  directories containing non-media or protected names. Never put an original,
+  the only evidence, or an active report there. Place `.keep` at the task root to
+  protect the entire run. No automatic changes are made to interrupted jobs.
+
+Preview with `neoxider temp rotate TASK` (MCP `temp_rotate`). To apply, repeat with
+`--digest HEX --confirm` or MCP `digest` and `confirm: true`. For unattended rotation
+use `neoxider temp sweep --reports --apply`. The usual per-task checks apply even if
+the caller is a worker. The default quiet period is 24 hours after both completion
+and the last applicable write. Below 16 GiB free on the output disk it becomes at
+most two hours. `AGENT_QA_HOURS` controls the period, 0 disables this rotation.
+`AGENT_QA_LOW_GIB=0` disables the early threshold.
+
+For an individual archived series, call `temp_frames.restore_series` in this
+checkout with the exact folder containing `frames.tar.zst`. It validates the
+journal and every archive member, refuses conflicting originals and leaves
+the archive in place. Restoration needs free space. Pin the task before
+investigating it again.
+
+```powershell
+python -B -c "from neoxider_agents.temp_frames import restore_series; import sys; print(restore_series(sys.argv[1]))" $SeriesFolder
+```
+
 ## Automatic retention
 
 `neoxider temp sweep` previews age-qualified work. Schedule
@@ -100,7 +141,10 @@ The last applied sweep is recorded at `<agent-state>/.temp-sweep.json`.
 On Windows, run `./scripts/register-temp-sweep.ps1` from the checkout to
 preview the task. Repeat with `-Apply` to register a hidden daily task at
 04:15 local time or pass `-At HH:mm`. It runs as the signed-in user and
-catches missed starts. It will never overwrite an existing task.
+catches missed starts. Use `-Reports -EveryHours 4` for six daily checks including GameView rotation.
+To update a previously registered task, first preview with `-Update`, then add
+`-Apply`. The update requires the same Python launcher, checkout, owner and
+limited run level. Other tasks are left intact.
 Disable or remove `NeoXider-Temp-Housekeeping` in Task Scheduler to stop it.
 
 `AGENT_TEMP_TTL_HOURS` defaults to 168. `AGENT_TEMP_PACK_HOURS` defaults to 24.

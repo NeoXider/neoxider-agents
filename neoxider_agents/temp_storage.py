@@ -360,8 +360,8 @@ def _remove(path, stamp, digest):
             os.close(fd)
 
 
-def _unpin_guard(path, task):
-    for root in roots():
+def _unpin_guard(path, task, base=None):
+    for root in (base,) if base is not None else roots():
         if root / task in path.parents:
             for parent in path.parents:
                 if any(_present(parent / key) for key in KEEP):
@@ -387,24 +387,24 @@ def _hold_archive(path, stamp):
             yield
 
 
-def _retire(store, task, files, digests, result, seals=None):
+def _retire(store, task, files, digests, result, seals=None, base=None):
     paths = list(digests)
     # Do expensive compression without the global launch lock. Serialize only
     # small retirement batches against new task starts and recheck consumers.
     for pos in range(0, len(paths), 64):
-        with Lock(store.root / "ownership", timeout=0):
+        with Lock(store.root / "ownership", timeout=5):
             meta, reason = _guard(store, task, locked=True)
             if reason:
                 raise ValueError("task protection changed")
             for path in paths[pos:pos + 64]:
-                _unpin_guard(path, task)
+                _unpin_guard(path, task, base)
                 if seals and any(_identity(f) != seal for f, seal in seals.items()):
                     raise ValueError("archive or journal changed during retirement")
                 _remove(path, files[path], digests[path])
                 result["removed"] += 1
 
 
-def _pack(folder, paths, files, task, store, result):
+def _pack(folder, paths, files, task, store, result, base=None):
     from .temp_frames import pack_series, verify_series
     journal = folder / "times.ndjson"
     _check_path(journal, files[journal])
@@ -421,7 +421,7 @@ def _pack(folder, paths, files, task, store, result):
             _check_path(p, files[p])
             if p.name not in packed["files"]:
                 raise ValueError("unverified source")
-        _retire(store, task, files, {p: packed["files"][p.name] for p in paths}, result, seals)
+        _retire(store, task, files, {p: packed["files"][p.name] for p in paths}, result, seals, base)
 
 
 def _run(store, task, action, digest=None, confirm=False):
@@ -488,7 +488,7 @@ def pack_temp(store, task, *, digest=None, confirm=False):
     return _run(store, task, "pack", digest, confirm)
 
 
-def sweep(store, apply=False):
+def sweep(store, apply=False, reports=False):
     """Only age-qualified designated caches or explicitly eligible frame collections."""
     info = inspect_temp(store)
     results, failed = [], int(info["incomplete"])
@@ -508,6 +508,11 @@ def sweep(store, apply=False):
         except (ValueError, RuntimeError, OSError) as exc:
             results.append(dict(task=task, error=type(exc).__name__))
             failed += 1
+    if reports:
+        from .qa_retention import sweep_reports
+        for row in sweep_reports(store, apply):
+            results.append(row)
+            failed += int(row.get("ok") is False)
     return dict(applied=apply, scanned=len(info["tasks"]), bytes=info["total_bytes"], actions=results,
                 failed=failed, ok=not failed, bytes_reduced=sum(x.get("bytes_reduced", 0) for x in results))
 
@@ -519,8 +524,10 @@ def command(store, argv):
     parser = argparse.ArgumentParser(prog="neoxider temp", allow_abbrev=False)
     modes = parser.add_subparsers(dest="action", required=True)
     modes.add_parser("inspect", allow_abbrev=False).add_argument("task", nargs="?")
-    modes.add_parser("sweep", allow_abbrev=False).add_argument("--apply", action="store_true")
-    for action in ("cleanup", "pack", "release", "restore"):
+    sweep_args = modes.add_parser("sweep", allow_abbrev=False)
+    sweep_args.add_argument("--apply", action="store_true")
+    sweep_args.add_argument("--reports", action="store_true")
+    for action in ("cleanup", "pack", "release", "restore", "rotate"):
         p = modes.add_parser(action, allow_abbrev=False)
         p.add_argument("task")
         p.add_argument("--digest")
@@ -528,14 +535,17 @@ def command(store, argv):
     opts = parser.parse_args(argv or ["inspect"])
     if opts.action == "inspect":
         result = inspect_temp(store, opts.task)
+    elif opts.action == "rotate":
+        from .qa_retention import rotate
+        result = rotate(store, opts.task, opts.digest, opts.confirm)
     elif opts.action == "sweep":
         if opts.apply:
             _directory(store.root.absolute())
             with Lock(store.root / ".temp-sweep", timeout=0):
-                result = sweep(store, True)
+                result = sweep(store, True, opts.reports)
                 atomic_write(store.root / ".temp-sweep.json", json.dumps(dict(result, at=time.time())))
         else:
-            result = sweep(store)
+            result = sweep(store, reports=opts.reports)
     else:
         result = _run(store, opts.task, opts.action, opts.digest, opts.confirm)
     print(json.dumps(result, ensure_ascii=True, sort_keys=True))
