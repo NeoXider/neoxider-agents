@@ -171,6 +171,7 @@ locally or with an existing team and ends at verified acceptance or a documented
 | Engine/model/effort | Flags, then `AGENT_ENGINE` / `AGENT_MODEL` / `AGENT_EFFORT`, then config; otherwise installed-engine detection | `config set engine codex`, `config set model MODEL`, `config set effort low` |
 | Project progress file | Off | `--progress` or `AGENT_PROGRESS=1` → `.neoxider_agents/progress/<task>.md`; `--no-progress` remains accepted |
 | Auto-clean of settled bulky files | Off | `AGENT_AUTO_CLEAN_DAYS=N` or `config set auto_clean_days N` (0 = off) |
+| [Managed Temp](docs/TEMP_STORAGE.md) | Daily sweep when scheduled | Inspect with `neoxider temp inspect`. Archive opted-in QA series after 24 hours and remove disposable buffers after 168 hours. CLI and local stdio MCP. |
 | Local chat retention | 60 days | Storage → Delete local chats, or `config set chat_retention_days N` (0 = off) |
 
 The GUI task list and CLI task-list commands check retention at most once an hour.

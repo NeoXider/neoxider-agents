@@ -83,6 +83,16 @@ trade-offs. This file exists so Codex CLI and opencode (which
 read `AGENTS.md` natively) and Claude Code (which reads it as secondary context) all
 pick up the same baseline instructions without extra setup.
 
+## Temporary work and cleanup
+
+Use [Temp housekeeping](docs/TEMP_STORAGE.md) for large temporary recordings.
+Separate disposable buffers from retained evidence. After verifying delivery,
+inspect the exact finished child, release only unnecessary raw material and
+confirm the matching cleanup or lossless packing plan. Never erase a scratch
+tree, follow links, override pins or assume an interrupted job is disposable.
+CLI `neoxider temp inspect` and MCP `temp_inspect` are read only. Start the
+stdio server with `neoxider temp mcp`.
+
 ## Quick reference
 
 For ultra activation and the plan-before-launch protocol, see

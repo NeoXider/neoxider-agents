@@ -6,6 +6,8 @@ See the [CLI reference](CLI_REFERENCE.md) for command behavior and launch exampl
 
 | Variable | Default | What it does |
 |---|---|---|
+| `AGENT_TEMP_TTL_HOURS` | `168` | Quiet hours before a scheduled sweep can remove designated disposable buffers. Zero disables automatic removal. |
+| `AGENT_TEMP_PACK_HOURS` | `24` | Quiet hours before a scheduled sweep packs opted-in QA sequences. Zero disables automatic compression. See [retention](TEMP_STORAGE.md). |
 | `AGENT_TIMEOUT_SEC` | `0` (off) | Optional wall-clock deadline for one step (`run`/`reply`/`send` turn). When set, expiry kills the whole process tree, appends `!! TIMEOUT: step exceeded AGENT_TIMEOUT_SEC=<N>s and was killed` and ends the task as `state=error exit=124`. |
 | `AGENT_RETRIES` | `2` | Additional provider attempts after a transient failure. Set `0` when an outer caller (such as the API bridge) owns retries. Attempts stop when retrying could repeat autonomous side effects. |
 | `AGENT_RETRY_DELAY` | `8` | Seconds between safe transient retries. |

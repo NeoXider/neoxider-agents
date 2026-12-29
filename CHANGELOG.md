@@ -6,6 +6,11 @@ All notable changes to this project are documented here. Format follows
 
 ## [Unreleased]
 
+### Added
+
+- Inspect managed Temp by task, release reviewed snapshots and clear designated cache files with CLI or stdio MCP.
+- Schedule age-based housekeeping and pack timed QA frames losslessly with per-frame verification and restore.
+
 ### Fixed
 
 - Exact-name status and revive requests now check only the named tasks, preserving filters and newest-first ordering even with large archives.

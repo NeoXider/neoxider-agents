@@ -49,10 +49,19 @@ def progress(name, resume=False, directory=None):
             "Update BEFORE and AFTER each significant step. Keep it concise. Do NOT git commit.") % relative
 
 
-def scratch_note(name):
+def legacy_scratch_note(name):
     return ("\n\n[Workspace] Put scratch notes, logs, captured test output and temp files under "
             ".neoxider_agents/scratch/%s/; never create report/log/tmp files in the project root "
             "unless the task asks for a deliverable there." % name)
+
+
+def scratch_note(name):
+    return (legacy_scratch_note(name) +
+            " For large captures in system Temp use .neoxider_agents/scratch/%s/. "
+            "Keep evidence separate. Only regenerable buffers go in disposable/. "
+            "Use pack-ready/ for completed timed QA series safe to archive. "
+            "Pin needed material with .keep. After handoff use neoxider temp inspect "
+            "and release only verified, finished child scratch. Never wipe a scratch tree." % name)
 
 
 def looks_waiting(answer):

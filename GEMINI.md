@@ -1,5 +1,15 @@
 # neoxider-agents — agent instructions (Gemini CLI)
 
+## Temporary work and cleanup
+
+Use [Temp housekeeping](docs/TEMP_STORAGE.md) for large temporary recordings.
+Separate disposable buffers from retained evidence. After verifying delivery,
+inspect the exact finished child, release only unnecessary raw material and
+confirm the matching cleanup or lossless packing plan. Never erase a scratch
+tree, follow links, override pins or assume an interrupted job is disposable.
+CLI `neoxider temp inspect` and MCP `temp_inspect` are read only. Start the
+stdio server with `neoxider temp mcp`.
+
 This repo is the Python `neoxider_agents/` core + native launchers + `gui.py`/`gui.html`: a non-interactive wrapper for launching
 and managing CLI coding subagents (Codex, Claude Code, Kimi Code, opencode, Gemini CLI, Devin, Junie, GLM via Z.ai) across a
 tracked task state and a redacted activity digest, plus an optional zero-dependency local web GUI.

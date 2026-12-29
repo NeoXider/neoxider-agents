@@ -115,6 +115,16 @@ A configured provider, a catalog entry, a started process and a successful
 live task each establish different facts. Check actual provider output and
 task results before claiming availability, tool use or completion.
 
+## Temporary work and cleanup
+
+Use [Temp housekeeping](docs/TEMP_STORAGE.md) for large temporary recordings.
+Separate disposable buffers from retained evidence. After verifying delivery,
+inspect the exact finished child, release only unnecessary raw material and
+confirm the matching cleanup or lossless packing plan. Never erase a scratch
+tree, follow links, override pins or assume an interrupted job is disposable.
+CLI `neoxider temp inspect` and MCP `temp_inspect` are read only. Start the
+stdio server with `neoxider temp mcp`.
+
 ## Follow up and verify
 
 - Track the exact task name. Use `status`, `peek` and `result --json` to check

@@ -650,6 +650,14 @@ holder PID. See [performance limits](PERFORMANCE.md).
 | Review edits / completion | `diff NAME`, `result NAME --json` |
 | Stop / resume saved context | `stop NAME`, `restart NAME`; process-tree termination preserves edits |
 
+## Inspect and maintain managed Temp
+
+See [Temp housekeeping](TEMP_STORAGE.md) for the retention policy and MCP tools.
+Use `neoxider temp inspect [TASK]`, then preview `cleanup`, `pack` or `restore`
+for a single task. Apply an eligible snapshot with `--digest HEX --confirm`.
+Use `temp release TASK --digest HEX --confirm` only after verified handoff.
+Schedule `temp sweep --apply` for age-based housekeeping. `temp mcp` serves stdio.
+
 ## Control foreign workers like native subagents
 
 Apply the routing default and explicit overrides. For a selected CLI engine, `send`/`peek`/`stop`/`restart` give

@@ -9,6 +9,7 @@ ROOT = Path(__file__).resolve().parent.parent
 COMMON = {"-e": "engine", "--engine": "engine", "-m": "model", "--model": "model", "-f": "effort", "--effort": "effort", "-C": "dir", "--dir": "dir", "-t": "name", "--task": "name", "-P": "parent", "--parent": "parent", "--prompt-file": "prompt_file", "-p": "prompt_file", "--owns": "owns"}
 SWITCHES = {"--progress", "--no-progress", "--no-terse", "-v", "--verbose", "--terminal", "--log", "--strict-owns", "--notify"}
 COMMANDS = {
+    "temp": "inspect [TASK] | release|cleanup|pack|restore TASK [--digest HEX --confirm] | sweep [--apply] | mcp",
     "run": "[-e ENGINE] [-m MODEL] [-f EFFORT] [-C DIR] [-t NAME] [--detach] [--progress] [-v] [--log] [--owns GLOBS] [--strict-owns] [--notify] (TEXT | -p FILE | -)",
     "ask": "[-e ENGINE] [-m MODEL] [-f EFFORT] [-C DIR] [-t NAME] (TEXT | -p FILE | -); prints only the final answer",
     "fan": "[-e ENGINE] [-m MODEL] [-f EFFORT] [-C DIR] [-t BASE] TEXT...",
@@ -635,6 +636,10 @@ def main(argv=None):
         if command in ("gui", "openai-server"):
             from .services import launch_service
             return launch_service(command, argv)
+        if command == "temp":
+            from .state import Store
+            from .temp_storage import command as temp_command
+            return temp_command(Store(), argv)
         opts, args = parse(command, argv)
         if opts is None:
             return 0
