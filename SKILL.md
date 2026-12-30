@@ -133,6 +133,27 @@ If it reports `blocked=pinned`, keep all evidence and continue other work.
 Do not request approval to clear the pin. See the retention guide before
 confirming a digest. A stop, failure or pending review is never a cleanup signal.
 
+## Messages to people
+
+When the assignment authorizes a chat reply, answer the actual question in
+its original conversation and language. Read the surrounding messages and
+check delivery before sending or retrying. Answer related questions together.
+Use one or two short sentences by default and respect a project's shorter
+limit. Preserve needed qualifications, working links and requested detail.
+
+- Asked for an artifact, give the verified link first and distinguish a
+  preview from an approved release. If unavailable, name the blocker and
+  the next concrete action. Do not invent an ETA.
+- Asked for status, give the outcome so far and what remains. If a decision
+  is needed, ask one specific question and explain the consequence.
+- In a team room, link the card and state the action needed from the recipient.
+  Keep private messages in the original conversation. Send no routine receipt,
+  polling update, tool trace or second copy of the same handoff.
+- Keep detailed QA evidence, paths, model names and cost in the authorized
+  report or internal handoff. Required structured results stay complete.
+  Never shorten a link by cutting it, conceal a failed check or mark a
+  pending reply as delivered. This guidance grants no sending permissions.
+
 ## Follow up and verify
 
 - Track the exact task name. Use `status`, `peek` and `result --json` to check
