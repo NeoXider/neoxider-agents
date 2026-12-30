@@ -106,6 +106,40 @@ class Reports(unittest.TestCase):
         self.assertEqual((src / "00002.jpg").read_bytes(), b"x" * 64000)
         self.assertEqual(self.apply()["packed"], 0)
 
+    def test_preview_reports_a_pin_without_offering_a_digest(self):
+        from neoxider_agents.temp_mcp import _invoke
+        src = self.report(self.first, "a")
+        self.report(self.first, "b")
+        data = src / "00000.jpg"
+        prior = data.read_bytes()
+        proposal = qa.rotate(self.store, "first")
+        for folder, name in [(self.first, ".keep"), (src, ".no-clean"), (src.parent, ".noclean"),
+                             (self.media, ".git")]:
+            marker = folder / name
+            marker.touch()
+            try:
+                with self.subTest(name=name):
+                    result = _invoke(self.store, "temp_rotate", dict(task="first",confirm=False))
+                    self.assertTrue(result["ok"])
+                    self.assertEqual(result["blocked"], "pinned")
+                    self.assertFalse(result["applied"])
+                    self.assertEqual(result["eligible_bytes"], 0)
+                    self.assertNotIn("digest", result)
+                    with self.assertRaises(ValueError):
+                        qa.rotate(self.store, "first", proposal["digest"], True)
+                    self.assertEqual(data.read_bytes(), prior)
+                    self.assertTrue(marker.exists())
+            finally:
+                marker.unlink()
+        self.assertIsNone(qa.rotate(self.store, "first")["blocked"])
+
+    def test_unreadable_preview_still_fails(self):
+        with patch.object(qa, "_plan", side_effect=ValueError("invalid manifest")):
+            result = qa.rotate(self.store, "first")
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["blocked"], "unsafe_or_incomplete")
+        self.assertNotIn("digest", result)
+
     def test_pins_hardlinks_and_mixed_captures(self):
         src = self.report(self.first, "a")
         self.report(self.first, "b")

@@ -112,7 +112,14 @@ only `*`. Task names come from worker state. No command accepts a folder to dele
   the only evidence, or an active report there. Place `.keep` at the task root to
   protect the entire run. No automatic changes are made to interrupted jobs.
 
-Preview with `neoxider temp rotate TASK` (MCP `temp_rotate`). To apply, repeat with
+Preview with `neoxider temp rotate TASK` (MCP `temp_rotate`). Preview is
+read-only and never needs a digest. A blocked preview with `pinned` means a
+keep marker was found. Leave the report and marker alone. There is no digest
+to apply and no need to interrupt the owner. An unreadable or unsafe input
+still fails with `unsafe_or_incomplete`. `temp_inspect` looks at Temp, while
+`temp_rotate` also inspects the project's managed GameView scratch.
+
+To apply a permitted plan, repeat with
 `--digest HEX --confirm` or MCP `digest` and `confirm: true`. For unattended rotation
 use `neoxider temp sweep --reports --apply`. The usual per-task checks apply even if
 the caller is a worker. The default quiet period is 24 hours after both completion

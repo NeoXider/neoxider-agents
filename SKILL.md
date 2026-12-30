@@ -128,7 +128,9 @@ stdio server with `neoxider temp mcp`.
 Keep the latest full QA report accessible. Put GameView captures under
 `LA-<card number>-<full Git SHA>/raw/` in managed task scratch. Only temporary
 image and video copies belong in `disposable/qa-media/`. Use `temp rotate TASK`
-to preview older footage and disposable media. See the retention guide before
+to preview older footage and disposable media. A preview needs no confirmation.
+If it reports `blocked=pinned`, keep all evidence and continue other work.
+Do not request approval to clear the pin. See the retention guide before
 confirming a digest. A stop, failure or pending review is never a cleanup signal.
 
 ## Follow up and verify

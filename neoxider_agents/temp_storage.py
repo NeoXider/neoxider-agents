@@ -360,12 +360,16 @@ def _remove(path, stamp, digest):
             os.close(fd)
 
 
+class RetentionPin(ValueError):
+    """An explicit keep marker protects a managed directory."""
+
+
 def _unpin_guard(path, task, base=None):
     for root in (base,) if base is not None else roots():
         if root / task in path.parents:
             for parent in path.parents:
                 if any(_present(parent / key) for key in KEEP):
-                    raise ValueError("retention pin added")
+                    raise RetentionPin("retention pin added")
                 if parent == root.parent:
                     return
     raise ValueError("outside managed scratch")

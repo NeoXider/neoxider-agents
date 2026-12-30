@@ -137,7 +137,7 @@ def _inventory(folder):
         temp._directory(parent)
         entries = list(parent.iterdir())
         if any(f.name.casefold() in temp.KEEP for f in entries):
-            raise ValueError("pinned")
+            raise temp.RetentionPin("pinned")
         files = []
         device = parent.stat().st_dev
         for f in entries:
@@ -264,6 +264,13 @@ def _run(store, task, digest=None, confirm=False):
 def rotate(store, task, digest=None, confirm=False):
     try:
         return _run(store, task, digest, confirm)
+    except temp.RetentionPin:
+        if confirm:
+            raise
+        # An intentional hold is a resolved, read-only decision. It has no
+        # applicable digest, even if other report trees are already eligible.
+        return dict(task=task, action="rotate", blocked="pinned", eligible_bytes=0,
+                    applied=False, packed=0, removed=0, bytes_reduced=0, ok=True)
     except ERRORS as exc:
         if confirm:
             raise
