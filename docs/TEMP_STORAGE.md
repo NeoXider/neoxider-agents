@@ -112,11 +112,56 @@ only `*`. Task names come from worker state. No command accepts a folder to dele
   the only evidence, or an active report there. Place `.keep` at the task root to
   protect the entire run. No automatic changes are made to interrupted jobs.
 
+### Verified APK and QA archive copies
+
+This operation runs on Windows, where file handles can prevent writes and
+deletion of the retained copy while rotation retires its duplicate. On POSIX,
+duplicate retirement is skipped with `unsupported_platform`. Media and frame
+rotation continues on every supported platform.
+
+Put disposable staging copies in `<task>/disposable/qa-duplicates/`. Keep the
+canonical file elsewhere in the **same managed task directory**. Give reviewers
+and reports the canonical path. Keep historical links pointing to their existing
+files. Once you have verified delivery and checked that a staging copy has no
+consumers or references, list it in `disposable/qa-duplicates/duplicates.json`.
+Only explicitly listed `.apk`, `.aab`, `.zip`, `.tar.gz` and `.tar.zst` files
+qualify. For example, a three-byte fixture containing `abc` has this manifest:
+
+```json
+{
+  "version": 1,
+  "copies": [
+    {
+      "copy": "disposable/qa-duplicates/game.apk",
+      "keep": "delivery/game.apk",
+      "bytes": 3,
+      "sha256": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    }
+  ]
+}
+```
+
+Both paths use `/` and are relative to the task directory. The `keep` file
+must be outside `disposable/`. The manifest can contain up to 128 entries and
+occupy at most 64 KiB. Rotation verifies the size and SHA-256 of both unlinked
+files and applies the same quiet period and task protection as report rotation.
+It checks the preview digest under the task locks and holds the retained file
+and manifest while removing the exact verified copy. Unlisted copies, missing
+or mismatched counterparts, and the retained files are left in place. The
+manifest stays for inspection, and already removed copies are skipped on later
+passes. `temp rotate` and `temp sweep --reports` report the candidate count as
+`disposable_duplicates`. `duplicate_skips` counts skips by reason. An unsafe or
+unreadable manifest or a local pin on the copy or retained path skips duplicate
+retirement for that task directory. It leaves ordinary media and frame rotation
+eligible. A pin at the task root still protects all rotation for the task.
+
+### Preview and apply
+
 Preview with `neoxider temp rotate TASK` (MCP `temp_rotate`). Preview is
 read-only and never needs a digest. A blocked preview with `pinned` means a
 keep marker was found. Leave the report and marker alone. There is no digest
-to apply and no need to interrupt the owner. An unreadable or unsafe input
-still fails with `unsafe_or_incomplete`. `temp_inspect` looks at Temp, while
+to apply and no need to interrupt the owner. An unreadable or unsafe ordinary
+report input still fails with `unsafe_or_incomplete`. `temp_inspect` looks at Temp, while
 `temp_rotate` also inspects the project's managed GameView scratch.
 
 To apply a permitted plan, repeat with

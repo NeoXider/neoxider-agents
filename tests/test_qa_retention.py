@@ -1,4 +1,5 @@
 """Temporary projects only. No user tasks, editors or launchers."""
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -9,6 +10,9 @@ from unittest.mock import patch
 
 from neoxider_agents import qa_retention as qa, temp_frames, temp_storage
 from neoxider_agents.state import Store
+
+
+windows_duplicates = unittest.skipUnless(os.name == "nt", "Verified duplicate rotation requires Windows")
 
 
 class Reports(unittest.TestCase):
@@ -66,6 +70,167 @@ class Reports(unittest.TestCase):
     def apply(self, task="first"):
         proposal = qa.rotate(self.store, task)
         return qa.rotate(self.store, task, proposal["digest"], True)
+
+    def duplicates(self, specs):
+        area = self.first / "disposable" / "qa-duplicates"
+        area.mkdir(exist_ok=True)
+        retained = self.first / "retained"
+        retained.mkdir(exist_ok=True)
+        rows = []
+        for name, copy_bytes, keep_bytes in specs:
+            copy, keep = area / name, retained / name
+            copy.write_bytes(copy_bytes)
+            keep.write_bytes(keep_bytes)
+            rows.append(dict(copy=copy.relative_to(self.first).as_posix(),
+                             keep=keep.relative_to(self.first).as_posix(), bytes=len(copy_bytes),
+                             sha256=hashlib.sha256(copy_bytes).hexdigest()))
+        manifest = area / "duplicates.json"
+        manifest.write_text(json.dumps(dict(version=1, copies=rows)), encoding="utf-8")
+        return area, retained, manifest, rows
+
+    @windows_duplicates
+    def test_sweep_removes_only_manifested_apk_and_qa_archive_duplicates(self):
+        area, retained, manifest, _ = self.duplicates([
+            ("game.apk", b"apk", b"apk"), ("QA.zip", b"report", b"report"),
+            ("different.zip", b"same size A", b"same size B"),
+        ])
+        unlisted = area / "historic.zip"
+        unlisted.write_bytes(b"report")
+        self.assertEqual(temp_storage.sweep(self.store, True)["actions"], [])
+        preview = temp_storage.sweep(self.store, reports=True)["actions"][0]
+        self.assertEqual(preview["disposable_duplicates"], 2)
+        self.assertEqual(preview["eligible_bytes"], 9)
+        self.assertTrue((area / "game.apk").is_file())
+        applied = temp_storage.sweep(self.store, True, reports=True)
+        self.assertTrue(applied["ok"], applied)
+        self.assertEqual(applied["actions"][0]["removed"], 2)
+        self.assertEqual(applied["bytes_reduced"], 9)
+        self.assertEqual((retained / "game.apk").read_bytes(), b"apk")
+        self.assertEqual((retained / "QA.zip").read_bytes(), b"report")
+        self.assertEqual({p.name for p in area.iterdir()}, {manifest.name, unlisted.name, "different.zip"})
+        self.assertEqual(temp_storage.sweep(self.store, True, reports=True)["actions"], [])
+
+    @windows_duplicates
+    def test_changed_or_missing_retained_copy_invalidates_the_preview(self):
+        area, retained, _, _ = self.duplicates([("game.apk", b"abc", b"abc")])
+        original = qa.rotate(self.store, "first")
+        (retained / "game.apk").write_bytes(b"abd")
+        with self.assertRaises(ValueError):
+            qa.rotate(self.store, "first", original["digest"], True)
+        self.assertEqual(qa.rotate(self.store, "first")["eligible_bytes"], 0)
+        (retained / "game.apk").unlink()
+        with self.assertRaises(ValueError):
+            qa.rotate(self.store, "first", original["digest"], True)
+        self.assertEqual(qa.rotate(self.store, "first")["eligible_bytes"], 0)
+        self.assertEqual((area / "game.apk").read_bytes(), b"abc")
+
+    @windows_duplicates
+    def test_retained_copy_is_rechecked_after_the_confirmed_plan(self):
+        area, retained, _, _ = self.duplicates([("game.apk", b"abc", b"abc")])
+        preview = qa.rotate(self.store, "first")
+        original_hold = temp_storage._hold_archive
+
+        def changed_before_hold(path, stamp):
+            if path == retained / "game.apk":
+                path.write_bytes(b"new")
+            return original_hold(path, stamp)
+
+        with patch.object(temp_storage, "_hold_archive", side_effect=changed_before_hold):
+            result = qa.rotate(self.store, "first", preview["digest"], True)
+        self.assertEqual(result["duplicate_skips"], {"unsafe_or_incomplete": 1})
+        self.assertEqual(result["removed"], 0)
+        self.assertEqual((area / "game.apk").read_bytes(), b"abc")
+
+    def test_manifest_duplicate_respects_stop_pin_active_and_quiet_period(self):
+        area, _, _, _ = self.duplicates([("game.apk", b"abc", b"abc")])
+        self.store.update("first", state="stopped")
+        self.assertEqual(qa.rotate(self.store, "first")["blocked"], "not_successful")
+        self.store.update("first", state="done")
+        self.store.update("second", state="running")
+        self.assertEqual(qa.rotate(self.store, "first")["blocked"], "active_consumer")
+        self.store.update("second", state="done")
+        marker = self.first / ".keep"
+        marker.touch()
+        self.assertEqual(qa.rotate(self.store, "first")["blocked"], "pinned")
+        marker.unlink()
+        self.time -= 47 * 3600
+        self.assertEqual(self.apply()["removed"], 0)
+        self.assertTrue((area / "game.apk").is_file())
+
+    @windows_duplicates
+    def test_manifest_cannot_target_unmanaged_or_linked_files(self):
+        area, retained, manifest, rows = self.duplicates([("game.apk", b"abc", b"abc")])
+        original = rows[0].copy()
+        for field, value in (("copy", "retained/game.apk"), ("keep", "../retained/game.apk"),
+                             ("keep", "DISPOSABLE/qa-duplicates/game.apk"),
+                             ("keep", "C:/game.apk"), ("keep", "retained/game.apk:stream")):
+            with self.subTest(field=field, value=value):
+                manifest.write_text(json.dumps(dict(version=1, copies=[dict(original, **{field: value})])))
+                result = qa.rotate(self.store, "first")
+                self.assertIsNone(result["blocked"])
+                self.assertEqual(result["duplicate_skips"], {"unsafe_or_incomplete": 1})
+        manifest.write_text(json.dumps(dict(version=1, copies=rows)))
+        os.link(retained / "game.apk", self.root / "linked.apk")
+        self.assertEqual(qa.rotate(self.store, "first")["duplicate_skips"], {"unsafe_or_incomplete": 1})
+        self.assertTrue((area / "game.apk").is_file())
+
+    @windows_duplicates
+    def test_broken_duplicate_manifest_does_not_block_media_or_frame_rotation(self):
+        try:
+            temp_frames._codec()
+        except ValueError:
+            self.skipTest("No zstd support")
+        area, _, manifest, _ = self.duplicates([("game.apk", b"abc", b"abc")])
+        manifest.write_text("{broken json")
+        media = self.media / "tmp.jpg"
+        media.write_bytes(b"video")
+        old = self.report(self.first, "a")
+        self.report(self.first, "b")
+        result = self.apply()
+        self.assertEqual(result["duplicate_skips"], {"unsafe_or_incomplete": 1})
+        self.assertEqual(result["disposable_duplicates"], 0)
+        self.assertEqual(result["packed"], 1)
+        self.assertFalse(media.exists())
+        self.assertFalse((old / "00000.jpg").exists())
+        self.assertEqual((area / "game.apk").read_bytes(), b"abc")
+
+    @windows_duplicates
+    def test_local_pin_discards_the_whole_partial_duplicate_plan(self):
+        area, retained, manifest, rows = self.duplicates([
+            ("game.apk", b"abc", b"abc"), ("QA.zip", b"def", b"def"),
+        ])
+        pinned = retained / "pinned"
+        pinned.mkdir()
+        (pinned / ".keep").touch()
+        (retained / "QA.zip").rename(pinned / "QA.zip")
+        rows[1]["keep"] = "retained/pinned/QA.zip"
+        manifest.write_text(json.dumps(dict(version=1, copies=rows)))
+        media = self.media / "tmp.jpg"
+        media.write_bytes(b"video")
+        preview = qa.rotate(self.store, "first")
+        self.assertIsNone(preview["blocked"])
+        self.assertEqual(preview["duplicate_skips"], {"pinned": 1})
+        self.assertEqual(preview["eligible_bytes"], len(b"video"))
+        self.assertEqual(self.apply()["removed"], 1)
+        self.assertFalse(media.exists())
+        self.assertTrue((area / "game.apk").is_file())
+        self.assertTrue((area / "QA.zip").is_file())
+
+    def test_unsupported_platform_reports_duplicate_skip_and_rotates_media(self):
+        area, _, _, _ = self.duplicates([("game.apk", b"abc", b"abc")])
+        with patch.object(qa, "WINDOWS_DUPLICATE_RETIREMENT", False), patch.object(qa, "_artifact_hash") as digest:
+            preview = temp_storage.sweep(self.store, reports=True)["actions"][0]
+            self.assertEqual(preview["duplicate_skips"], {"unsupported_platform": 1})
+            self.assertEqual(preview["eligible_bytes"], 0)
+            media = self.media / "tmp.jpg"
+            media.write_bytes(b"video")
+            result = temp_storage.sweep(self.store, True, reports=True)
+            self.assertTrue(result["ok"], result)
+            self.assertEqual(result["actions"][0]["removed"], 1)
+            self.assertEqual(result["actions"][0]["duplicate_skips"], {"unsupported_platform": 1})
+            digest.assert_not_called()
+        self.assertFalse(media.exists())
+        self.assertTrue((area / "game.apk").is_file())
 
     def test_only_complete_and_newer_matrix_allows_packing(self):
         src = self.report(self.first, "a")
