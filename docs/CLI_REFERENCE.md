@@ -596,6 +596,13 @@ Codex and Junie tasks count tokens from the provider's own per-request records (
 (`neoxider_agents/pricing.py`, dated; `AGENT_API_PRICES` JSON overrides), an estimate, not a bill.
 Plain `result` prints it on a `usage:` line; `status`/`top` show it as `~$` in COST USD when the
 provider reports no cost or 0 (subscription Codex, free Junie Lite).
+Requests with no catalog price are counted in `api_unpriced_requests`. A run
+with no usable estimate and unpriced requests has `api_equivalent_usd: null`.
+When a run has both priced and unpriced requests, the number covers the priced
+subset. COST USD adds a trailing `+` to that estimate. The provider-reported
+`cost_usd` is tracked separately.
+For Codex, `usage.input_tokens` includes `usage.cached_input_tokens`.
+When reporting fresh input separately, subtract the cached input once.
 Raw `.log` is a bounded 2 MiB tail, deleted on `clean` or after 24 hours at the next CLI/GUI state
 read; the append-only `.dialog.jsonl` journal and lock-free `.live.json` heartbeat sidecar are
 kept (`.meta` is rewritten only on state transitions). TTL cleanup is lazy, with no background deletion daemon.

@@ -190,5 +190,9 @@ limit. Preserve needed qualifications, working links and requested detail.
 | GUI or installation | [README](README.md) |
 | OpenAI-compatible bridge | [Bridge reference](docs/OPENAI_BRIDGE.md) |
 
+For cost reports, use `api_unpriced_requests` alongside `api_equivalent_usd`.
+Keep reported charges in `cost_usd`. An estimate with unpriced requests
+covers the priced subset.
+
 Use the live launcher help for command signatures. Read only the reference
 needed for the current operation.

@@ -73,6 +73,10 @@ come from the current user/session; historical permission is not reusable.
 Do not label a catalogue, launch, fixture
 or rate-limited call as live provider success.
 
+For cost reports, keep `cost_usd` separate from `api_equivalent_usd`.
+`api_unpriced_requests` identifies unknown prices. A numeric estimate with
+unpriced requests covers the priced subset.
+
 This repo is the Python `neoxider_agents/` core + native launchers + `gui.py`/`gui.html`: a non-interactive wrapper for launching
 and managing CLI coding subagents (Codex, Claude Code, Kimi Code, opencode, Gemini CLI, Devin, Junie, GLM via Z.ai) across a
 tracked task state and a redacted activity digest, plus an optional zero-dependency local web GUI.

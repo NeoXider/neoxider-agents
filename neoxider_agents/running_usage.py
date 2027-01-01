@@ -12,6 +12,7 @@ input size decides the long-context column.
 """
 from datetime import datetime, timedelta
 import json
+import math
 import os
 from pathlib import Path
 
@@ -261,13 +262,18 @@ def needs_recount(meta):
 
 
 def api_estimate(meta):
-    """(dollars, unpriced request count, label) of a task's API-equivalent price, or None when not measured."""
+    """Return the priced subset and the unpriced count when either was measured."""
     try:
         value = float(meta.get("api_usd", ""))
-    except ValueError:
-        return None
+    except (ValueError, TypeError):
+        value = None
     try:
-        unpriced = int(meta.get("api_unpriced_requests") or 0)
-    except ValueError:
+        unpriced = max(0, int(meta.get("api_unpriced_requests") or 0))
+    except (ValueError, TypeError):
         unpriced = 0
+    # Older task records store the empty priced subtotal as zero.
+    if value is not None and (not math.isfinite(value) or value < 0 or value == 0 and unpriced):
+        value = None
+    if value is None and not unpriced:
+        return None
     return value, unpriced, pricing.label()

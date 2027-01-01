@@ -99,6 +99,35 @@ class RunningUsageTests(unittest.TestCase):
         usage = ru.rollout_usage(path)
         self.assertEqual((usage["api_usd"], usage["api_unpriced_requests"]), (0.0, 1))
 
+    def test_unpriced_run_keeps_tokens_without_showing_an_api_estimate_of_zero(self):
+        self.seed()
+        self.rollout(SESSION, [turn_context("gpt-9-mystery"), token_count(10, 5, 1, 10, 5, 1)])
+        data = ux.collect_result(self.store, "task")
+        self.assertEqual(data["tokens"], 11)
+        self.assertIsNone(data["api_equivalent_usd"])
+        self.assertIsNone(data["cost_usd"])
+        self.assertEqual(data["api_unpriced_requests"], 1)
+        self.assertIn("1 unpriced request", ux.describe_usage(data))
+        self.assertNotIn("$0", ux.describe_usage(data))
+        self.assertFalse(any(fact["kind"] == "catalog_estimate" for fact in data["diagnostics"]["cost_facts"]))
+        row = ux.dashboard_data(self.store, ["task"])[0]
+        self.assertEqual(row["api_unpriced_requests"], 1)
+        self.assertEqual(ux._cost_cell(row), "unpriced")
+
+    def test_mixed_prices_identify_the_estimate_as_a_subset(self):
+        self.seed()
+        self.rollout(SESSION, [
+            turn_context(), token_count(100000, 0, 100, 100000, 0, 100),
+            turn_context("gpt-9-mystery"), token_count(100010, 5, 101, 10, 5, 1),
+        ])
+        data = ux.collect_result(self.store, "task")
+        self.assertAlmostEqual(data["api_equivalent_usd"], 0.201)
+        self.assertIsNone(data["cost_usd"])
+        self.assertEqual(data["api_unpriced_requests"], 1)
+        self.assertIn("priced subset", ux.describe_usage(data))
+        row = ux.dashboard_data(self.store, ["task"])[0]
+        self.assertEqual(ux._cost_cell(row), "~$0.20+")
+
     def test_uuid7_day_folder_is_searched_first(self):
         from datetime import datetime
         day = datetime.fromtimestamp(int(SESSION.replace("-", "")[:12], 16) / 1000.0).strftime("%Y/%m/%d")

@@ -48,6 +48,10 @@ Explicit `--standard` checks ordinary OpenCode with tools available, still in an
 no automatic profile fallback. Discover current modes before choosing one.
 See the canonical [SKILL.md](SKILL.md) for status and GUI behavior.
 
+For cost reports, keep `cost_usd` separate from `api_equivalent_usd`.
+`api_unpriced_requests` identifies unknown prices. A numeric estimate with
+unpriced requests covers the priced subset.
+
 ## Quick reference
 
 For ultra activation and the plan-before-launch protocol, see

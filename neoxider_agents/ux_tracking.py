@@ -342,7 +342,8 @@ def dashboard_data(store, names=None, fast=False):
                          files_changed=files_changed,
                          baseline_partial=partial, baseline_warning=warning,
                          queued=len(store.inbox(name)), usage=usage, tokens=tokens, cost_usd=cost,
-                         api_equivalent_usd=api[0] if api else None))
+                         api_equivalent_usd=api[0] if api else None,
+                         api_unpriced_requests=api[1] if api else 0))
         if os.environ.get("AGENT_LIVE_FOLLOWUP_STATUS") == "1":
             # Use task metadata, never a delayed heartbeat from a former launch.
             for field in ("generation", "pid"):
@@ -363,19 +364,25 @@ def describe_usage(data):
     pieces = ["usage: %s tokens (%s)" % (_count(data.get("tokens")), ", ".join(parts))] if data.get("tokens") is not None else []
     if data.get("cost_usd"):
         pieces.append("cost $%.4f" % data["cost_usd"])
-    if data.get("api_equivalent_usd") is not None:
-        pieces.append("API-equivalent ~$%.2f (%s%s)" % (data["api_equivalent_usd"], data.get("api_prices", ""),
-                                                       "; %d unpriced requests" % data["api_unpriced_requests"]
-                                                       if data.get("api_unpriced_requests") else ""))
+    estimate = data.get("api_equivalent_usd")
+    unpriced = data.get("api_unpriced_requests", 0)
+    if estimate is not None:
+        label = "API-equivalent priced subset" if unpriced else "API-equivalent"
+        pieces.append("%s ~$%.2f (%s)" % (label, estimate, data.get("api_prices", "")))
+    if unpriced:
+        pieces.append("%d unpriced request%s" % (unpriced, "" if unpriced == 1 else "s"))
     return "; ".join(pieces)
 
 
 def _cost_cell(row):
     """Reported cost; for free or subscription usage (no cost, or 0) the API-equivalent estimate marked with ~."""
     cost, api = row.get("cost_usd"), row.get("api_equivalent_usd")
+    unpriced = row.get("api_unpriced_requests")
     if api is not None and not cost:
-        return "~$%.2f" % api
-    return "$%.4f" % cost if cost is not None else "-"
+        return "~$%.2f%s" % (api, "+" if unpriced else "")
+    if cost is not None:
+        return "$%.4f" % cost
+    return "unpriced" if unpriced else "-"
 
 
 def _age(seconds):
@@ -450,6 +457,8 @@ def render_table(rows, out=None):
         if any(_cost_cell(row).startswith("~") for row in rows):
             from .pricing import AS_OF
             print("~ API-equivalent estimate at OpenAI list prices as of %s, not a bill" % AS_OF, file=out)
+            if any(_cost_cell(row).endswith("+") for row in rows):
+                print("+ Priced subset with additional unpriced requests", file=out)
         needs = attention(rows)
         if needs:
             print("needs attention: " + "; ".join("%s (%s)" % item for item in needs), file=out)
@@ -645,7 +654,9 @@ def collect_result(store, name, verification_receipts=(), current_source_hash=No
                 overlaps=overlaps(store, name, [entry["path"] for entry in changes]), attribution=ATTRIBUTION,
                 **_limit_object(meta, state))
     if api:
-        data.update(api_equivalent_usd=round(api[0], 4), api_prices=api[2])
+        data["api_equivalent_usd"] = round(api[0], 4) if api[0] is not None else None
+        if api[0] is not None:
+            data["api_prices"] = api[2]
         if api[1]:
             data["api_unpriced_requests"] = api[1]
     from .diagnostics import compact_result, FailureReport, CostFact
@@ -658,10 +669,12 @@ def collect_result(store, name, verification_receipts=(), current_source_hash=No
                      provenance="provider output for task " + name,
                      measurement_window=window if all(window) else None,
                      input_tokens=(usage or {}).get("input_tokens"), output_tokens=(usage or {}).get("output_tokens")))
-    if api:
+    if api and api[0] is not None:
         facts.append(CostFact(kind="catalog_estimate", amount=round(api[0], 6), currency="USD",
-                              provenance="API-equivalent of task %s at %s" % (name, api[2]),
-                              input_tokens=(usage or {}).get("input_tokens"), output_tokens=(usage or {}).get("output_tokens")))
+                              provenance="API-equivalent %sof task %s at %s" %
+                                         ("priced subset " if api[1] else "", name, api[2]),
+                              input_tokens=None if api[1] else (usage or {}).get("input_tokens"),
+                              output_tokens=None if api[1] else (usage or {}).get("output_tokens")))
     data["diagnostics"] = compact_result(dict(data, scope_declared=owns_list(meta.get("owns", ""))),
          receipts=verification_receipts, current_source_hash=current_source_hash, failure=failure,
          cost_facts=facts, cost_decision=cost_decision)
